@@ -81,6 +81,9 @@ protected:
 		case TestBackendType::Hybrid:
 		{
 			auto schema = find_schema_path();
+			// Hybrid payloads are stored relative to the process working directory.
+			original_cwd_ = std::filesystem::current_path();
+			std::filesystem::current_path(temp_dir_->path_obj());
 			auto adapter = std::make_unique<HybridAdapter>(schema);
 			config_ = make_hybrid_config(temp_dir_->path());
 			backend_ = std::move(adapter);
@@ -98,8 +101,13 @@ protected:
 		{
 			backend_->close();
 		}
+		if (!original_cwd_.empty())
+		{
+			std::filesystem::current_path(original_cwd_);
+		}
 	}
 
+	std::filesystem::path original_cwd_;
 	std::unique_ptr<TempDir> temp_dir_;
 	std::unique_ptr<BackendAdapter> backend_;
 	BackendConfig config_;
@@ -481,6 +489,29 @@ TEST_P(BackendContractTest, RejectReprocessOutsideDlq)
 	EXPECT_TRUE(inflight_error.has_value());
 	auto [acked, ack_error] = backend_->ack(leased.lease.value());
 	EXPECT_TRUE(acked) << ack_error.value_or("");
+}
+
+// TC-CONTRACT-18: No sweep runs in this fixture. Only the stored deadline can fence the owner.
+TEST_P(BackendContractTest, RejectExpiredLeaseBeforeSweep)
+{
+	auto envelope = make_envelope("contract-q");
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+	auto result = backend_->lease_next(envelope.queue, "worker", 0);
+	ASSERT_TRUE(result.leased) << result.error.value_or("");
+	ASSERT_TRUE(result.lease.has_value());
+	auto lease = *result.lease;
+	lease.lease_until_ms += 60000;
+
+	EXPECT_FALSE(std::get<0>(backend_->extend_lease(lease, 30)));
+	EXPECT_FALSE(std::get<0>(backend_->ack(lease)));
+	EXPECT_FALSE(std::get<0>(backend_->nack(lease, "late", true)));
+	EXPECT_FALSE(std::get<0>(backend_->nack(lease, "late", false)));
+
+	auto [expired, error] = backend_->get_expired_inflight_messages();
+	ASSERT_FALSE(error.has_value()) << error.value_or("");
+	ASSERT_EQ(expired.size(), 1u);
+	EXPECT_EQ(expired.front().message_key, envelope.key);
+	EXPECT_EQ(expired.front().attempt, 1);
 }
 
 // ============================================================

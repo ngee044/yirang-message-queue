@@ -63,7 +63,8 @@ private:
 	auto build_dlq_path(const std::string& queue, const std::string& message_id) -> std::string;
 
 	auto write_payload(const std::string& queue, const std::string& message_id, const std::string& payload) -> std::tuple<bool, std::optional<std::string>>;
-	auto read_payload(const std::string& queue, const std::string& message_id) -> std::tuple<std::optional<std::string>, std::optional<std::string>>;
+	auto read_message(const std::string& queue, const std::string& message_key, const std::string& payload_path)
+		-> std::tuple<std::optional<MessageEnvelope>, std::optional<std::string>>;
 	auto move_payload_to_archive(const std::string& queue, const std::string& message_id) -> std::tuple<bool, std::optional<std::string>>;
 	auto move_payload_to_dlq(const std::string& queue, const std::string& message_id) -> std::tuple<bool, std::optional<std::string>>;
 

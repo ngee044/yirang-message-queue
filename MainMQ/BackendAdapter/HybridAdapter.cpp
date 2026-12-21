@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <utility>
 
 using json = nlohmann::json;
 
@@ -421,76 +422,33 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 		return result;
 	}
 
-	std::string kv_sql = std::format(
-		"SELECT value FROM {} WHERE key = ?",
-		sqlite_config_.kv_table
-	);
-
-	auto kv_stmt_result = db_.prepare(kv_sql);
-	if (!kv_stmt_result)
+	auto path = build_payload_path(queue, extract_message_id_from_key(message_key));
+	auto [message, read_error] = read_message(queue, message_key, path);
+	if (!message)
 	{
 		db_.rollback();
-		result.error = kv_stmt_result.error();
-		return result;
-	}
-	auto kv_stmt = *kv_stmt_result;
-	kv_stmt->bind_text(1, message_key);
-
-	if (kv_stmt->step() != SQLITE_ROW)
-	{
-		db_.rollback();
-		result.error = "envelope not found";
+		result.error = read_error;
 		return result;
 	}
 
-	std::string envelope_json = kv_stmt->column_text(0);
-
-	try
-	{
-		json envelope = json::parse(envelope_json);
-
-		MessageEnvelope msg;
-		msg.key = message_key;
-		msg.message_id = envelope.value("messageId", "");
-		msg.queue = envelope.value("queue", "");
-		msg.priority = envelope.value("priority", 0);
-		msg.attempt = attempt + 1;
-		msg.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
-
-		auto [payload_content, payload_error] = read_payload(msg.queue, msg.message_id);
-		if (!payload_content.has_value())
-		{
-			db_.rollback();
-			result.error = payload_error.value_or("payload not found");
-			return result;
-		}
-		json payload_json = json::parse(payload_content.value());
-		msg.payload_json = payload_json.value("payload", "{}");
-		msg.attributes_json = payload_json.value("attributes", "{}");
-
-		auto commit_result = db_.commit();
-		if (!commit_result)
-		{
-			db_.rollback();
-			result.error = commit_result.error();
-			return result;
-		}
-
-		LeaseToken lease;
-		lease.lease_id = lease_id;
-		lease.message_key = message_key;
-		lease.consumer_id = consumer_id;
-		lease.lease_until_ms = lease_until;
-
-		result.leased = true;
-		result.message = msg;
-		result.lease = lease;
-	}
-	catch (const json::exception& e)
+	auto commit_result = db_.commit();
+	if (!commit_result)
 	{
 		db_.rollback();
-		result.error = std::format("envelope parse error: {}", e.what());
+		result.error = commit_result.error();
+		return result;
 	}
+
+	LeaseToken lease;
+	lease.lease_id = lease_id;
+	lease.message_key = message_key;
+	lease.consumer_id = consumer_id;
+	lease.lease_until_ms = lease_until;
+
+	message->attempt = attempt + 1;
+	result.leased = true;
+	result.message = std::move(message);
+	result.lease = lease;
 
 	return result;
 }
@@ -511,7 +469,7 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	}
 
 	std::string check_sql = std::format(
-		"SELECT queue FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ?",
+		"SELECT queue FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?",
 		sqlite_config_.message_index_table
 	);
 
@@ -526,11 +484,12 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	check_stmt->bind_text(2, lease.lease_id);
 	check_stmt->bind_text(3, lease.lease_id);
 	check_stmt->bind_text(4, lease.consumer_id);
+	check_stmt->bind_int64(5, current_time_ms());
 
 	if (check_stmt->step() != SQLITE_ROW)
 	{
 		db_.rollback();
-		return { false, "ack rejected: message is not inflight, or the lease is held by another consumer" };
+		return { false, "ack rejected: lease not held, already expired, or held by another consumer" };
 	}
 
 	std::string queue = check_stmt->column_text(0);
@@ -612,7 +571,7 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	}
 
 	std::string check_sql = std::format(
-		"SELECT queue, attempt FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ?",
+		"SELECT queue, attempt FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?",
 		sqlite_config_.message_index_table
 	);
 
@@ -627,11 +586,12 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	check_stmt->bind_text(2, lease.lease_id);
 	check_stmt->bind_text(3, lease.lease_id);
 	check_stmt->bind_text(4, lease.consumer_id);
+	check_stmt->bind_int64(5, current_time_ms());
 
 	if (check_stmt->step() != SQLITE_ROW)
 	{
 		db_.rollback();
-		return { false, "nack rejected: message is not inflight, or the lease is held by another consumer" };
+		return { false, "nack rejected: lease not held, already expired, or held by another consumer" };
 	}
 
 	std::string queue = check_stmt->column_text(0);
@@ -960,7 +920,7 @@ auto HybridAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std::opt
 
 	// First count how many will be affected
 	std::string count_sql = std::format(
-		"SELECT COUNT(*) FROM {} WHERE state = 'inflight' AND lease_until < ?",
+		"SELECT COUNT(*) FROM {} WHERE state = 'inflight' AND lease_until <= ?",
 		sqlite_config_.message_index_table
 	);
 
@@ -985,7 +945,7 @@ auto HybridAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std::opt
 
 	std::string update_sql = std::format(
 		"UPDATE {} SET state = 'ready', lease_until = NULL, available_at = ? "
-		"WHERE state = 'inflight' AND lease_until < ?",
+		"WHERE state = 'inflight' AND lease_until <= ?",
 		sqlite_config_.message_index_table
 	);
 
@@ -1078,7 +1038,7 @@ auto HybridAdapter::get_expired_inflight_messages(void)
 	auto now = current_time_ms();
 
 	std::string sql = std::format(
-		"SELECT message_key, queue, attempt FROM {} WHERE state = 'inflight' AND lease_until < ?",
+		"SELECT message_key, queue, attempt FROM {} WHERE state = 'inflight' AND lease_until <= ?",
 		sqlite_config_.message_index_table
 	);
 
@@ -1244,22 +1204,55 @@ auto HybridAdapter::write_payload(const std::string& queue, const std::string& m
 	return atomic_write(path, payload);
 }
 
-auto HybridAdapter::read_payload(const std::string& queue, const std::string& message_id)
-	-> std::tuple<std::optional<std::string>, std::optional<std::string>>
+auto HybridAdapter::read_message(const std::string& queue, const std::string& message_key, const std::string& payload_path)
+	-> std::tuple<std::optional<MessageEnvelope>, std::optional<std::string>>
 {
-	auto path = build_payload_path(queue, message_id);
-
-	std::ifstream file(path);
-	if (!file.is_open())
+	auto stmt_result = db_.prepare(std::format("SELECT value FROM {} WHERE key = ?", sqlite_config_.kv_table));
+	if (!stmt_result)
 	{
-		return { std::nullopt, std::format("cannot open payload file: {}", path) };
+		return { std::nullopt, stmt_result.error() };
+	}
+	auto stmt = *stmt_result;
+	stmt->bind_text(1, message_key);
+	if (stmt->step() != SQLITE_ROW)
+	{
+		return { std::nullopt, "envelope not found" };
 	}
 
-	std::string content((std::istreambuf_iterator<char>(file)),
-		std::istreambuf_iterator<char>());
-	file.close();
+	try
+	{
+		auto envelope = json::parse(stmt->column_text(0));
+		MessageEnvelope message;
+		message.key = message_key;
+		message.message_id = envelope.at("messageId").get<std::string>();
+		message.queue = envelope.at("queue").get<std::string>();
+		if (message.queue != queue || message.message_id != extract_message_id_from_key(message_key))
+		{
+			return { std::nullopt, "stored envelope does not match message index" };
+		}
+		message.priority = envelope.value("priority", 0);
+		message.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
 
-	return { content, std::nullopt };
+		std::error_code ec;
+		if (!std::filesystem::is_regular_file(payload_path, ec))
+		{
+			return { std::nullopt, "payload file missing or invalid" };
+		}
+		std::ifstream file(payload_path);
+		if (!file.is_open())
+		{
+			return { std::nullopt, "cannot open payload file" };
+		}
+
+		auto stored = json::parse(file);
+		message.payload_json = stored.at("payload").get<std::string>();
+		message.attributes_json = stored.value("attributes", "{}");
+		return { std::move(message), std::nullopt };
+	}
+	catch (const json::exception&)
+	{
+		return { std::nullopt, "invalid stored envelope or payload" };
+	}
 }
 
 auto HybridAdapter::move_payload_to_archive(const std::string& queue, const std::string& message_id)
@@ -1437,6 +1430,17 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 
 	std::string queue = check_stmt->column_text(0);
 
+	// A broken message at the head of the ready queue would block later deliveries.
+	auto message_id = extract_message_id_from_key(message_key);
+	auto dlq_path = build_dlq_path(queue, message_id);
+	auto active_path = build_payload_path(queue, message_id);
+	auto [message, read_error] = read_message(queue, message_key, dlq_path);
+	if (!message)
+	{
+		db_.rollback();
+		return { false, read_error };
+	}
+
 	// Reset state to ready
 	std::string update_idx_sql = std::format(
 		"UPDATE {} SET state = 'ready', lease_until = NULL, available_at = ?, "
@@ -1468,33 +1472,43 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	);
 
 	auto kv_stmt_result = db_.prepare(update_kv_sql);
-	auto kv_stmt = kv_stmt_result.value_or(nullptr);
-	if (kv_stmt)
+	if (!kv_stmt_result)
 	{
-		kv_stmt->bind_int64(1, now);
-		kv_stmt->bind_text(2, message_key);
-		kv_stmt->step();
+		db_.rollback();
+		return { false, kv_stmt_result.error() };
+	}
+	auto kv_stmt = *kv_stmt_result;
+	kv_stmt->bind_int64(1, now);
+	kv_stmt->bind_text(2, message_key);
+	if (kv_stmt->step() != SQLITE_DONE)
+	{
+		db_.rollback();
+		return { false, "update envelope for reprocess failed" };
+	}
+
+	std::error_code ec;
+	if (std::filesystem::exists(active_path, ec) || ec)
+	{
+		db_.rollback();
+		return { false, ec ? ec.message() : "active payload already exists" };
+	}
+	std::filesystem::rename(dlq_path, active_path, ec);
+	if (ec)
+	{
+		db_.rollback();
+		return { false, ec.message() };
 	}
 
 	auto commit_result = db_.commit();
 	if (!commit_result)
 	{
+		std::filesystem::rename(active_path, dlq_path, ec);
 		db_.rollback();
-		return { false, commit_result.error() };
-	}
-
-	// Move payload from DLQ back to active
-	if (!queue.empty())
-	{
-		auto message_id = extract_message_id_from_key(message_key);
-		auto dlq_path = build_dlq_path(queue, message_id);
-		auto active_path = build_payload_path(queue, message_id);
-
-		std::error_code ec;
-		if (std::filesystem::exists(dlq_path, ec))
+		if (ec)
 		{
-			std::filesystem::rename(dlq_path, active_path, ec);
+			return { false, std::format("{}; restoring DLQ payload failed: {}", commit_result.error(), ec.message()) };
 		}
+		return { false, commit_result.error() };
 	}
 
 	return { true, std::nullopt };

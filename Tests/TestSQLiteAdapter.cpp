@@ -856,3 +856,35 @@ TEST_F(SQLiteAdapterTest, LegacySchemaGainsLeaseConsumerColumn)
 
 	legacy_adapter->close();
 }
+
+// TC-SQL-27
+TEST_F(SQLiteAdapterTest, LeaseMalformedEnvelopeRollsBack)
+{
+	auto envelope = make_envelope("damaged");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(make_sqlite_config(temp_dir_->path()).sqlite.db_path));
+	ASSERT_TRUE(db.execute("CREATE TEMP TABLE original AS SELECT value FROM kv;"));
+	for (auto sql : { "UPDATE kv SET value = '{';", "UPDATE kv SET value = '{}';" })
+	{
+		ASSERT_TRUE(db.execute(sql));
+		auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+		EXPECT_FALSE(result.leased);
+		EXPECT_TRUE(result.error.has_value());
+		EXPECT_FALSE(result.message.has_value());
+		EXPECT_FALSE(result.lease.has_value());
+
+		auto [metrics, error] = adapter_->metrics(envelope.queue);
+		ASSERT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.ready, 1u);
+		EXPECT_EQ(metrics.inflight, 0u);
+	}
+
+	ASSERT_TRUE(db.execute("UPDATE kv SET value = (SELECT value FROM original);"));
+	auto recovered = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(recovered.leased) << recovered.error.value_or("");
+	ASSERT_TRUE(recovered.message.has_value());
+	EXPECT_EQ(recovered.message->attempt, 1);
+	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
+}

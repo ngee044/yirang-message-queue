@@ -206,6 +206,7 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 		MessageEnvelope envelope;
 	};
 	std::vector<Candidate> candidates;
+	std::optional<std::string> scan_error;
 
 	auto check_now = current_time_ms();
 
@@ -214,12 +215,14 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 		auto [content, read_error] = read_file(file_path);
 		if (!content.has_value())
 		{
+			scan_error = "failed to read stored message";
 			continue;
 		}
 
 		auto [envelope_opt, parse_error] = deserialize_envelope(content.value(), file_path);
 		if (!envelope_opt.has_value())
 		{
+			scan_error = "invalid stored envelope";
 			continue;
 		}
 
@@ -267,6 +270,7 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 
 	if (!matched_envelope.has_value())
 	{
+		result.error = scan_error;
 		return result;
 	}
 
@@ -348,7 +352,7 @@ auto FileSystemAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::op
 
 	// Verify lease
 	auto now = current_time_ms();
-	if (now > meta.lease_until_ms)
+	if (now >= meta.lease_until_ms)
 	{
 		return { false, "lease expired" };
 	}
@@ -412,7 +416,7 @@ auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason,
 	// Without this, a timed-out holder could requeue/DLQ a message now owned by another
 	// consumer, causing double delivery or wrongful DLQ. (Defect D-03)
 	auto now = current_time_ms();
-	if (now > meta.lease_until_ms)
+	if (now >= meta.lease_until_ms)
 	{
 		return { false, "lease expired" };
 	}
@@ -518,7 +522,7 @@ auto FileSystemAdapter::extend_lease(const LeaseToken& lease, const int32_t& vis
 
 	// Check if lease is still valid
 	auto now = current_time_ms();
-	if (now > meta.lease_until_ms)
+	if (now >= meta.lease_until_ms)
 	{
 		return { false, "lease expired" };
 	}
@@ -667,7 +671,7 @@ auto FileSystemAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std:
 			json j = json::parse(content.value());
 			int64_t lease_until = j.value("leaseUntil", static_cast<int64_t>(0));
 
-			if (now > lease_until)
+			if (now >= lease_until)
 			{
 				// Lease expired - move message back to inbox
 				std::string message_key = j.value("messageKey", "");
@@ -827,7 +831,7 @@ auto FileSystemAdapter::get_expired_inflight_messages(void) -> std::tuple<std::v
 			json j = json::parse(content.value());
 			int64_t lease_until = j.value("leaseUntil", static_cast<int64_t>(0));
 
-			if (now > lease_until)
+			if (now >= lease_until)
 			{
 				ExpiredLeaseInfo info;
 				info.message_key = j.value("messageKey", "");
@@ -1107,7 +1111,7 @@ auto FileSystemAdapter::deserialize_envelope(const std::string& json_content, co
 		envelope.key = j.value("key", "");
 		envelope.message_id = j.value("messageId", "");
 		envelope.queue = j.value("queue", "");
-		envelope.payload_json = j.value("payload", "{}");
+		envelope.payload_json = j.at("payload").get<std::string>();
 		envelope.attributes_json = j.value("attributes", "{}");
 		envelope.priority = j.value("priority", 0);
 		envelope.attempt = j.value("attempt", 0);

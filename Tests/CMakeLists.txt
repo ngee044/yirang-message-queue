@@ -34,6 +34,17 @@ foreach(TEST_SOURCE IN LISTS TEST_SOURCES)
 	gtest_discover_tests(${TEST_NAME})
 endforeach()
 
+if(YIRANG_BUILD_AGENT)
+	set(AGENT_TEST_SOURCES TestAgentRules.cpp TestAgentEventQueue.cpp TestAgentTools.cpp)
+	foreach(TEST_SOURCE IN LISTS AGENT_TEST_SOURCES)
+		get_filename_component(TEST_NAME ${TEST_SOURCE} NAME_WE)
+		add_executable(${TEST_NAME} ${TEST_SOURCE})
+		target_link_libraries(${TEST_NAME} PRIVATE MQAgentLib GTest::gtest GTest::gtest_main)
+		target_include_directories(${TEST_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+		gtest_discover_tests(${TEST_NAME})
+	endforeach()
+endif()
+
 # Copy resource files needed by tests
 set(RESOURCE_FILES
 	${CMAKE_SOURCE_DIR}/MainMQ/sqlite_schema.sql

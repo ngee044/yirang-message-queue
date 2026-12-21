@@ -30,7 +30,7 @@ def eventually(probe, description, timeout=8):
 
 
 class Daemon:
-    def __init__(self, binary_dir, root, backend, mode):
+    def __init__(self, binary_dir, root, backend, mode, extra_queues=()):
         self.root = root
         self.process = None
         self.log = (root / "daemon.log").open("w")
@@ -60,6 +60,7 @@ class Daemon:
         }
         names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
                  "delay", "ttl", "concurrent", "batch", "restart", "background"]
+        names.extend(extra_queues)
         config["queues"] = []
         for name in names:
             queue_policy = copy.deepcopy(policy)
@@ -426,7 +427,85 @@ def check_demo_failures(binary_dir):
                         process.wait(timeout=3)
 
 
+def watch_no_llm(binary_dir, mq):
+    root = mq.root
+    agent = root / "yirangmq-agent"
+    shutil.copy2(binary_dir / agent.name, agent)
+    path = root / "agent_configuration.json"
+    shutil.copy2(binary_dir / path.name, path)
+    config = json.loads(path.read_text())
+    config.update(queues=[{"name": "agent"}], daemonConfigPath="")
+    config["watch"]["pollIntervalMs"] = 1000
+    config["ipc"]["timeoutMs"] = 500
+    config["output"]["reportDir"] = str(root)
+    path.write_text(json.dumps(config))
+    mq.start()
+    with (root / "agent.log").open("w") as log:
+        process = subprocess.Popen([agent, "watch", "--no-llm"], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+
+        def find_row(prefix, **expected):
+            check(process.poll() is None, "agent exited unexpectedly")
+            for report in root.glob(f"{prefix}-*.jsonl"):
+                for line in report.read_text().splitlines(keepends=True):
+                    if line.endswith("\n"):
+                        row = json.loads(line)
+                        if all(row.get(key) == value for key, value in expected.items()):
+                            return row
+            return None
+
+        try:
+            baseline = eventually(lambda: find_row("report", type="baseline"), "baseline", timeout=8)
+            check(baseline["daemonReachable"] and baseline["queues"][0]["registered"], "bad baseline")
+            key = mq.publish("agent", "agent-test")
+            lease = mq.lease("agent", key)
+            mq.settle("nack", lease, requeue=False, reason="agent-test")
+            event = eventually(lambda: find_row("events", kind="dlq.increased", queue="agent"),
+                               "DLQ increase", timeout=8)
+            check(event["payload"]["newKeys"] == [key], "wrong DLQ key")
+            batch = eventually(lambda: find_row("report", type="batch", mode="rules"), "rules report", timeout=8)
+            check(event in batch["events"] and "dlq.increased agent" in batch["summary"], "missing diagnosis")
+            mq.stop()
+            down = eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
+            process.terminate()
+            check(process.wait(timeout=5) == 0, "agent did not exit cleanly")
+            reports = [json.loads(line) for file in root.glob("report-*.jsonl") for line in file.read_text().splitlines()]
+            check(any(down in row.get("events", []) for row in reports), "shutdown lost the final batch")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def agent_scenarios(binary_dir, backends):
+    passed = failed = skipped = 0
+    for backend in backends:
+        if not (binary_dir / "yirangmq-agent").exists():
+            print("SKIP agent scenarios: yirangmq-agent not built", flush=True)
+            skipped += 1
+            continue
+        label = f"agent/{backend}/IT-14/watch_no_llm"
+        with tempfile.TemporaryDirectory(prefix="yirangmq-agent-") as directory:
+            root = Path(directory)
+            mq = Daemon(binary_dir, root, backend, "poll", extra_queues=("agent",))
+            try:
+                watch_no_llm(binary_dir, mq)
+                passed += 1
+                print(f"PASS {label}", flush=True)
+            except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
+                failed += 1
+                print(f"FAIL {label}: {error}", flush=True)
+                mq.log.flush()
+                for path in (root / "daemon.log", root / "agent.log"):
+                    if path.exists():
+                        print(path.read_text(errors="replace")[-8000:], flush=True)
+            finally:
+                mq.cleanup()
+    print(f"Agent scenarios: {passed} passed, {failed} failed, {skipped} skipped", flush=True)
+    return failed
+
+
 def main():
+    check(len(CASES) == 13, "IT-14/15 are reserved for agent scenarios")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("/app"))
     parser.add_argument("--backend", choices=["all", "sqlite", "filesystem", "hybrid"], default="all")
@@ -467,6 +546,7 @@ def main():
                 finally:
                     mq.cleanup()
     print(f"Operational scenarios: {passed} passed, {failed} failed", flush=True)
+    failed += agent_scenarios(binary_dir, backends)
     return 1 if failed else 0
 
 

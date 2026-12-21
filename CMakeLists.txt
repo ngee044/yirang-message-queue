@@ -26,6 +26,7 @@ project(${PROJECT_NAME} VERSION 1.0.0.0)
 
 find_package(Threads REQUIRED)
 
+option(YIRANG_BUILD_AGENT "Build MQ monitoring agent" ON)
 option(BUILD_TESTS "Build unit tests" ON)
 
 add_subdirectory(CommonLibrary)
@@ -33,6 +34,9 @@ add_subdirectory(MainMQ)
 
 # Samples
 add_subdirectory(Samples)
+if(YIRANG_BUILD_AGENT)
+	add_subdirectory(MQAgent)
+endif()
 #add_subdirectory(ExampleProject)
 
 # Tests

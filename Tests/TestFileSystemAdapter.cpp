@@ -1,6 +1,7 @@
 #include "TestHelpers.h"
 #include "FileSystemAdapter.h"
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -577,4 +578,30 @@ TEST_F(FileSystemAdapterTest, PurgeExpiredMessages)
 
 	auto [metrics, m_err] = adapter_->metrics("ttl-fq3");
 	EXPECT_EQ(metrics.ready, 2u) << "2 messages should remain (not expired + no TTL)";
+}
+
+// TC-FS-14
+TEST_F(FileSystemAdapterTest, LeaseRejectsMissingPayloadField)
+{
+	auto envelope = make_envelope("damaged");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	auto path = fs::path(temp_dir_->path()) / "fs/damaged/inbox" / (envelope.message_id + ".json");
+	auto stored = nlohmann::json::parse(std::ifstream(path));
+	ASSERT_EQ(stored.erase("payload"), 1u);
+	std::ofstream(path) << stored;
+
+	auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	EXPECT_FALSE(result.leased);
+	EXPECT_TRUE(result.error.has_value());
+	EXPECT_FALSE(result.message.has_value());
+	EXPECT_FALSE(result.lease.has_value());
+	ASSERT_TRUE(fs::exists(path));
+
+	stored["payload"] = envelope.payload_json;
+	std::ofstream(path) << stored;
+	auto recovered = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(recovered.leased) << recovered.error.value_or("");
+	ASSERT_TRUE(recovered.message.has_value());
+	EXPECT_EQ(recovered.message->attempt, 1);
+	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
 }

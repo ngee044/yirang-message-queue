@@ -233,15 +233,15 @@ TEST_F(HybridAdapterTest, LeaseMalformedPayloadRollsBack)
 	auto path = fs::path(active_dir("telemetry")) / std::format("{}.json", envelope.message_id);
 	auto backup = std::format("{}.backup", path.string());
 	fs::rename(path, backup);
+	for (auto content : { "{", "{}" })
 	{
-		std::ofstream malformed(path);
-		malformed << "{";
+		std::ofstream(path) << content;
+		auto result = adapter_->lease_next("telemetry", "worker-01", 30);
+		EXPECT_FALSE(result.leased);
+		EXPECT_TRUE(result.error.has_value());
+		EXPECT_FALSE(result.message.has_value());
+		EXPECT_FALSE(result.lease.has_value());
 	}
-
-	auto result = adapter_->lease_next("telemetry", "worker-01", 30);
-	EXPECT_FALSE(result.leased);
-	EXPECT_TRUE(result.error.has_value());
-	EXPECT_FALSE(result.lease.has_value());
 
 	fs::remove(path);
 	fs::rename(backup, path);
@@ -759,4 +759,82 @@ TEST_F(HybridAdapterTest, ExtendNonInflightLeaseFails)
 	auto [ok, err] = adapter_->extend_lease(token, 30);
 	EXPECT_FALSE(ok) << "Hybrid extend on a non-inflight message must fail";
 	EXPECT_TRUE(err.has_value());
+}
+
+// TC-HYB-13
+TEST_F(HybridAdapterTest, RedriveRequiresPayloadMove)
+{
+	auto envelope = make_envelope("redrive");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(leased.lease.has_value());
+	ASSERT_TRUE(std::get<0>(adapter_->nack(*leased.lease, "failed", false)));
+
+	auto filename = envelope.message_id + ".json";
+	auto source = fs::path(dlq_dir(envelope.queue)) / filename;
+	auto target = fs::path(active_dir(envelope.queue)) / filename;
+	auto backup = source.string() + ".backup";
+	fs::rename(source, backup);
+	auto expect_rejected = [&]()
+	{
+		auto [ok, err] = adapter_->reprocess_dlq_message(envelope.key);
+		EXPECT_FALSE(ok);
+		EXPECT_TRUE(err.has_value());
+		auto [metrics, error] = adapter_->metrics(envelope.queue);
+		ASSERT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.dlq, 1u);
+		EXPECT_EQ(metrics.ready, 0u);
+	};
+
+	expect_rejected();
+	std::ofstream(source) << "{}";
+	expect_rejected();
+	fs::remove(source);
+	fs::rename(backup, source);
+
+	std::ofstream(target) << "existing";
+	expect_rejected();
+	std::string existing;
+	std::ifstream(target) >> existing;
+	EXPECT_EQ(existing, "existing");
+	fs::remove(target);
+
+	ASSERT_TRUE(fs::remove(target.parent_path()));
+	expect_rejected();
+	ASSERT_TRUE(fs::exists(source));
+	ASSERT_TRUE(fs::create_directory(target.parent_path()));
+
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(make_hybrid_config(temp_dir_->path()).sqlite.db_path));
+	ASSERT_TRUE(db.execute("CREATE TEMP TABLE original AS SELECT value FROM kv;"));
+	ASSERT_TRUE(db.execute("UPDATE kv SET value = '{}';"));
+	expect_rejected();
+	ASSERT_TRUE(db.execute("UPDATE kv SET value = (SELECT value FROM original);"));
+
+	// Defer the constraint until COMMIT so the payload has already moved.
+	ASSERT_TRUE(db.execute(
+		"CREATE TABLE guard (key TEXT REFERENCES kv(key) DEFERRABLE INITIALLY DEFERRED);"
+		"CREATE TRIGGER fail_redrive AFTER UPDATE OF state ON msg_index "
+		"WHEN OLD.state = 'dlq' AND NEW.state = 'ready' "
+		"BEGIN INSERT INTO guard VALUES ('missing'); END;"));
+	expect_rejected();
+	EXPECT_TRUE(fs::exists(source));
+	EXPECT_FALSE(fs::exists(target));
+	ASSERT_TRUE(db.execute("DROP TRIGGER fail_redrive;"));
+
+	auto other = make_envelope(envelope.queue, R"({"data":"other"})");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(other)));
+	auto next = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(next.message.has_value());
+	ASSERT_TRUE(next.lease.has_value());
+	EXPECT_EQ(next.message->key, other.key);
+	ASSERT_TRUE(std::get<0>(adapter_->ack(*next.lease)));
+
+	ASSERT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(envelope.key)));
+	auto recovered = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(recovered.message.has_value()) << recovered.error.value_or("");
+	ASSERT_TRUE(recovered.lease.has_value());
+	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
+	EXPECT_EQ(recovered.message->attempt, 1);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*recovered.lease)));
 }

@@ -236,10 +236,14 @@ def direct_routing(mq):
 
 
 def nack_dlq(mq):
-    key = mq.publish("retry")
+    marker = "retry-센서-01"
+    attributes = {"source": "line-2", "sequence": 42}
+    key = mq.publish("retry", marker, attributes=json.dumps(attributes))
     for attempt in range(1, 4):
         result = mq.lease("retry", key)
         check(result["message"]["attempt"] == attempt, "attempt did not increase")
+        check(result["message"]["payload"] == {"deviceId": marker}, "payload changed on retry")
+        check(result["message"]["attributes"] == attributes, "attributes changed on retry")
         mq.settle("nack", result, requeue=True, reason="retry-exhausted")
     check(mq.state("retry", dlq=1), "retry limit did not move message to DLQ")
     dead = mq.ok("list_dlq", {"queue": "retry"})
@@ -249,6 +253,8 @@ def nack_dlq(mq):
     mq.ok("reprocess", {"messageKey": key})
     result = mq.lease("retry", key)
     check(result["message"]["attempt"] == 1, "redrive did not reset attempt")
+    check(result["message"]["payload"] == {"deviceId": marker}, "payload changed on redrive")
+    check(result["message"]["attributes"] == attributes, "attributes changed on redrive")
     mq.settle("ack", result)
     mq.reject("reprocess", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
     mq.empty("retry")

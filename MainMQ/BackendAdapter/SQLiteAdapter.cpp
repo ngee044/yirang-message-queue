@@ -367,14 +367,6 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 
 	std::string value_json = kv_stmt->column_text(0);
 
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		result.error = commit_result.error();
-		return result;
-	}
-
 	// Parse message envelope
 	try
 	{
@@ -384,11 +376,19 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 		msg.key = message_key;
 		msg.message_id = envelope.value("messageId", "");
 		msg.queue = envelope.value("queue", queue);
-		msg.payload_json = envelope.value("payload", "");
+		msg.payload_json = envelope.at("payload").get<std::string>();
 		msg.attributes_json = envelope.value("attributes", "");
 		msg.priority = priority;
 		msg.attempt = attempt + 1;
 		msg.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
+
+		auto commit_result = db_.commit();
+		if (!commit_result)
+		{
+			db_.rollback();
+			result.error = commit_result.error();
+			return result;
+		}
 
 		LeaseToken lease;
 		lease.lease_id = lease_id;
@@ -402,6 +402,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	}
 	catch (const json::exception& e)
 	{
+		db_.rollback();
 		result.error = std::format("failed to parse message: {}", e.what());
 	}
 
@@ -425,7 +426,7 @@ auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 
 	// Delete from msg_index (CASCADE will not delete kv, so delete explicitly)
 	std::string idx_sql = std::format(
-		"DELETE FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ?;",
+		"DELETE FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?;",
 		sqlite_config_.message_index_table
 	);
 
@@ -441,6 +442,7 @@ auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	idx_stmt->bind_text(2, lease.lease_id);
 	idx_stmt->bind_text(3, lease.lease_id);
 	idx_stmt->bind_text(4, lease.consumer_id);
+	idx_stmt->bind_int64(5, current_time_ms());
 
 	if (idx_stmt->step() != SQLITE_DONE)
 	{
@@ -451,7 +453,7 @@ auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	if (affected_rows(db_) <= 0)
 	{
 		db_.rollback();
-		return { false, "ack rejected: message is not inflight, or the lease is held by another consumer" };
+		return { false, "ack rejected: lease not held, already expired, or held by another consumer" };
 	}
 
 	// Delete from kv table
@@ -529,7 +531,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 
 		// Return to ready state
 		std::string sql = std::format(
-			"UPDATE {} SET state = 'ready', lease_until = NULL, lease_id = '', lease_consumer_id = '', available_at = ? WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ?;",
+			"UPDATE {} SET state = 'ready', lease_until = NULL, lease_id = '', lease_consumer_id = '', available_at = ? WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?;",
 			sqlite_config_.message_index_table
 		);
 
@@ -546,6 +548,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		stmt->bind_text(3, lease.lease_id);
 		stmt->bind_text(4, lease.lease_id);
 		stmt->bind_text(5, lease.consumer_id);
+		stmt->bind_int64(6, current_time_ms());
 
 		if (stmt->step() != SQLITE_DONE)
 		{
@@ -556,7 +559,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		if (affected_rows(db_) <= 0)
 		{
 			db_.rollback();
-			return { false, "nack rejected: message is not inflight, or the lease is held by another consumer" };
+			return { false, "nack rejected: lease not held, already expired, or held by another consumer" };
 		}
 
 		auto commit_result = db_.commit();
@@ -577,7 +580,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 
 		// Update state to dlq, recording reason and timestamp so list-dlq can show them. (D-13)
 		std::string idx_sql = std::format(
-			"UPDATE {} SET state = 'dlq', lease_until = NULL, lease_consumer_id = '', dlq_reason = ?, dlq_at = ? WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ?;",
+			"UPDATE {} SET state = 'dlq', lease_until = NULL, lease_consumer_id = '', dlq_reason = ?, dlq_at = ? WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?;",
 			sqlite_config_.message_index_table
 		);
 
@@ -595,6 +598,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		idx_stmt->bind_text(4, lease.lease_id);
 		idx_stmt->bind_text(5, lease.lease_id);
 		idx_stmt->bind_text(6, lease.consumer_id);
+		idx_stmt->bind_int64(7, current_time_ms());
 
 		if (idx_stmt->step() != SQLITE_DONE)
 		{
@@ -605,7 +609,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		if (affected_rows(db_) <= 0)
 		{
 			db_.rollback();
-			return { false, "nack rejected: message is not inflight, or the lease is held by another consumer" };
+			return { false, "nack rejected: lease not held, already expired, or held by another consumer" };
 		}
 
 		// Update kv value with nack reason
@@ -911,7 +915,7 @@ auto SQLiteAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std::opt
 	auto now = current_time_ms();
 
 	std::string sql = std::format(
-		"UPDATE {} SET state = 'ready', lease_until = NULL WHERE state = 'inflight' AND lease_until < ?;",
+		"UPDATE {} SET state = 'ready', lease_until = NULL WHERE state = 'inflight' AND lease_until <= ?;",
 		sqlite_config_.message_index_table
 	);
 
@@ -1035,7 +1039,7 @@ auto SQLiteAdapter::get_expired_inflight_messages(void) -> std::tuple<std::vecto
 	auto now = current_time_ms();
 
 	std::string sql = std::format(
-		"SELECT message_key, queue, attempt FROM {} WHERE state = 'inflight' AND lease_until < ?;",
+		"SELECT message_key, queue, attempt FROM {} WHERE state = 'inflight' AND lease_until <= ?;",
 		sqlite_config_.message_index_table
 	);
 

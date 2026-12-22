@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 using namespace Utilities;
 
@@ -50,6 +51,49 @@ auto add_queues(RuleSettings& rules, const Json& config, bool registered) -> voi
 		rules.thresholds.try_emplace(name, registered ? 0 : number(queue, "backlogThreshold", 0, 0));
 	}
 }
+
+auto load_llm_settings(AgentConfigurations& result, const Json& config, const std::string& program_folder)
+	-> std::expected<void, std::string>
+{
+	const auto& provider = config.at("provider");
+	auto& settings = result.provider;
+	settings.type = provider.at("type").get<std::string>();
+	if (settings.type != "anthropic" && settings.type != "scripted")
+	{
+		return std::unexpected("provider.type must be anthropic, scripted or none");
+	}
+	settings.model = provider.value("model", "claude-opus-5-5");
+	settings.effort = provider.value("effort", "medium");
+	settings.max_tokens = number(provider, "maxTokens", 16000, 1, 128000);
+	settings.api_key_env = provider.value("apiKeyEnv", "ANTHROPIC_API_KEY");
+	settings.fallbacks = provider.value("fallbacks", true);
+	settings.script_path = provider.value("scriptPath", "");
+	if (settings.model.empty() || settings.api_key_env.empty() ||
+		(settings.type == "scripted" && settings.script_path.empty()))
+	{
+		return std::unexpected("invalid provider configuration");
+	}
+	const auto& agent = config.at("agent");
+	result.max_turns = number(agent, "maxTurns", 8, 1, 64);
+	result.approval_mode = agent.value("approvalMode", "interactive");
+	if (result.approval_mode != "interactive" && result.approval_mode != "deny")
+	{
+		return std::unexpected("agent.approvalMode must be interactive or deny");
+	}
+	result.max_llm_calls_per_hour = number(config.at("watch"), "maxLlmCallsPerHour", 6);
+	result.transcript_dir = config.at("output").value("transcriptDir", "");
+	if (result.transcript_dir.empty())
+	{
+		return std::unexpected("output.transcriptDir is required in LLM mode");
+	}
+	std::ifstream prompt(std::filesystem::path(program_folder) / "agent_system_prompt.md");
+	result.system_prompt.assign(std::istreambuf_iterator<char>(prompt), std::istreambuf_iterator<char>());
+	if (result.system_prompt.empty())
+	{
+		return std::unexpected("agent_system_prompt.md is missing or empty");
+	}
+	return {};
+}
 } // namespace
 auto load_config(int argc, char* argv[]) -> std::expected<AgentConfigurations, std::string>
 try
@@ -60,10 +104,30 @@ try
 	auto& ipc = config.at("ipc");
 	auto& output = config.at("output");
 	AgentConfigurations result;
+	const std::string command = argc > 1 ? argv[1] : "";
+	if (command != "watch" && command != "ask")
+	{
+		return std::unexpected("expected watch, ask or help");
+	}
+	int first = 2;
+	if (command == "ask")
+	{
+		if (argc < 3 || !*argv[2] || std::string_view(argv[2]).starts_with("--"))
+		{
+			return std::unexpected("ask requires a question");
+		}
+		result.command = Command::Ask;
+		result.question = argv[2];
+		first = 3;
+	}
 	bool rules_only = config.at("provider").at("type") == "none";
-	for (int i = 2; i < argc; ++i)
+	for (int i = first; i < argc; ++i)
 	{
 		std::string key = argv[i];
+		if (result.command == Command::Ask && (key == "--no-llm" || key == "--max-cycles"))
+		{
+			return std::unexpected("--no-llm and --max-cycles apply to watch only");
+		}
 		if (key == "--no-llm")
 		{
 			rules_only = true;
@@ -109,9 +173,17 @@ try
 			return std::unexpected("unknown option");
 		}
 	}
+	if (rules_only && result.command == Command::Ask)
+	{
+		return std::unexpected("ask requires an LLM provider (provider.type is none)");
+	}
+	result.rules_only = rules_only;
 	if (!rules_only)
 	{
-		return std::unexpected("LLM mode is not implemented (WP-2), use --no-llm");
+		if (auto loaded = load_llm_settings(result, config, args.program_folder()); !loaded)
+		{
+			return std::unexpected(loaded.error());
+		}
 	}
 	result.id = config.at("clientId");
 	result.ipc = {ipc.at("root"), ipc.at("requestsDir"), ipc.at("responsesDir"), number(ipc, "timeoutMs", 3000)};

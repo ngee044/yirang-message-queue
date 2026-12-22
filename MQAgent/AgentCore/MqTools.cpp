@@ -57,7 +57,7 @@ auto limited(Json result) -> Json
 
 auto failure(const std::string& code, const std::string& message, bool retryable = false) -> Json
 {
-	return limited({{"is_error", true}, {"content", {{"code", code}, {"message", message}, {"retryable", retryable}}}});
+	return limited(tool_error(code, message, retryable));
 }
 
 constexpr int max_limit = 50;

@@ -1,5 +1,6 @@
 #include "MqTools.h"
 #include <gtest/gtest.h>
+#include <sstream>
 using namespace Agent;
 
 namespace
@@ -19,6 +20,19 @@ public:
 	auto counters(void) -> Counters override
 	{
 		return {};
+	}
+};
+
+class FixedApprover final : public IApprover
+{
+public:
+	bool answer = false;
+	int asked = 0;
+
+	auto approve(const std::string&, const Json&) -> bool override
+	{
+		++asked;
+		return answer;
 	}
 };
 } // namespace
@@ -63,4 +77,77 @@ TEST(AgentToolsTest, LimitsAndFailures)
 	EXPECT_EQ(result["content"]["retryable"], false);
 	client.response = {false, true, nullptr, "TIMEOUT", "timeout"};
 	EXPECT_EQ(tool->execute({{"queue", "q"}})["content"]["retryable"], true);
+}
+
+// TC-AGT-06
+TEST(AgentToolsTest, ApprovalPolicy)
+{
+	EXPECT_EQ(ToolRegistry::policy(Effect::Read, false), Policy::Bypass);
+	EXPECT_EQ(ToolRegistry::policy(Effect::Read, true), Policy::Bypass);
+	EXPECT_EQ(ToolRegistry::policy(Effect::Mutate, false), Policy::Ask);
+	EXPECT_EQ(ToolRegistry::policy(Effect::Mutate, true), Policy::Deny);
+
+	FakeClient client;
+	ToolRegistry registry;
+	ASSERT_TRUE(register_mq_tools(registry, client, true));
+	FixedApprover fixed;
+	const Json input = {{"message_key", "key"}};
+	auto result = registry.invoke("mq_reprocess_dlq", input, fixed, true);
+	EXPECT_EQ(fixed.asked, 0);
+	EXPECT_EQ(result["is_error"], true);
+	EXPECT_EQ(result["content"]["code"], "DENIED");
+	EXPECT_TRUE(client.last.is_null());
+
+	result = registry.invoke("mq_reprocess_dlq", input, fixed, false);
+	EXPECT_EQ(fixed.asked, 1);
+	EXPECT_EQ(result["is_error"], true);
+	EXPECT_EQ(result["content"]["code"], "DENIED");
+	fixed.answer = true;
+	result = registry.invoke("mq_reprocess_dlq", input, fixed, false);
+	EXPECT_EQ(result["is_error"], false);
+	EXPECT_EQ(client.last["messageKey"], "key");
+
+	result = registry.invoke("mq_health", Json::object(), fixed, true);
+	EXPECT_EQ(result["is_error"], false);
+	EXPECT_EQ(fixed.asked, 2);
+	EXPECT_EQ(registry.invoke("missing", Json::object(), fixed, false)["content"]["code"], "UNKNOWN_TOOL");
+
+	std::stop_source cancel;
+	cancel.request_stop();
+	client.last = nullptr;
+	result = registry.invoke("mq_reprocess_dlq", input, fixed, false, cancel.get_token());
+	EXPECT_EQ(fixed.asked, 3);
+	EXPECT_EQ(result["content"]["code"], "CANCELLED");
+	EXPECT_TRUE(client.last.is_null());
+
+	std::istringstream yes("y\n");
+	std::ostringstream prompt;
+	StreamApprover terminal_yes(yes, prompt);
+	EXPECT_TRUE(terminal_yes.approve("mq_reprocess_dlq", input));
+	EXPECT_NE(prompt.str().find("mq_reprocess_dlq"), std::string::npos);
+	std::istringstream no("n\n");
+	StreamApprover terminal_no(no, prompt);
+	EXPECT_FALSE(terminal_no.approve("mq_reprocess_dlq", input));
+	std::istringstream closed;
+	StreamApprover terminal_eof(closed, prompt);
+	EXPECT_FALSE(terminal_eof.approve("mq_reprocess_dlq", input));
+	DenyApprover deny;
+	EXPECT_FALSE(deny.approve("mq_reprocess_dlq", input));
+}
+
+TEST(AgentToolsTest, DefinitionsCarrySchemas)
+{
+	FakeClient client;
+	ToolRegistry registry;
+	ASSERT_TRUE(register_mq_tools(registry, client, false));
+	auto definitions = registry.definitions();
+	ASSERT_EQ(definitions.size(), 4u);
+	for (const auto& definition : definitions)
+	{
+		EXPECT_TRUE(definition.contains("name"));
+		EXPECT_TRUE(definition.contains("description"));
+		EXPECT_EQ(definition["input_schema"]["type"], "object");
+	}
+	EXPECT_EQ(definitions[1]["name"], "mq_list_dlq");
+	EXPECT_EQ(definitions[1]["input_schema"]["required"], Json::array({"queue"}));
 }

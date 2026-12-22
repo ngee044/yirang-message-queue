@@ -427,53 +427,128 @@ def check_demo_failures(binary_dir):
                         process.wait(timeout=3)
 
 
-def watch_no_llm(binary_dir, mq):
-    root = mq.root
+def prepare_agent(binary_dir, root, provider=None):
     agent = root / "yirangmq-agent"
-    shutil.copy2(binary_dir / agent.name, agent)
+    for name in (agent.name, "agent_configuration.json", "agent_system_prompt.md"):
+        shutil.copy2(binary_dir / name, root / name)
     path = root / "agent_configuration.json"
-    shutil.copy2(binary_dir / path.name, path)
     config = json.loads(path.read_text())
     config.update(queues=[{"name": "agent"}], daemonConfigPath="")
     config["watch"]["pollIntervalMs"] = 1000
     config["ipc"]["timeoutMs"] = 500
     config["output"]["reportDir"] = str(root)
+    config["output"]["transcriptDir"] = str(root)
+    config["provider"].update(provider or {})
     path.write_text(json.dumps(config))
-    mq.start()
+    return agent
+
+
+def read_rows(root, prefix):
+    rows = []
+    for report in root.glob(f"{prefix}-*.jsonl"):
+        for line in report.read_text().splitlines(keepends=True):
+            if line.endswith("\n"):
+                rows.append(json.loads(line))
+    return rows
+
+
+def run_agent(root, agent, scenario, *args):
     with (root / "agent.log").open("w") as log:
-        process = subprocess.Popen([agent, "watch", "--no-llm"], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen([agent, "watch", *args], cwd=root, stdout=log, stderr=subprocess.STDOUT)
 
         def find_row(prefix, **expected):
             check(process.poll() is None, "agent exited unexpectedly")
-            for report in root.glob(f"{prefix}-*.jsonl"):
-                for line in report.read_text().splitlines(keepends=True):
-                    if line.endswith("\n"):
-                        row = json.loads(line)
-                        if all(row.get(key) == value for key, value in expected.items()):
-                            return row
+            for row in read_rows(root, prefix):
+                if all(row.get(key) == value for key, value in expected.items()):
+                    return row
             return None
 
         try:
-            baseline = eventually(lambda: find_row("report", type="baseline"), "baseline", timeout=8)
-            check(baseline["daemonReachable"] and baseline["queues"][0]["registered"], "bad baseline")
-            key = mq.publish("agent", "agent-test")
-            lease = mq.lease("agent", key)
-            mq.settle("nack", lease, requeue=False, reason="agent-test")
-            event = eventually(lambda: find_row("events", kind="dlq.increased", queue="agent"),
-                               "DLQ increase", timeout=8)
-            check(event["payload"]["newKeys"] == [key], "wrong DLQ key")
-            batch = eventually(lambda: find_row("report", type="batch", mode="rules"), "rules report", timeout=8)
-            check(event in batch["events"] and "dlq.increased agent" in batch["summary"], "missing diagnosis")
-            mq.stop()
-            down = eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
+            scenario(find_row)
             process.terminate()
             check(process.wait(timeout=5) == 0, "agent did not exit cleanly")
-            reports = [json.loads(line) for file in root.glob("report-*.jsonl") for line in file.read_text().splitlines()]
-            check(any(down in row.get("events", []) for row in reports), "shutdown lost the final batch")
         finally:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def trigger_dlq(mq, find_row):
+    baseline = eventually(lambda: find_row("report", type="baseline"), "baseline", timeout=8)
+    check(baseline["daemonReachable"] and baseline["queues"][0]["registered"], "bad baseline")
+    key = mq.publish("agent", "agent-test")
+    lease = mq.lease("agent", key)
+    mq.settle("nack", lease, requeue=False, reason="agent-test")
+    event = eventually(lambda: find_row("events", kind="dlq.increased", queue="agent"), "DLQ increase", timeout=8)
+    check(event["payload"]["newKeys"] == [key], "wrong DLQ key")
+    return key, event
+
+
+def watch_no_llm(binary_dir, mq):
+    root = mq.root
+    agent = prepare_agent(binary_dir, root)
+    mq.start()
+
+    def scenario(find_row):
+        _, event = trigger_dlq(mq, find_row)
+        batch = eventually(lambda: find_row("report", type="batch", mode="rules"), "rules report", timeout=8)
+        check(event in batch["events"] and "dlq.increased agent" in batch["summary"], "missing diagnosis")
+        mq.stop()
+        eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
+
+    run_agent(root, agent, scenario, "--no-llm")
+    down = [row for row in read_rows(root, "events") if row["kind"] == "daemon.unreachable"]
+    check(any(down[0] in row.get("events", []) for row in read_rows(root, "report")),
+          "shutdown lost the final batch")
+
+
+def scripted_reply(stop_reason, *content):
+    return {"type": "message", "role": "assistant", "model": "scripted", "stop_reason": stop_reason,
+            "content": list(content)}
+
+
+def watch_scripted(binary_dir, mq):
+    root = mq.root
+    script = root / "provider_script.json"
+    script.write_text(json.dumps([
+        scripted_reply("tool_use", {"type": "text", "text": "Inspecting the agent queue."},
+                       {"type": "tool_use", "id": "toolu_status", "name": "mq_queue_status",
+                        "input": {"queue": "agent"}},
+                       {"type": "tool_use", "id": "toolu_dlq", "name": "mq_list_dlq",
+                        "input": {"queue": "agent", "limit": 10}}),
+        scripted_reply("end_turn", {"type": "text", "text": "IT-15 diagnosis: a message moved to the DLQ."}),
+    ]))
+    agent = prepare_agent(binary_dir, root, {"type": "scripted", "scriptPath": str(script)})
+    mq.start()
+
+    def scenario(find_row):
+        key, event = trigger_dlq(mq, find_row)
+        batch = eventually(lambda: find_row("report", type="batch", mode="llm"), "LLM diagnosis", timeout=8)
+        check(event in batch["events"] and batch["stopReason"] == "end_turn", "bad LLM batch row")
+        check(batch["assistantText"].startswith("IT-15 diagnosis"), "missing assistant text")
+        entries = [row for row in read_rows(root, "transcript") if row["request_id"] == batch["requestId"]]
+        uses = [block["id"] for row in entries if row.get("role") == "assistant"
+                for block in row["content"] if block["type"] == "tool_use"]
+        results = [block for row in entries if row.get("role") == "user"
+                   for block in row["content"] if block.get("type") == "tool_result"]
+        check(uses == ["toolu_status", "toolu_dlq"], f"unexpected tool calls: {uses}")
+        check([block["tool_use_id"] for block in results] == uses, "unpaired tool_use and tool_result")
+        check(not any(block["is_error"] for block in results), "tool call failed")
+        status = json.loads(results[0]["content"])
+        check(status["registered"] is True and status["metrics"]["dlq"] == 1, "bad mq_queue_status result")
+        dlq = json.loads(results[1]["content"])
+        check(any(message["messageKey"] == key for message in dlq["messages"]), "DLQ key missing from mq_list_dlq")
+        check(entries[-1]["type"] == "outcome" and entries[-1]["status"] == "completed", "loop did not complete")
+        mq.stop()
+        down = eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
+        fallback = eventually(lambda: find_row("report", type="batch", llmError="script_exhausted"),
+                              "rules fallback", timeout=8)
+        check(down in fallback["events"] and fallback["mode"] == "rules", "fallback row lost the event")
+
+    run_agent(root, agent, scenario)
+
+
+AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted)]
 
 
 def agent_scenarios(binary_dir, backends):
@@ -483,23 +558,25 @@ def agent_scenarios(binary_dir, backends):
             print("SKIP agent scenarios: yirangmq-agent not built", flush=True)
             skipped += 1
             continue
-        label = f"agent/{backend}/IT-14/watch_no_llm"
-        with tempfile.TemporaryDirectory(prefix="yirangmq-agent-") as directory:
-            root = Path(directory)
-            mq = Daemon(binary_dir, root, backend, "poll", extra_queues=("agent",))
-            try:
-                watch_no_llm(binary_dir, mq)
-                passed += 1
-                print(f"PASS {label}", flush=True)
-            except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError) as error:
-                failed += 1
-                print(f"FAIL {label}: {error}", flush=True)
-                mq.log.flush()
-                for path in (root / "daemon.log", root / "agent.log"):
-                    if path.exists():
-                        print(path.read_text(errors="replace")[-8000:], flush=True)
-            finally:
-                mq.cleanup()
+        for number, scenario in AGENT_CASES:
+            label = f"agent/{backend}/{number}/{scenario.__name__}"
+            with tempfile.TemporaryDirectory(prefix="yirangmq-agent-") as directory:
+                root = Path(directory)
+                mq = Daemon(binary_dir, root, backend, "poll", extra_queues=("agent",))
+                try:
+                    scenario(binary_dir, mq)
+                    passed += 1
+                    print(f"PASS {label}", flush=True)
+                except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError,
+                        subprocess.SubprocessError) as error:
+                    failed += 1
+                    print(f"FAIL {label}: {error}", flush=True)
+                    mq.log.flush()
+                    for path in (root / "daemon.log", root / "agent.log"):
+                        if path.exists():
+                            print(path.read_text(errors="replace")[-8000:], flush=True)
+                finally:
+                    mq.cleanup()
     print(f"Agent scenarios: {passed} passed, {failed} failed, {skipped} skipped", flush=True)
     return failed
 

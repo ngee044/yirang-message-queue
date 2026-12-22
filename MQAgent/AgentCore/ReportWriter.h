@@ -18,6 +18,7 @@ class ReportWriter final : public IReportSink
 {
 public:
 	auto open(const std::string& directory) -> Result;
+	auto session(void) const -> const std::string&;
 	auto event(const Json& row) -> Result override;
 	auto report(Json row) -> Result override;
 

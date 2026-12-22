@@ -39,6 +39,11 @@ auto ReportWriter::open(const std::string& directory) -> Result
 	return {};
 }
 
+auto ReportWriter::session(void) const -> const std::string&
+{
+	return session_;
+}
+
 auto ReportWriter::write(std::ofstream& stream, const Json& row) -> Result
 {
 	std::lock_guard lock(mutex_);

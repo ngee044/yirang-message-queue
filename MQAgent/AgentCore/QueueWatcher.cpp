@@ -86,8 +86,12 @@ auto QueueWatcher::queue_watcher_poll_job(void) -> Result
 		{
 			result = push_poll();
 		}
+		if (!running_)
+		{
+			return {};
+		}
 	}
-	if (!result && running_)
+	if (!result)
 	{
 		Logger::handle().write(LogTypes::Error, std::format("Polling failed: {}", result.error()));
 		failed_ = true;
@@ -100,8 +104,14 @@ auto QueueWatcher::poll(void) -> Result
 {
 	Snapshot sample;
 	auto health = client_.call("health", Json::object());
+	const bool unsent = health.error_code == "TRANSPORT";
+	if (unsent && !previous_)
+	{
+		return std::unexpected(std::format("{} under {}", health.error_message, config_.ipc.root));
+	}
 	sample.reachable = health.ok;
-	sample.timeout = health.timeout;
+	// After a good start a failed write may be transient, so it counts toward daemon.unreachable instead.
+	sample.timeout = health.timeout || unsent;
 	Json queues = Json::array();
 	for (const auto& [name, threshold] : config_.rules.thresholds)
 	{
@@ -184,6 +194,11 @@ auto QueueWatcher::poll(void) -> Result
 			return result;
 		}
 		queue_.enqueue(std::move(event));
+	}
+	if (previous_)
+	{
+		// Keep the last observation of a queue that did not answer, so its next DLQ change is still seen.
+		sample.queues.merge(previous_->queues);
 	}
 	previous_ = std::move(sample);
 	return {};

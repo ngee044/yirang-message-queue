@@ -27,11 +27,16 @@ public:
 
 	std::deque<std::expected<HttpResponse, std::string>> responses;
 	std::vector<Call> calls;
+	std::function<void(void)> on_post;
 
 	auto post(const std::string& url, const HttpHeaders& headers, const std::string& body, std::stop_token)
 		-> std::expected<HttpResponse, std::string> override
 	{
 		calls.push_back({url, headers, body});
+		if (on_post)
+		{
+			on_post();
+		}
 		if (responses.empty())
 		{
 			return std::unexpected("connection refused");
@@ -243,7 +248,7 @@ TEST(AgentProviderTest, RetriesOnlyTransientStatus)
 	EXPECT_EQ(transport.calls.size(), 1u);
 
 	waits.delays.clear();
-	transport.responses = {status(429, {{"retry-after", "inf"}}), status(429, {{"retry-after", "1e300"}}),
+	transport.responses = {status(429, {{"retry-after", "inf"}}), status(429, {{"retry-after", "60"}}),
 						   ok(message({text("ok")}, "end_turn"))};
 	ASSERT_TRUE(provider.complete(request()));
 	ASSERT_EQ(waits.delays.size(), 2u);
@@ -251,13 +256,49 @@ TEST(AgentProviderTest, RetriesOnlyTransientStatus)
 	EXPECT_LE(waits.delays[0].count(), 1500);
 	EXPECT_EQ(waits.delays[1], std::chrono::milliseconds(60000));
 
+	// Retrying before the server allows it is pointless, and waiting longer would block the consumer.
+	transport.calls.clear();
 	waits.delays.clear();
-	transport.responses = {status(429, {{"retry-after", "120"}})};
+	transport.responses = {status(429, {{"retry-after", "61"}})};
+	auto too_long = provider.complete(request());
+	ASSERT_FALSE(too_long);
+	EXPECT_EQ(too_long.error().code, "retry_exhausted");
+	EXPECT_EQ(transport.calls.size(), 1u);
+	EXPECT_TRUE(waits.delays.empty());
+
+	transport.responses = {status(429, {{"retry-after", "30"}})};
 	waits.proceed = false;
 	auto cancelled = provider.complete(request());
 	ASSERT_FALSE(cancelled);
 	EXPECT_EQ(cancelled.error().code, "cancelled");
-	EXPECT_EQ(waits.delays, (std::vector<std::chrono::milliseconds>{std::chrono::milliseconds(60000)}));
+	EXPECT_EQ(waits.delays, (std::vector<std::chrono::milliseconds>{std::chrono::milliseconds(30000)}));
+}
+
+// TC-AGT-10: cancel during a request, before a request and during the default retry wait
+TEST(AgentProviderTest, CancelEndsRequestAndRetryWait)
+{
+	for (const bool replied : {false, true})
+	{
+		FakeTransport transport;
+		std::stop_source stop;
+		transport.on_post = [&stop] { stop.request_stop(); };
+		if (replied)
+		{
+			transport.responses = {status(429, {{"retry-after", "30"}})};
+		}
+		AnthropicProvider provider(transport, {}, {"x-api-key", "sk-test-sentinel"});
+		auto cancelled = request();
+		cancelled.stop = stop.get_token();
+		const auto begin = std::chrono::steady_clock::now();
+		for (int attempt = 0; attempt < 2; ++attempt)
+		{
+			auto result = provider.complete(cancelled);
+			ASSERT_FALSE(result);
+			EXPECT_EQ(result.error().code, "cancelled");
+		}
+		EXPECT_EQ(transport.calls.size(), 1u);
+		EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(5));
+	}
 }
 
 // TC-AGT-12: stop_reason handling and verbatim replay of unknown content blocks
@@ -386,7 +427,6 @@ TEST(AgentProviderTest, SecretsAndBodiesStayOutOfLogs)
 	log.stop();
 	log.set_notification_for_database(nullptr);
 	log.database_mode(false);
-	Logger::destroy();
 
 	EXPECT_NE(logs.find("agent.request.end"), std::string::npos);
 	EXPECT_NE(logs.find("agent.provider.retry"), std::string::npos);

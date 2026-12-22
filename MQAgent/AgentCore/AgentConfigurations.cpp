@@ -27,6 +27,20 @@ auto number(const Json& values, const char* key, int fallback, int minimum = 1, 
 	return value.get<int>();
 }
 
+auto parse_file(const std::filesystem::path& path) -> Json
+{
+	std::ifstream input(path);
+	try
+	{
+		return Json::parse(input);
+	}
+	catch (const Json::parse_error& error)
+	{
+		// what() quotes the input, which may hold a key pasted there by mistake.
+		throw std::invalid_argument(std::format("{} at byte {}", path.string(), error.byte));
+	}
+}
+
 auto valid_name(const std::string& name, size_t limit) -> bool
 {
 	return !name.empty() && name.size() <= limit && name != "." && name != ".." &&
@@ -99,8 +113,7 @@ auto load_config(int argc, char* argv[]) -> std::expected<AgentConfigurations, s
 try
 {
 	ArgumentParser args(argc, argv);
-	std::ifstream input(std::filesystem::path(args.program_folder()) / "agent_configuration.json");
-	auto config = Json::parse(input);
+	auto config = parse_file(std::filesystem::path(args.program_folder()) / "agent_configuration.json");
 	auto& ipc = config.at("ipc");
 	auto& output = config.at("output");
 	AgentConfigurations result;
@@ -207,17 +220,17 @@ try
 	result.batch_size = number(watch, "maxBatchEvents", 20);
 	auto& rules = result.rules;
 	rules.cooldown_ms = 1000LL * number(watch, "cooldownSec", 600, 0);
-	rules.unreachable = number(watch, "unreachableCount", 2);
-	rules.minimum = number(watch, "errorRateMinRequests", 20);
-	rules.ratio = watch.value("errorRateRatio", 0.2);
+	rules.unreachable = number(watch, "unreachableCount", rules.unreachable);
+	rules.minimum = number(watch, "errorRateMinRequests", rules.minimum);
+	rules.ratio = watch.value("errorRateRatio", rules.ratio);
 	if (rules.ratio < 0 || rules.ratio > 1)
 	{
 		return std::unexpected("invalid error rate");
 	}
-	rules.stalled = number(watch, "stalledCycles", 6);
-	rules.retry = number(watch, "retryStormCycles", 3);
-	rules.surge = number(watch, "nackSurgePerCycle", 20);
-	rules.inflight = number(watch, "inflightSuspectCycles", 12);
+	rules.stalled = number(watch, "stalledCycles", rules.stalled);
+	rules.retry = number(watch, "retryStormCycles", rules.retry);
+	rules.surge = number(watch, "nackSurgePerCycle", rules.surge);
+	rules.inflight = number(watch, "inflightSuspectCycles", rules.inflight);
 	add_queues(rules, config, false);
 	auto path = config.value("daemonConfigPath", "");
 	if (path.empty())
@@ -226,8 +239,7 @@ try
 	}
 	else
 	{
-		std::ifstream daemon_file(path);
-		auto daemon = Json::parse(daemon_file);
+		auto daemon = parse_file(path);
 		add_queues(rules, daemon, true);
 		std::vector<std::string> names;
 		for (const auto& [name, threshold] : rules.thresholds)
@@ -242,8 +254,8 @@ try
 	}
 	return result;
 }
-catch (const std::exception&)
+catch (const std::exception& error)
 {
-	return std::unexpected("cannot read or validate agent or daemon configuration");
+	return std::unexpected(std::format("cannot read or validate agent or daemon configuration: {}", error.what()));
 }
 } // namespace Agent

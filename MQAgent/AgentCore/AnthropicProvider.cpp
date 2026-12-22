@@ -1,8 +1,6 @@
 #include "AnthropicProvider.h"
 #include "Logger.h"
-#include <algorithm>
 #include <charconv>
-#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <format>
@@ -15,7 +13,7 @@ namespace
 {
 constexpr auto api_version = "2026-10-21";
 constexpr auto fallback_beta = "server-side-fallback-2026-07-01";
-constexpr auto max_retry_after = std::chrono::milliseconds(60000);
+constexpr int64_t max_retry_after_seconds = 60;
 
 auto interruptible_wait(std::chrono::milliseconds delay, std::stop_token stop) -> bool
 {
@@ -100,18 +98,20 @@ auto AnthropicProvider::headers(void) const -> HttpHeaders
 	return headers;
 }
 
-auto AnthropicProvider::backoff(int attempt, const HttpResponse& response) -> std::chrono::milliseconds
+auto AnthropicProvider::backoff(int attempt, const HttpResponse& response) -> std::optional<std::chrono::milliseconds>
 {
 	if (auto found = response.headers.find("retry-after"); found != response.headers.end())
 	{
 		const auto& text = found->second;
-		double seconds = 0;
+		int64_t seconds = 0;
 		auto parsed = std::from_chars(text.data(), text.data() + text.size(), seconds);
-		if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && std::isfinite(seconds) &&
-			seconds >= 0)
+		if (parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && seconds >= 0)
 		{
-			const double capped = std::min(seconds * 1000, static_cast<double>(max_retry_after.count()));
-			return std::chrono::milliseconds(static_cast<int64_t>(capped));
+			if (seconds > max_retry_after_seconds)
+			{
+				return std::nullopt;
+			}
+			return std::chrono::seconds(seconds);
 		}
 	}
 	const int64_t base = 1000LL << attempt;
@@ -160,16 +160,16 @@ auto AnthropicProvider::complete(const LlmRequest& request) -> std::expected<Llm
 			return std::unexpected(
 				ProviderError{"request_rejected", std::format("HTTP {} {}", status, error_type(response->body))});
 		}
-		if (attempt >= settings_.max_retries)
+		const auto delay = backoff(attempt, *response);
+		if (attempt >= settings_.max_retries || !delay)
 		{
 			return std::unexpected(
 				ProviderError{"retry_exhausted", std::format("HTTP {} after {} retries", status, attempt)});
 		}
-		const auto delay = backoff(attempt, *response);
 		Logger::handle().write(LogTypes::Information,
 							   std::format("agent.provider.retry status={} attempt={} delay_ms={}", status, attempt + 1,
-										   delay.count()));
-		if (!wait_(delay, request.stop))
+										   delay->count()));
+		if (!wait_(*delay, request.stop))
 		{
 			return cancelled();
 		}

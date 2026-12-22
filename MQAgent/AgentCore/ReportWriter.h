@@ -1,10 +1,22 @@
 #pragma once
 #include "MqClient.h"
+#include <filesystem>
 #include <fstream>
 
 namespace Agent
 {
 using Result = std::expected<void, std::string>;
+
+class JsonlFile
+{
+public:
+	auto open(std::filesystem::path path) -> Result;
+	auto append(const Json& row) -> Result;
+
+private:
+	std::filesystem::path path_;
+	std::ofstream stream_;
+};
 
 class IReportSink
 {
@@ -23,9 +35,8 @@ public:
 	auto report(Json row) -> Result override;
 
 private:
-	auto write(std::ofstream& stream, const Json& row) -> Result;
 	std::mutex mutex_;
 	std::string session_;
-	std::ofstream events_, reports_;
+	JsonlFile events_, reports_;
 };
 } // namespace Agent

@@ -196,6 +196,11 @@ auto AgentLoop::run_turns(LoopOutcome& outcome, const Json& user_content, std::s
 			return {};
 		}
 	}
+	if (stop.stop_requested())
+	{
+		outcome.status = "cancelled";
+		return {};
+	}
 	outcome.status = "max_turns";
 	outcome.detail = std::format("stopped after {} turns", settings_.max_turns);
 	return {};

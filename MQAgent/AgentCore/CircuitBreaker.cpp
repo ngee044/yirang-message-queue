@@ -2,15 +2,16 @@
 
 namespace Agent
 {
-CircuitBreaker::CircuitBreaker(int threshold) : threshold_(threshold)
+namespace
 {
-}
+constexpr int max_consecutive_failures = 5;
+} // namespace
 
 auto CircuitBreaker::record(const std::string& tool, bool success) -> void
 {
 	auto& failures = failures_[tool];
 	failures = success ? 0 : failures + 1;
-	if (failures >= threshold_)
+	if (failures >= max_consecutive_failures)
 	{
 		tripped_ = true;
 	}

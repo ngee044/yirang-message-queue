@@ -1,7 +1,6 @@
 #pragma once
 #include "ReportWriter.h"
 #include <cstdint>
-#include <fstream>
 #include <mutex>
 
 namespace Agent
@@ -15,7 +14,7 @@ public:
 
 private:
 	std::mutex mutex_;
-	std::ofstream stream_;
+	JsonlFile file_;
 	std::string session_;
 	int64_t next_entry_ = 0;
 	int64_t next_request_ = 0;

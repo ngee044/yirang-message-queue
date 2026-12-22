@@ -36,23 +36,23 @@ auto limited(Json result) -> Json
 				  {"retryable", false},
 				  {"truncated", true}}}};
 	}
-	auto room = limit - overhead;
+	const auto room = limit - overhead;
 	auto length = std::min(text.size(), room);
-	while (length && length < text.size() && (static_cast<unsigned char>(text[length]) & 0xc0) == 0x80)
+	while (true)
 	{
-		--length;
-	}
-	preview = text.substr(0, length);
-	while (result.dump().size() > limit)
-	{
-		length /= 2;
-		while (length && (static_cast<unsigned char>(text[length]) & 0xc0) == 0x80)
+		while (length && length < text.size() && (static_cast<unsigned char>(text[length]) & 0xc0) == 0x80)
 		{
 			--length;
 		}
 		preview = text.substr(0, length);
+		const auto size = result.dump().size();
+		if (size <= limit)
+		{
+			return result;
+		}
+		// JSON escaping made the preview longer than the text; shrink by the same ratio.
+		length = length * room / (size - overhead);
 	}
-	return result;
 }
 
 auto failure(const std::string& code, const std::string& message, bool retryable = false) -> Json

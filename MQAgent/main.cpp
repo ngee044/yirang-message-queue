@@ -165,7 +165,7 @@ auto watch(const AgentConfigurations& config) -> Result
 	return stopped;
 }
 
-auto ask(const AgentConfigurations& config) -> std::expected<bool, std::string>
+auto ask(const AgentConfigurations& config) -> Result
 {
 	auto provider = make_provider(config);
 	if (!provider)
@@ -175,18 +175,18 @@ auto ask(const AgentConfigurations& config) -> std::expected<bool, std::string>
 	ReportWriter sink;
 	if (auto opened = sink.open(config.report_dir); !opened)
 	{
-		return std::unexpected(opened.error());
+		return opened;
 	}
 	MailboxMqClient client(config.ipc, config.id);
 	ToolRegistry tools;
 	if (auto registered = register_mq_tools(tools, client, config.allow_mutation); !registered)
 	{
-		return std::unexpected(registered.error());
+		return registered;
 	}
 	Transcript transcript;
 	if (auto opened = transcript.open(config.transcript_dir, sink.session()); !opened)
 	{
-		return std::unexpected(opened.error());
+		return opened;
 	}
 	StreamApprover terminal(std::cin, std::cerr);
 	DenyApprover deny;
@@ -220,17 +220,21 @@ auto ask(const AgentConfigurations& config) -> std::expected<bool, std::string>
 	}
 	if (auto written = sink.report(std::move(row)); !written)
 	{
-		return std::unexpected(written.error());
+		return written;
 	}
 	if (outcome->succeeded())
 	{
 		std::cout << outcome->assistant_text << '\n';
 	}
-	else
+	if (outcome->status != "completed")
 	{
 		std::cerr << std::format("ask ended without a diagnosis: {}\n", outcome->status);
 	}
-	return outcome->succeeded() || outcome->status == "cancelled";
+	if (outcome->succeeded() || outcome->status == "cancelled")
+	{
+		return {};
+	}
+	return std::unexpected(outcome->status);
 }
 
 auto print_usage(std::ostream& stream) -> void
@@ -265,25 +269,11 @@ auto main(int argc, char* argv[]) -> int
 	{
 		Logger::handle().write(LogTypes::Information, std::format("WARNING INC-26: {} collides with metaDir", name));
 	}
-	int code = 0;
-	if (config->command == Command::Ask)
+	const auto result = config->command == Command::Ask ? ask(*config) : watch(*config);
+	if (!result)
 	{
-		auto result = ask(*config);
-		if (!result)
-		{
-			Logger::handle().write(LogTypes::Error, std::format("Agent failed: {}", result.error()));
-		}
-		code = result && *result ? 0 : 1;
-	}
-	else
-	{
-		auto result = watch(*config);
-		if (!result)
-		{
-			Logger::handle().write(LogTypes::Error, std::format("Agent failed: {}", result.error()));
-		}
-		code = result ? 0 : 1;
+		Logger::handle().write(LogTypes::Error, std::format("Agent failed: {}", result.error()));
 	}
 	Logger::handle().stop();
-	return code;
+	return result ? 0 : 1;
 }

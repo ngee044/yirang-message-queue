@@ -39,7 +39,8 @@ public:
 private:
 	auto body(const LlmRequest& request) const -> Json;
 	auto headers(void) const -> HttpHeaders;
-	auto backoff(int attempt, const HttpResponse& response) -> std::chrono::milliseconds;
+	// Empty when the server asks for a longer wait than the agent allows.
+	auto backoff(int attempt, const HttpResponse& response) -> std::optional<std::chrono::milliseconds>;
 
 	IHttpTransport& transport_;
 	AnthropicSettings settings_;

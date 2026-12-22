@@ -34,8 +34,17 @@ auto totals(const Counters& counters) -> Counts
 	return result;
 }
 
+auto started_at(const Json& daemon) -> int64_t
+{
+	return daemon.at("timestamp").get<int64_t>() - daemon.at("uptimeMs").get<int64_t>();
+}
+
 auto reset_detected(const Json& before, const Json& now) -> bool
 {
+	if (started_at(before) != started_at(now))
+	{
+		return true;
+	}
 	for (auto group : {"requests", "commands"})
 	{
 		for (const auto& [name, count] : before.at(group).items())

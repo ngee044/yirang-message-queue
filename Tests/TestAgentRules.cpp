@@ -13,7 +13,10 @@ auto sample(int ready = 1) -> Snapshot
 	s.queues["q"] = {{{"ready", ready}, {"delayed", 0}, {"inflight", 2}, {"dlq", 0}},
 					 {{"dlq", {{"enabled", false}}}},
 					 std::set<std::string>{}};
-	s.daemon = {{"requests", {{"total", 10}, {"error", 0}}}, {"commands", {{"consume", 0}, {"nack", 0}}}};
+	s.daemon = {{"timestamp", 1000},
+				{"uptimeMs", 400},
+				{"requests", {{"total", 10}, {"error", 0}}},
+				{"commands", {{"consume", 0}, {"nack", 0}}}};
 	return s;
 }
 
@@ -52,6 +55,8 @@ TEST(AgentRulesTest, ThresholdsAndDeltas)
 	Snapshot down;
 	down.timeout = true;
 	EXPECT_TRUE(evaluate(now, down, state, rules).empty());
+	evaluate(down, now, state, rules);
+	EXPECT_TRUE(evaluate(now, down, state, rules).empty());
 	EXPECT_TRUE(has(evaluate(down, down, state, rules), "daemon.unreachable", "daemon", "alert"));
 }
 
@@ -70,11 +75,25 @@ TEST(AgentRulesTest, StreakBoundaryAndPolicy)
 	lower.queues.at("q").metrics["inflight"] = 1;
 	EXPECT_TRUE(evaluate(s, lower, state, rules).empty());
 	EXPECT_TRUE(evaluate(lower, lower, state, rules).empty());
+	// A cycle without a reply breaks the streak even though the watcher keeps comparing with the last observation.
+	auto missed = sample();
+	missed.queues.clear();
+	evaluate(s, s, state, rules);
+	evaluate(s, missed, state, rules);
+	EXPECT_TRUE(evaluate(s, s, state, rules).empty());
 	for (auto policy : {Json(nullptr), Json{{"dlq", {{"enabled", true}}}}})
 	{
 		lower.queues.at("q").policy = policy;
 		EXPECT_FALSE(has(evaluate(lower, lower, state, rules), "inflight.suspect", "queue", "suspect"));
 	}
+	rules.retry = 2;
+	auto delayed = sample();
+	delayed.queues.at("q").metrics["delayed"] = 1;
+	auto grown = delayed;
+	grown.queues.at("q").metrics["delayed"] = 2;
+	evaluate(lower, delayed, state, rules);
+	evaluate(delayed, delayed, state, rules);
+	EXPECT_FALSE(has(evaluate(delayed, grown, state, rules), "retry.storm", "queue", "suspect"));
 }
 
 TEST(AgentRulesTest, CooldownIsPerQueue)
@@ -103,6 +122,8 @@ TEST(AgentRulesTest, SelfTrafficRestartAndMetaCollision)
 	now.self["status"] = {5, 2, 0};
 	EXPECT_TRUE(evaluate(before, now, state, rules).empty());
 	now.self["status"] = {5, 0, 1};
+	EXPECT_TRUE(evaluate(before, now, state, rules).empty());
+	now.self["status"] = {6, 0, 0};
 	EXPECT_TRUE(evaluate(before, now, state, rules).empty());
 	now.self["status"] = {5, 0, 0};
 	EXPECT_TRUE(has(evaluate(before, now, state, rules), "error.rate", "daemon", "alert"));
@@ -136,4 +157,25 @@ TEST(AgentRulesTest, PartialDlqSampleDoesNotInventKeys)
 	EXPECT_EQ(events.front()["payload"]["partialKeys"], true);
 	EXPECT_TRUE(events.front()["payload"]["newKeys"].empty());
 	EXPECT_EQ(events.front()["relatedIssues"], Json::array({"INC-24"}));
+}
+
+// TC-AGT-14: a restarted daemon whose counters already caught up must not be diffed with the old process.
+TEST(AgentRulesTest, RestartIsDetectedWithoutCounterDecrease)
+{
+	RuleSettings rules;
+	RuleState state;
+	auto before = sample();
+	auto now = before;
+	now.daemon["timestamp"] = 6000;
+	now.daemon["uptimeMs"] = 5400;
+	now.daemon["requests"] = {{"total", 30}, {"error", 4}};
+	now.daemon["commands"]["nack"] = 20;
+	EXPECT_EQ(evaluate(before, now, state, rules).size(), 2u);
+
+	state = {};
+	now.daemon["uptimeMs"] = 3000;
+	now.queues.at("q").metrics["dlq"] = 1;
+	auto events = evaluate(before, now, state, rules);
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["kind"], "dlq.increased");
 }

@@ -36,7 +36,7 @@ endforeach()
 
 if(YIRANG_BUILD_AGENT)
 	set(AGENT_TEST_SOURCES TestAgentRules.cpp TestAgentEventQueue.cpp TestAgentTools.cpp TestAgentLoop.cpp
-		TestAgentProvider.cpp)
+		TestAgentProvider.cpp TestAgentWatcher.cpp)
 	foreach(TEST_SOURCE IN LISTS AGENT_TEST_SOURCES)
 		get_filename_component(TEST_NAME ${TEST_SOURCE} NAME_WE)
 		add_executable(${TEST_NAME} ${TEST_SOURCE})

@@ -27,6 +27,7 @@ struct Snapshot
 
 struct RuleSettings
 {
+	// Keys are every watched queue; 0 only disables backlog.threshold for that queue.
 	std::map<std::string, int64_t> thresholds;
 	std::vector<std::string> collisions;
 	int64_t cooldown_ms = 600000, unreachable = 2, minimum = 20, stalled = 6, retry = 3, surge = 20, inflight = 12;

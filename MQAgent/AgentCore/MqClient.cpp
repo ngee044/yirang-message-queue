@@ -21,10 +21,12 @@ auto MailboxMqClient::call(const std::string& command, const Json& payload) -> R
 	auto response = MailboxIPC::send_request(config_, id_, command, payload, config_.timeout_ms);
 	if (!response)
 	{
-		// MailboxClient exposes transport failures only as strings.
+		// MailboxClient exposes its failures only as strings.
 		bool timeout = response.error() == "timeout waiting for response";
+		bool unsent = response.error() == "failed to write request";
 		count.timeouts += timeout;
-		return {false, timeout, nullptr, timeout ? "TIMEOUT" : "TRANSPORT", response.error()};
+		return {false, timeout, nullptr, timeout ? "TIMEOUT" : unsent ? "TRANSPORT" : "INVALID_RESPONSE",
+				response.error()};
 	}
 	if (response->is_object() && response->value("ok", false))
 	{

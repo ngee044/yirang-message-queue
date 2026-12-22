@@ -23,9 +23,5 @@ target_link_libraries(MQAgentLib PUBLIC MailboxClient ThreadPool Utilities nlohm
 add_executable(yirangmq-agent main.cpp)
 target_link_libraries(yirangmq-agent PRIVATE MQAgentLib)
 foreach(RESOURCE_FILE IN ITEMS agent_configuration.json agent_system_prompt.md)
-	add_custom_command(TARGET yirangmq-agent POST_BUILD
-		COMMAND ${CMAKE_COMMAND} -E copy_if_different
-			${CMAKE_CURRENT_SOURCE_DIR}/${RESOURCE_FILE}
-			${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${RESOURCE_FILE}
-	)
+	configure_file(${RESOURCE_FILE} ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${RESOURCE_FILE} COPYONLY)
 endforeach()

@@ -190,6 +190,14 @@ TEST(AgentLoopTest, MaxTurnsStopsAndReportsReason)
 	ASSERT_TRUE(row);
 	EXPECT_EQ((*row)["llmError"], "hourly_limit");
 	EXPECT_EQ(batch_provider.requests().size(), 2u);
+
+	int64_t now = 0;
+	CallBudget window(1, [&now] { return now; });
+	EXPECT_TRUE(window.try_acquire());
+	now = 3600 * 1000 - 1;
+	EXPECT_FALSE(window.try_acquire());
+	now = 3600 * 1000;
+	EXPECT_TRUE(window.try_acquire());
 }
 
 // FR-AGT-03 in LLM mode: the batch is committed only after the transcript is written.
@@ -368,6 +376,15 @@ TEST(AgentLoopTest, CancellationPairsPendingCallsAndReturnsIdle)
 	ASSERT_TRUE(outcome);
 	EXPECT_EQ(outcome->status, "cancelled");
 	EXPECT_TRUE(unused.requests().empty());
+
+	// A cancel during the last allowed turn is still a cancel, not max_turns.
+	std::stop_source last;
+	f.client.on_call = [&last] { last.request_stop(); };
+	ScriptedProvider final_provider({reply({tool_use("t1", "mq_health")}, "tool_use")});
+	AgentLoop final_turn(final_provider, f.tools, f.approver, f.transcript, {"system", 1, false});
+	outcome = final_turn.run(Json::array({text("status")}), "ask", last.get_token());
+	ASSERT_TRUE(outcome);
+	EXPECT_EQ(outcome->status, "cancelled");
 }
 
 // TC-AGT-11

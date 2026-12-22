@@ -71,6 +71,11 @@ TEST(AgentToolsTest, LimitsAndFailures)
 	auto result = tool->execute({{"queue", "q"}});
 	EXPECT_LE(result.dump().size(), 16384u);
 	EXPECT_EQ(result["content"]["truncated"], true);
+	EXPECT_GT(result["content"]["preview"].get<std::string>().size(), 12000u);
+	client.response.data["text"] = std::string(20000, '"');
+	result = tool->execute({{"queue", "q"}});
+	EXPECT_LE(result.dump().size(), 16384u);
+	EXPECT_GT(result["content"]["preview"].get<std::string>().size(), 4096u);
 	client.response = {false, false, nullptr, "ERR_DLQ_NOT_FOUND", "backend failure"};
 	result = tool->execute({{"queue", "q"}});
 	EXPECT_EQ(result["content"]["message"], "backend failure");

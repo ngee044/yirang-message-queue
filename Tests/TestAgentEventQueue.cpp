@@ -1,6 +1,10 @@
 #include "EventConsumer.h"
 #include "TempDir.h"
 #include <gtest/gtest.h>
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
 
 using namespace Agent;
 
@@ -65,6 +69,7 @@ TEST(AgentEventQueueTest, FailedReportRetriesSameBatch)
 	EXPECT_FALSE(consumer.consume_batch());
 	auto events = sink.row["events"];
 	sink.fail = false;
+	sink.row = nullptr;
 	ASSERT_TRUE(consumer.consume_batch());
 	EXPECT_EQ(sink.row["events"], events);
 	EXPECT_EQ(sink.row["summary"], "daemon.unreachable daemon: timeouts=2");
@@ -92,3 +97,38 @@ TEST(AgentEventQueueTest, ReportsAreReadableBeforeClose)
 		}
 	}
 }
+
+#ifndef _WIN32
+// TC-AGT-04: a row cut off by a full disk must not survive the retry.
+TEST(AgentEventQueueTest, FailedAppendLeavesNoPartialRow)
+{
+	TempDir temp;
+	const auto path = temp.path_obj() / "rows.jsonl";
+	JsonlFile file;
+	ASSERT_TRUE(file.open(path));
+	ASSERT_TRUE(file.append({{"n", 1}}));
+	const Json large = {{"text", std::string(20000, 'x')}};
+
+	rlimit original{};
+	ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &original), 0);
+	auto previous = std::signal(SIGXFSZ, SIG_IGN);
+	rlimit limited = original;
+	limited.rlim_cur = 10000;
+	ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &limited), 0);
+	const bool first = file.append(large).has_value();
+	const bool second = file.append(large).has_value();
+	setrlimit(RLIMIT_FSIZE, &original);
+	std::signal(SIGXFSZ, previous);
+	EXPECT_FALSE(first);
+	EXPECT_FALSE(second);
+
+	ASSERT_TRUE(file.append(large));
+	std::ifstream input(path);
+	std::vector<Json> rows;
+	for (std::string line; std::getline(input, line);)
+	{
+		rows.push_back(Json::parse(line));
+	}
+	EXPECT_EQ(rows, (std::vector<Json>{{{"n", 1}}, large}));
+}
+#endif

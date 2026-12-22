@@ -433,9 +433,13 @@ def prepare_agent(binary_dir, root, provider=None):
         shutil.copy2(binary_dir / name, root / name)
     path = root / "agent_configuration.json"
     config = json.loads(path.read_text())
-    config.update(queues=[{"name": "agent"}], daemonConfigPath="")
-    config["watch"]["pollIntervalMs"] = 1000
-    config["ipc"]["timeoutMs"] = 500
+    # The copied configuration may point at a real service; pin every path to this root.
+    config.update(
+        clientId="yirang-agent", queues=[{"name": "agent"}], daemonConfigPath="",
+        ipc={"root": "./ipc", "requestsDir": "requests", "responsesDir": "responses", "timeoutMs": 500},
+        logging={"writeConsole": 3, "writeFile": 0, "logRoot": "./logs"},
+    )
+    config["watch"].update(pollIntervalMs=1000, unreachableCount=2)
     config["output"]["reportDir"] = str(root)
     config["output"]["transcriptDir"] = str(root)
     config["provider"].update(provider or {})
@@ -501,6 +505,18 @@ def watch_no_llm(binary_dir, mq):
     check(any(down[0] in row.get("events", []) for row in read_rows(root, "report")),
           "shutdown lost the final batch")
 
+    path = root / "agent_configuration.json"
+    config = json.loads(path.read_text())
+    config["daemonConfigPath"] = str(root / "main_mq_configuration.json")
+    path.write_text(json.dumps(config))
+    bounded = root / "bounded"
+    done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(bounded)],
+                          cwd=root, capture_output=True, text=True, timeout=10)
+    check(done.returncode == 0, f"bounded watch failed: {done.stdout}{done.stderr}")
+    rows = read_rows(bounded, "report")
+    check(len(rows) == 1 and not rows[0]["daemonReachable"], "bad bounded baseline")
+    check("background" in [queue["name"] for queue in rows[0]["queues"]], "daemon queues not loaded")
+
 
 def scripted_reply(stop_reason, *content):
     return {"type": "message", "role": "assistant", "model": "scripted", "stop_reason": stop_reason,
@@ -520,6 +536,10 @@ def watch_scripted(binary_dir, mq):
     ]))
     agent = prepare_agent(binary_dir, root, {"type": "scripted", "scriptPath": str(script)})
     mq.start()
+    asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
+    check(asked.returncode == 0 and "IT-15 diagnosis" in asked.stdout, f"ask failed: {asked.stdout}{asked.stderr}")
+    row = next(row for row in read_rows(root, "report") if row["type"] == "ask")
+    check(row["status"] == "completed" and row["turns"] == 2, "bad ask row")
 
     def scenario(find_row):
         key, event = trigger_dlq(mq, find_row)
@@ -546,6 +566,9 @@ def watch_scripted(binary_dir, mq):
         check(down in fallback["events"] and fallback["mode"] == "rules", "fallback row lost the event")
 
     run_agent(root, agent, scenario)
+    script.write_text("[]")
+    asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
+    check(asked.returncode == 1 and "script_exhausted" in asked.stderr, "ask without a diagnosis must fail")
 
 
 AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted)]
@@ -553,9 +576,10 @@ AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted)]
 
 def agent_scenarios(binary_dir, backends):
     passed = failed = skipped = 0
+    enabled = (binary_dir / "yirangmq-agent.enabled").read_text().strip() == "1"
     for backend in backends:
-        if not (binary_dir / "yirangmq-agent").exists():
-            print("SKIP agent scenarios: yirangmq-agent not built", flush=True)
+        if not enabled:
+            print("SKIP agent scenarios: YIRANG_BUILD_AGENT is off", flush=True)
             skipped += 1
             continue
         for number, scenario in AGENT_CASES:

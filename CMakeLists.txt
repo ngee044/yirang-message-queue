@@ -37,6 +37,9 @@ add_subdirectory(Samples)
 if(YIRANG_BUILD_AGENT)
 	add_subdirectory(MQAgent)
 endif()
+# Turning the option off leaves the old binary behind, so integration scenarios read this marker instead.
+file(GENERATE OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/yirangmq-agent.enabled"
+	CONTENT "$<BOOL:${YIRANG_BUILD_AGENT}>\n")
 #add_subdirectory(ExampleProject)
 
 # Tests

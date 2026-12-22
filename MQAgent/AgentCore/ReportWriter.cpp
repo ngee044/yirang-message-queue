@@ -1,7 +1,6 @@
 #include "ReportWriter.h"
-#include <filesystem>
+#include <chrono>
 #include <format>
-#include <ctime>
 #ifdef _WIN32
 #include <process.h>
 #else
@@ -9,6 +8,35 @@
 #endif
 namespace Agent
 {
+auto JsonlFile::open(std::filesystem::path path) -> Result
+{
+	path_ = std::move(path);
+	stream_.open(path_, std::ios::app);
+	if (!stream_.is_open())
+	{
+		return std::unexpected(std::format("cannot open {}", path_.filename().string()));
+	}
+	return {};
+}
+
+auto JsonlFile::append(const Json& row) -> Result
+{
+	std::error_code ec;
+	const auto size = std::filesystem::file_size(path_, ec);
+	if (stream_ << row.dump() << std::endl)
+	{
+		return {};
+	}
+	// A failed write leaves part of the row in the file and the rest in the buffer; drop both before a retry.
+	stream_.close();
+	if (!ec)
+	{
+		std::filesystem::resize_file(path_, size, ec);
+	}
+	stream_.open(path_, std::ios::app);
+	return std::unexpected(std::format("cannot write {}", path_.filename().string()));
+}
+
 auto ReportWriter::open(const std::string& directory) -> Result
 {
 	std::filesystem::path root(directory);
@@ -18,25 +46,18 @@ auto ReportWriter::open(const std::string& directory) -> Result
 	{
 		return std::unexpected("cannot create report directory");
 	}
-	auto now = std::time(nullptr);
-	std::tm utc{};
 #ifdef _WIN32
-	gmtime_s(&utc, &now);
-	auto pid = _getpid();
+	const auto pid = _getpid();
 #else
-	gmtime_r(&now, &utc);
-	auto pid = getpid();
+	const auto pid = getpid();
 #endif
-	char stamp[32];
-	std::strftime(stamp, sizeof(stamp), "%Y%m%dT%H%M%SZ", &utc);
-	session_ = std::format("{}-{}", stamp, pid);
-	events_.open(root / std::format("events-{}.jsonl", session_), std::ios::app);
-	reports_.open(root / std::format("report-{}.jsonl", session_), std::ios::app);
-	if (!events_ || !reports_)
+	const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+	session_ = std::format("{:%Y%m%dT%H%M%SZ}-{}", now, pid);
+	if (auto opened = events_.open(root / std::format("events-{}.jsonl", session_)); !opened)
 	{
-		return std::unexpected("cannot open reports");
+		return opened;
 	}
-	return {};
+	return reports_.open(root / std::format("report-{}.jsonl", session_));
 }
 
 auto ReportWriter::session(void) const -> const std::string&
@@ -44,25 +65,16 @@ auto ReportWriter::session(void) const -> const std::string&
 	return session_;
 }
 
-auto ReportWriter::write(std::ofstream& stream, const Json& row) -> Result
-{
-	std::lock_guard lock(mutex_);
-	stream.clear();
-	if (!(stream << row.dump() << std::endl))
-	{
-		return std::unexpected("report write failed");
-	}
-	return {};
-}
-
 auto ReportWriter::event(const Json& row) -> Result
 {
-	return write(events_, row);
+	std::lock_guard lock(mutex_);
+	return events_.append(row);
 }
 
 auto ReportWriter::report(Json row) -> Result
 {
+	std::lock_guard lock(mutex_);
 	row["sessionId"] = session_;
-	return write(reports_, row);
+	return reports_.append(row);
 }
 } // namespace Agent

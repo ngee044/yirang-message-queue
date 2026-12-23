@@ -69,7 +69,8 @@ namespace Utilities
 			json_message["time_stamp"] = time_stamp();
 		}
 
-		return json_message.dump();
+		// A quoted parse error can hold invalid UTF-8, and a throw on the writer thread would end the process.
+		return json_message.dump(-1, ' ', false, json::error_handler_t::replace);
 	}
 
 	std::string Log::create_message(const std::string& message) const

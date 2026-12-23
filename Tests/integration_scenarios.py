@@ -114,7 +114,7 @@ class Daemon:
     def submit(self, content, request_id):
         path = self.root / "ipc/requests" / f"{request_id}.json"
         temporary = path.with_suffix(".tmp")
-        temporary.write_text(content)
+        temporary.write_bytes(content if isinstance(content, bytes) else content.encode())
         temporary.replace(path)
         return path
 
@@ -209,6 +209,7 @@ def health_cli(mq):
 def invalid_requests(mq):
     mq.reject("publish", {"queue": "invalid", "message": "{}"}, "ERR_VALIDATION_FAILED")
     mq.reject("publish", {"queue": "invalid", "message": "{"}, "ERR_VALIDATION_FAILED")
+    mq.reject("publish", {"queue": "invalid", "message": "한글"}, "ERR_VALIDATION_FAILED")
     mq.reject("publish", {"queue": "../escape", "message": "{}"}, "ERR_INVALID_REQUEST")
     mq.reject("ack", {"messageKey": "msg_invalid:id"}, "ERR_INVALID_REQUEST")
     mq.reject("unsupported", {}, "ERR_UNKNOWN_COMMAND")
@@ -329,11 +330,15 @@ def batch(mq):
 
 
 def malformed_stale(mq):
+    # The parser's error for each of the last two quotes a byte that is not valid UTF-8 on its own.
     for content in ("{", json.dumps({"requestId": "expired", "clientId": "expired", "command": "health",
-                                    "deadlineMs": 1, "payload": {}})):
+                                    "deadlineMs": 1, "payload": {}}), b'{"requestId": "\xff"}', "한글"):
         request_id = uuid.uuid4().hex
         mq.submit(content, request_id)
-        eventually(lambda: list((mq.root / "ipc/dead").glob(f"{request_id}*")), "bad request quarantine")
+        dead = mq.root / "ipc/dead" / f"{request_id}.json"
+        reason = dead.with_suffix(".json.reason")
+        eventually(lambda: reason.exists() and reason.stat().st_size, "bad request quarantine")
+        check(dead.exists() and json.loads(reason.read_bytes())["reason"], "quarantine lost the request or its reason")
     check(mq.ok("health", {})["status"] == "ok", "bad request stopped daemon")
 
 
@@ -840,7 +845,7 @@ def main():
                     failed += 1
                     print(f"FAIL {label}: {error}", flush=True)
                     mq.log.flush()
-                    print((mq.root / "daemon.log").read_text()[-8000:], flush=True)
+                    print((mq.root / "daemon.log").read_text(errors="replace")[-8000:], flush=True)
                 finally:
                     mq.cleanup()
     print(f"Operational scenarios: {passed} passed, {failed} failed", flush=True)

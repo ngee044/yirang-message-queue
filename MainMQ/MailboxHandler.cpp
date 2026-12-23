@@ -489,7 +489,8 @@ auto MailboxHandler::write_response_file(const std::string& client_id, const Mai
 	auto filename = std::format("{}.json", response.request_id);
 	auto target_path = build_response_path(client_id, filename);
 
-	return atomic_write(target_path, response_json.dump(2));
+	// A parse error quotes the rejected bytes, which may not be valid UTF-8. A throw here would end the request worker.
+	return atomic_write(target_path, response_json.dump(2, ' ', false, json::error_handler_t::replace));
 }
 
 auto MailboxHandler::atomic_write(const std::string& target_path, const std::string& content)
@@ -552,7 +553,7 @@ auto MailboxHandler::move_to_dead(const std::string& processing_file, const std:
 		return { false, std::format("move to dead failed: {}", ec.message()) };
 	}
 
-	// Write reason file
+	// Write reason file. The reason can hold invalid UTF-8, as in write_response_file.
 	auto reason_path = dest_path + ".reason";
 	json reason_json;
 	reason_json["reason"] = reason;
@@ -561,7 +562,7 @@ auto MailboxHandler::move_to_dead(const std::string& processing_file, const std:
 	std::ofstream reason_file(reason_path);
 	if (reason_file.is_open())
 	{
-		reason_file << reason_json.dump(2);
+		reason_file << reason_json.dump(2, ' ', false, json::error_handler_t::replace);
 		reason_file.close();
 	}
 
@@ -1651,7 +1652,8 @@ auto MailboxHandler::handle_batch_consume(const MailboxRequest& request) -> Mail
 			response_data["error"] = { { "code", MailboxErrorCode::INTERNAL_ERROR }, { "message", error.value() } };
 		}
 
-		return build_success_response(request.request_id, response_data.dump());
+		// The error can quote invalid UTF-8, as in write_response_file. A throw here would lose the lease tokens.
+		return build_success_response(request.request_id, response_data.dump(-1, ' ', false, json::error_handler_t::replace));
 	}
 	catch (const json::exception& e)
 	{

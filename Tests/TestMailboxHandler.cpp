@@ -607,6 +607,29 @@ TEST_F(MailboxHandlerTest, PublishSchemaValidationFailure)
 	EXPECT_EQ((*response)["error"]["code"], "ERR_VALIDATION_FAILED");
 }
 
+TEST_F(MailboxHandlerTest, PublishNonJsonKoreanTextReturnsError)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	MessageSchema schema;
+	schema.name = "strict-schema";
+	schema.rules = { MessageValidator::required("temp") };
+	handler_->register_schema("strict-queue", schema);
+
+	json payload;
+	payload["queue"] = "strict-queue";
+	payload["message"] = "한글";
+
+	write_request(make_request_json("req-valid-3", "client-1", "publish", payload));
+
+	// The validation error quotes part of the first character, which is not valid UTF-8.
+	auto response = wait_for_response("client-1", "req-valid-3");
+	ASSERT_TRUE(response.has_value());
+	EXPECT_FALSE((*response)["ok"].get<bool>());
+	EXPECT_EQ((*response)["error"]["code"], "ERR_VALIDATION_FAILED");
+}
+
 TEST_F(MailboxHandlerTest, UnregisterSchemaAllowsAnyMessage)
 {
 	auto [ok, err] = handler_->start();
@@ -1165,6 +1188,26 @@ TEST_F(MailboxHandlerTest, MalformedJsonGoesToDead)
 	EXPECT_TRUE(found_in_dead) << "Malformed request should be moved to dead directory";
 }
 
+TEST_F(MailboxHandlerTest, InvalidUtf8GoesToDeadWithReason)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	auto file_path = config_.root + "/requests/bad-utf8.json";
+	std::ofstream file(file_path + ".tmp");
+	file << "{\"requestId\": \"\xff\"}";
+	file.close();
+	fs::rename(file_path + ".tmp", file_path);
+
+	// Files are taken in name order, so this answer means the worker outlived the bad request.
+	write_request(make_request_json("req-after-bad-utf8", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-bad-utf8").has_value());
+
+	std::ifstream reason_file(config_.root + "/dead/bad-utf8.json.reason");
+	auto reason = json::parse(reason_file)["reason"].get<std::string>();
+	EXPECT_TRUE(reason.starts_with("JSON parse error")) << reason;
+}
+
 TEST_F(MailboxHandlerTest, MissingRequestIdGoesToDead)
 {
 	auto [ok, err] = handler_->start();
@@ -1446,7 +1489,7 @@ TEST_F(MailboxHandlerTest, BatchConsumePreservesLeasesOnPartialFailure)
 	lease.consumer_id = "client-1";
 	lease.lease_until_ms = now_ms() + 30000;
 	mock_backend_->lease_results.push_back({ true, message, lease, std::nullopt });
-	mock_backend_->lease_results.push_back({ false, std::nullopt, std::nullopt, "mock lease failure" });
+	mock_backend_->lease_results.push_back({ false, std::nullopt, std::nullopt, "mock lease failure '\xed'" });
 	auto [ok, error] = handler_->start();
 	ASSERT_TRUE(ok) << error.value_or("unknown");
 
@@ -1459,7 +1502,7 @@ TEST_F(MailboxHandlerTest, BatchConsumePreservesLeasesOnPartialFailure)
 	EXPECT_EQ(data["messages"][0]["lease"]["leaseId"], lease.lease_id);
 	EXPECT_EQ(data["messages"][0]["message"]["messageKey"], message.key);
 	EXPECT_EQ(data["error"]["code"], "ERR_INTERNAL_ERROR");
-	EXPECT_EQ(data["error"]["message"], "mock lease failure");
+	EXPECT_EQ(data["error"]["message"], "mock lease failure '\xef\xbf\xbd'");
 }
 
 TEST_F(MailboxHandlerTest, RejectsUnsafeQueueBeforeDispatch)

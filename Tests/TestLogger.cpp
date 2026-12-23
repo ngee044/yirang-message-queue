@@ -1,3 +1,4 @@
+#include "Log.h"
 #include "Logger.h"
 
 #include <gtest/gtest.h>
@@ -206,4 +207,20 @@ TEST(LoggerTest, DatabaseRecordsOfAnyLevelWakeTheWriter)
 	log.stop();
 	log.set_notification_for_database(nullptr);
 	log.database_mode(false);
+}
+
+// ============================================================
+// Log::create_json() with invalid UTF-8
+//
+// A JSON parse error quotes the bytes it rejected, so a message can end in part of a character.
+// The serializer threw on such a message. On the writer thread that ended the process.
+// ============================================================
+
+TEST(LoggerTest, InvalidUtf8IsReplacedInJson)
+{
+	const auto broken = StringLog(LogTypes::Error, "last read: '\xed'").to_json();
+	EXPECT_NE(broken.find("last read: '\xef\xbf\xbd'"), std::string::npos) << broken;
+
+	const auto valid = StringLog(LogTypes::Error, "한글").to_json();
+	EXPECT_NE(valid.find("한글"), std::string::npos) << valid;
 }

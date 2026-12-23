@@ -6,6 +6,30 @@
 
 using json = nlohmann::json;
 
+namespace
+{
+	auto matches(const std::string& value, const std::string& pattern) -> bool
+	{
+#ifdef __GLIBCXX__
+		// By default libstdc++ recurses for every character, so a long value overflows the stack. Its mode without
+		// backtracking does not, but it refuses back-references. Those keep the default mode, for short values only.
+		constexpr size_t MAX_BACKTRACKING_LENGTH = 1000;
+		try
+		{
+			return std::regex_match(value, std::regex(pattern, std::regex::ECMAScript | std::regex_constants::__polynomial));
+		}
+		catch (const std::regex_error& e)
+		{
+			if (e.code() != std::regex_constants::error_complexity || value.size() > MAX_BACKTRACKING_LENGTH)
+			{
+				throw;
+			}
+		}
+#endif
+		return std::regex_match(value, std::regex(pattern));
+	}
+}
+
 auto MessageValidator::register_schema(const std::string& queue, const MessageSchema& schema) -> void
 {
 	schemas_[queue] = schema;
@@ -187,14 +211,17 @@ auto MessageValidator::validate_rule(const void* json_obj, const ValidationRule&
 		std::string value = payload[rule.field].get<std::string>();
 		try
 		{
-			std::regex pattern(rule.pattern);
-			if (!std::regex_match(value, pattern))
+			if (!matches(value, rule.pattern))
 			{
 				return make_error(std::format("field '{}' does not match pattern '{}'", rule.field, rule.pattern));
 			}
 		}
-		catch (const std::regex_error&)
+		catch (const std::regex_error& e)
 		{
+			if (e.code() == std::regex_constants::error_complexity)
+			{
+				return make_error(std::format("field '{}' is too long or complex to match against pattern '{}'", rule.field, rule.pattern));
+			}
 			return make_error(std::format("invalid regex pattern for field '{}'", rule.field));
 		}
 		break;

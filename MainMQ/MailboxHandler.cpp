@@ -16,11 +16,34 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <stdexcept>
 #include <thread>
 
 using json = nlohmann::json;
 
 using namespace Utilities;
+
+namespace
+{
+	// Copying or writing JSON recurses once per level, so deeply nested input overflows the stack of a worker thread.
+	constexpr int MAX_JSON_DEPTH = 100;
+
+	auto is_deeper_than(const json& value, int levels) -> bool
+	{
+		const auto item_is_deeper = [levels](const json& item) { return is_deeper_than(item, levels - 1); };
+		return value.is_structured() && (levels == 0 || std::any_of(value.begin(), value.end(), item_is_deeper));
+	}
+
+	auto parse_json(const std::string& text) -> json
+	{
+		auto value = json::parse(text);
+		if (is_deeper_than(value, MAX_JSON_DEPTH))
+		{
+			throw std::length_error(std::format("nested more than {} levels deep", MAX_JSON_DEPTH));
+		}
+		return value;
+	}
+}
 
 MailboxHandler::MailboxHandler(
 	std::shared_ptr<BackendAdapter> backend,
@@ -626,7 +649,7 @@ auto MailboxHandler::parse_request(const std::string& json_content, const std::s
 {
 	try
 	{
-		json req_json = json::parse(json_content);
+		json req_json = parse_json(json_content);
 
 		MailboxRequest request;
 		request.file_path = file_path;
@@ -671,7 +694,7 @@ auto MailboxHandler::parse_request(const std::string& json_content, const std::s
 
 		return { request, std::nullopt };
 	}
-	catch (const json::exception& e)
+	catch (const std::exception& e)
 	{
 		return { std::nullopt, std::format("JSON parse error: {}", e.what()) };
 	}
@@ -820,6 +843,16 @@ auto MailboxHandler::handle_publish(const MailboxRequest& request) -> MailboxRes
 			}
 		}
 
+		// Refused here because a consumer would only get the raw text back. Text that is not JSON is still accepted.
+		for (const auto* text : { &envelope.payload_json, &envelope.attributes_json })
+		{
+			if (is_deeper_than(json::parse(*text, nullptr, false), MAX_JSON_DEPTH))
+			{
+				return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST,
+					std::format("message or attributes nested more than {} levels deep", MAX_JSON_DEPTH));
+			}
+		}
+
 		// Validate message if schema is registered for this queue
 		if (validator_.has_schema(envelope.queue))
 		{
@@ -891,9 +924,9 @@ auto MailboxHandler::handle_consume_next(const MailboxRequest& request) -> Mailb
 			// Parse payload/attributes as JSON objects (not escaped strings)
 			json payload_obj;
 			json attributes_obj;
-			try { payload_obj = json::parse(msg.payload_json); }
+			try { payload_obj = parse_json(msg.payload_json); }
 			catch (...) { payload_obj = msg.payload_json; }
-			try { attributes_obj = json::parse(msg.attributes_json); }
+			try { attributes_obj = parse_json(msg.attributes_json); }
 			catch (...) { attributes_obj = msg.attributes_json; }
 
 			response_data["message"] = {
@@ -1163,14 +1196,14 @@ auto MailboxHandler::cleanup_stale_responses(void) -> void
 	auto response_base = build_path(config_.responses_dir);
 
 	std::error_code ec;
-	for (const auto& entry : std::filesystem::directory_iterator(response_base, ec))
+	for (std::filesystem::directory_iterator entry(response_base, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_directory())
+		if (!entry->is_directory(ec))
 		{
 			continue;
 		}
 
-		auto client_dir = entry.path().string();
+		auto client_dir = entry->path().string();
 		auto files = list_files(client_dir);
 
 		for (const auto& file_path : files)
@@ -1203,15 +1236,15 @@ auto MailboxHandler::cleanup_stale_dead(void) -> void
 	auto dead_dir = build_path(config_.dead_dir);
 
 	std::error_code ec;
-	for (const auto& entry : std::filesystem::directory_iterator(dead_dir, ec))
+	for (std::filesystem::directory_iterator entry(dead_dir, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_regular_file())
+		if (!entry->is_regular_file(ec))
 		{
 			continue;
 		}
 
 		std::error_code file_ec;
-		auto last_write = std::filesystem::last_write_time(entry.path(), file_ec);
+		auto last_write = std::filesystem::last_write_time(entry->path(), file_ec);
 		if (file_ec)
 		{
 			continue;
@@ -1223,7 +1256,7 @@ auto MailboxHandler::cleanup_stale_dead(void) -> void
 
 		if (file_age_ms > config_.dead_retention_ms)
 		{
-			std::filesystem::remove(entry.path(), file_ec);
+			std::filesystem::remove(entry->path(), file_ec);
 		}
 	}
 }
@@ -1250,11 +1283,12 @@ auto MailboxHandler::list_files(const std::string& dir_path) -> std::vector<std:
 		return files;
 	}
 
-	for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec))
+	// The overloads without an error code throw, for example on a link that cannot be followed, and end the worker.
+	for (std::filesystem::directory_iterator entry(dir_path, ec), end; entry != end; entry.increment(ec))
 	{
-		if (entry.is_regular_file())
+		if (entry->is_regular_file(ec))
 		{
-			auto path = entry.path();
+			auto path = entry->path();
 			if (path.extension() == ".json")
 			{
 				files.push_back(path.string());
@@ -1618,9 +1652,9 @@ auto MailboxHandler::handle_batch_consume(const MailboxRequest& request) -> Mail
 
 				json payload_obj;
 				json attributes_obj;
-				try { payload_obj = json::parse(msg.payload_json); }
+				try { payload_obj = parse_json(msg.payload_json); }
 				catch (...) { payload_obj = msg.payload_json; }
-				try { attributes_obj = json::parse(msg.attributes_json); }
+				try { attributes_obj = parse_json(msg.attributes_json); }
 				catch (...) { attributes_obj = msg.attributes_json; }
 
 				json item;

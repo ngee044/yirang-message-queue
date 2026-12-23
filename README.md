@@ -771,6 +771,7 @@ while (running)
 | 시도 횟수 필드 | `attempt` — **단수**입니다 |
 | `requeue` 기본값 | `nack`의 `requeue`는 기본 `false`. 생략하면 즉시 DLQ |
 | 소유권 | `consumerId`는 정확히 일치해야 합니다. `leaseId`는 비우면 검사를 생략하고, 넣으면 정확히 일치해야 합니다 |
+| JSON 중첩 | 요청 파일, `message`, `attributes`는 각각 100단계까지 중첩할 수 있습니다. 넘는 요청 파일은 응답 없이 `dead/`로 격리되고, 넘는 `message`나 `attributes`는 `ERR_INVALID_REQUEST`로 거부됩니다 |
 | clientId 문자셋 | `A-Z a-z 0-9 . _ -` 1~128자만 허용됩니다. 위반하면 응답 파일이 생성되지 않고 요청이 `dead/`로 격리됩니다 |
 | 가시성 타임아웃 | `consume_next`는 payload의 `visibilityTimeoutSec`을 사용합니다. 큐 정책 값은 lease 만료 회수 경로에서 쓰입니다 |
 | 작업 디렉터리 | IPC 루트는 작업 디렉터리 기준 상대 경로입니다. 데몬과 같은 곳을 가리키게 하십시오 |
@@ -793,7 +794,7 @@ while (running)
 | 오염 입력 격리 | 파싱 불가·필수 필드 누락·기한 초과·부적합 clientId 요청은 `dead/`로 이동하며 사유가 사이드카 파일로 남습니다 |
 | 경로 탈출 차단 | `clientId`·`requestId`를 경로 성분으로 검증합니다. `../`가 섞인 값은 응답 경로를 벗어나지 못하고 격리됩니다 |
 | 무한 재시도 차단 | `nack`이 `requeue=true`여도 큐 정책의 `retry.limit`에 도달하면 DLQ로 강제 라우팅됩니다 |
-| 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다 |
+| 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
 
 ### 운영·관측
 
@@ -830,7 +831,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | 스위트 | 대상 |
 |--------|------|
 | `TestSQLiteAdapter` / `TestFileSystemAdapter` / `TestHybridAdapter` | 백엔드별 저장·lease·재시도·DLQ 동작 |
-| `TestBackendContract` | 17개 계약을 SQLite/FileSystem/Hybrid에 동일하게 적용하는 파라미터화 스위트 |
+| `TestBackendContract` | 18개 계약을 SQLite/FileSystem/Hybrid에 동일하게 적용하는 파라미터화 스위트 |
 | `TestQueueManager` | lease 회수, 백오프 계산, TTL purge |
 | `TestMailboxHandler` | 요청 파싱, 명령 디스패치, 응답 생성, 격리 처리 |
 | `TestMessageValidator` | 스키마 규칙 |
@@ -838,7 +839,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestFile` / `TestLogger` / `TestConverter` | 공용 유틸리티 |
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 
-단위·계약 테스트는 318개입니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다.
+단위·계약 테스트는 337개이며, 기본 빌드에서는 감시 에이전트 시험 37개(실행 파일 6개)를 더해 374개를 실행합니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

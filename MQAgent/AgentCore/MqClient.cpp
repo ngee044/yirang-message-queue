@@ -19,7 +19,7 @@ auto MailboxMqClient::call(const std::string& command, const Json& payload) -> R
 	auto& count = counts_[command];
 	auto response = MailboxIPC::send_request(config_, id_, command, payload, config_.timeout_ms);
 	// MailboxClient exposes its failures only as strings.
-	const bool unsent = !response && response.error() == "failed to write request";
+	const bool unsent = !response && response.error().starts_with("failed to write request");
 	// The daemon never counts a request that was not written, so the rules must not subtract it either.
 	count.sent += !unsent;
 	if (!response)

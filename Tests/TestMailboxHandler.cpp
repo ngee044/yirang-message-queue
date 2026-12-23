@@ -1208,6 +1208,157 @@ TEST_F(MailboxHandlerTest, InvalidUtf8GoesToDeadWithReason)
 	EXPECT_TRUE(reason.starts_with("JSON parse error")) << reason;
 }
 
+// ---------------------------------------------------------------------------
+// Deeply nested JSON. 60,000 levels overflowed the stack of a request worker.
+// ---------------------------------------------------------------------------
+
+static auto nested_arrays(int levels) -> std::string
+{
+	return std::string(levels, '[') + std::string(levels, ']');
+}
+
+TEST_F(MailboxHandlerTest, DeeplyNestedRequestGoesToDead)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	auto file_path = config_.root + "/requests/deep.json";
+	std::ofstream file(file_path + ".tmp");
+	file << R"({"requestId":"deep","clientId":"client-1","command":"health","payload":{"extra":)" << nested_arrays(60000) << "}}";
+	file.close();
+	fs::rename(file_path + ".tmp", file_path);
+
+	// Files are taken in name order, so this answer means the worker outlived the deep request.
+	write_request(make_request_json("req-after-deep", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-deep").has_value());
+
+	std::ifstream reason_file(config_.root + "/dead/deep.json.reason");
+	auto reason = json::parse(reason_file)["reason"].get<std::string>();
+	EXPECT_TRUE(reason.starts_with("JSON parse error: nested more than")) << reason;
+}
+
+TEST_F(MailboxHandlerTest, PublishRefusesDeeplyNestedMessageAndAttributes)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	int number = 0;
+	auto publish = [&](const std::string& message, const std::string& attributes) -> json
+	{
+		auto id = std::format("req-depth-{}", ++number);
+		write_request(make_request_json(id, "client-1", "publish", { { "queue", "test" }, { "message", message }, { "attributes", attributes } }));
+		return wait_for_response("client-1", id).value_or(json::object());
+	};
+
+	for (int levels : { 101, 60000 })
+	{
+		for (const auto& refused : { publish(nested_arrays(levels), "{}"), publish("{}", nested_arrays(levels)) })
+		{
+			ASSERT_FALSE(refused.value("ok", true)) << levels;
+			EXPECT_EQ(refused["error"]["code"], "ERR_INVALID_REQUEST");
+		}
+	}
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+
+	// The limit itself, brackets inside a string and text that is not JSON are all accepted.
+	auto brackets = json({ { "text", "\"" + std::string(500, '[') } }).dump();
+	for (const auto& message : { nested_arrays(100), brackets, std::string(500, '[') })
+	{
+		EXPECT_TRUE(publish(message, nested_arrays(100)).value("ok", false)) << message.substr(0, 40);
+	}
+	EXPECT_EQ(mock_backend_->get_enqueue_calls().size(), 3u);
+}
+
+TEST_F(MailboxHandlerTest, StoredMessageBeyondTheDepthLimitIsDeliveredAsText)
+{
+	LeaseResult result;
+	result.leased = true;
+	result.message = MessageEnvelope{};
+	result.message->message_id = "deep-id";
+	result.message->key = "msg:test:deep-id";
+	result.message->queue = "test";
+	result.lease = LeaseToken{ "lease-1", "msg:test:deep-id", "worker", now_ms() + 30000 };
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	int number = 0;
+	for (int levels : { 100, 60000 })
+	{
+		const auto stored = nested_arrays(levels);
+		result.message->payload_json = stored;
+		result.message->attributes_json = stored;
+		mock_backend_->lease_results = { result, result };
+		for (const std::string command : { "consume_next", "batch_consume" })
+		{
+			auto id = std::format("req-stored-{}", ++number);
+			write_request(make_request_json(id, "client-1", command, { { "queue", "test" }, { "maxMessages", 1 } }));
+			auto response = wait_for_response("client-1", id);
+			ASSERT_TRUE(response.has_value()) << command << " " << levels;
+			const auto& data = (*response)["data"];
+			const auto& item = command == "consume_next" ? data : data["messages"][0];
+			EXPECT_EQ(item["lease"]["leaseId"], "lease-1");
+			for (const std::string field : { "payload", "attributes" })
+			{
+				const auto& delivered = item["message"][field];
+				EXPECT_EQ(delivered.is_array(), levels == 100) << command << " " << field;
+				EXPECT_EQ(delivered.is_string() ? delivered.get<std::string>() : delivered.dump(), stored) << command << " " << field;
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// A link that cannot be followed, here one to itself, must not end a worker
+// ---------------------------------------------------------------------------
+
+TEST_F(MailboxHandlerTest, UnreadableLinkInRequestsIsSkipped)
+{
+	fs::create_directories(config_.root + "/requests");
+	fs::create_symlink("loop.json", config_.root + "/requests/loop.json");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	write_request(make_request_json("req-beside-link", "client-1", "health"));
+	EXPECT_TRUE(wait_for_response("client-1", "req-beside-link").has_value());
+}
+
+TEST_F(MailboxHandlerTest, UnreadableLinksDoNotStopCleanup)
+{
+	const auto long_ago = fs::file_time_type::clock::now() - std::chrono::hours(48);
+	std::vector<std::string> old_files;
+	// Folders are read in no particular order, so eight of each make a cleanup that stops at a link leave a file.
+	for (int index = 0; index < 8; ++index)
+	{
+		for (const auto& name : { std::format("dead/old-{}.json", index), std::format("responses/client/old-{}.json", index),
+			std::format("responses/client-{}/old.json", index) })
+		{
+			const auto file_path = config_.root + "/" + name;
+			fs::create_directories(fs::path(file_path).parent_path());
+			std::ofstream(file_path) << "{}";
+			fs::last_write_time(file_path, long_ago);
+			old_files.push_back(file_path);
+		}
+		const auto link = std::format("loop-{}.json", index);
+		for (const std::string folder : { "/dead/", "/responses/", "/responses/client/" })
+		{
+			fs::create_symlink(link, config_.root + folder + link);
+		}
+	}
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!old_files.empty() && std::chrono::steady_clock::now() < deadline)
+	{
+		std::erase_if(old_files, [](const std::string& file_path) { return !fs::exists(file_path); });
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	EXPECT_EQ(old_files, std::vector<std::string>{});
+}
+
 TEST_F(MailboxHandlerTest, MissingRequestIdGoesToDead)
 {
 	auto [ok, err] = handler_->start();

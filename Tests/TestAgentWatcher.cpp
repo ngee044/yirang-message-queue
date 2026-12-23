@@ -200,6 +200,18 @@ TEST(AgentWatcherTest, UnwritableMailboxFailsButSilentDaemonDoesNot)
 	EXPECT_EQ(client.counters()["health"].timeouts, 2);
 }
 
+// TC-AGT-17: a request that cannot be encoded was not sent either.
+TEST(AgentWatcherTest, RequestThatIsNotUtf8CountsAsUnsent)
+{
+	TempDir temp;
+	MailboxMqClient client({temp.path(), "requests", "responses", 50}, "\xc7\xd1");
+	const auto reply = client.call("health", Json::object());
+	EXPECT_EQ(reply.error_code, "TRANSPORT");
+	EXPECT_NE(reply.error_message.find("invalid UTF-8"), std::string::npos) << reply.error_message;
+	EXPECT_EQ(client.counters()["health"].sent, 0);
+	EXPECT_TRUE(std::filesystem::is_empty(temp.path_obj()));
+}
+
 // TC-AGT-17: the first cycle fails on any request it cannot write; a later cycle only counts it.
 TEST(AgentWatcherTest, WriteFailureInsideCycle)
 {

@@ -61,6 +61,7 @@ class Daemon:
             "rules": [
                 {"field": "deviceId", "type": "required"},
                 {"field": "deviceId", "type": "type", "expectedType": "string"},
+                {"field": "deviceId", "type": "pattern", "value": "^[^ ]+$"},
             ],
         }
         names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
@@ -146,7 +147,7 @@ class Daemon:
 
     def reject(self, command, payload, code):
         response = self.call(command, payload)
-        check(not response["ok"], f"unexpected success: {command} {payload}")
+        check(not response["ok"], f"unexpected success: {command} {payload}"[:500])
         check(response["error"]["code"] == code, f"wrong rejection: {response}")
 
     def publish(self, queue, marker="sample", **options):
@@ -185,6 +186,7 @@ class Daemon:
         )
         check(result.returncode == (0 if success else 1),
               f"CLI {args} exit {result.returncode}: {result.stdout} {result.stderr}")
+        return result.stdout
 
 
 def health_cli(mq):
@@ -214,9 +216,25 @@ def invalid_requests(mq):
     mq.reject("ack", {"messageKey": "msg_invalid:id"}, "ERR_INVALID_REQUEST")
     mq.reject("unsupported", {}, "ERR_UNKNOWN_COMMAND")
     mq.cli("yirangmq-cli-publisher", "--queue", "invalid", "--message", "{}", success=False)
+    # The clients report an argument in another encoding themselves and send nothing.
+    euc_kr = "한글".encode("euc-kr")
+    for command in (("yirangmq-cli-publisher", "--queue", "invalid", "--message", euc_kr),
+                    ("yirangmq-cli-consumer", "consume", "--queue", euc_kr)):
+        output = mq.cli(*command, success=False)
+        check("Request failed" in output and "invalid UTF-8" in output, f"unclear client error: {output}")
+    check(not list((mq.root / "ipc/requests").iterdir()), "refused request left behind")
+    # This many levels or characters overflowed the stack of the daemon.
+    nested = "[" * 60000 + "]" * 60000
+    for options in ({"message": nested}, {"message": '{"deviceId":"x"}', "attributes": nested}):
+        mq.reject("publish", {"queue": "invalid", **options}, "ERR_INVALID_REQUEST")
+    long_id = "a" * 60000
+    mq.reject("publish", {"queue": "invalid", "message": json.dumps({"deviceId": long_id + " "})},
+              "ERR_VALIDATION_FAILED")
     mq.empty("invalid")
-    key = mq.publish("invalid")
-    mq.settle("ack", mq.lease("invalid", key))
+    key = mq.publish("invalid", long_id)
+    result = mq.lease("invalid", key)
+    check(result["message"]["payload"] == {"deviceId": long_id}, "long value changed")
+    mq.settle("ack", result)
     mq.empty("invalid")
 
 
@@ -330,9 +348,13 @@ def batch(mq):
 
 
 def malformed_stale(mq):
+    # A link that cannot be followed is left alone and must not hold up the requests beside it.
+    link = mq.root / "ipc/requests/loop.json"
+    link.symlink_to(link.name)
+    deep = '{"requestId":"deep","clientId":"deep","command":"health","payload":{"extra":%s}}' % ("[" * 60000 + "]" * 60000)
     # The parser's error for each of the last two quotes a byte that is not valid UTF-8 on its own.
     for content in ("{", json.dumps({"requestId": "expired", "clientId": "expired", "command": "health",
-                                    "deadlineMs": 1, "payload": {}}), b'{"requestId": "\xff"}', "한글"):
+                                    "deadlineMs": 1, "payload": {}}), deep, b'{"requestId": "\xff"}', "한글"):
         request_id = uuid.uuid4().hex
         mq.submit(content, request_id)
         dead = mq.root / "ipc/dead" / f"{request_id}.json"
@@ -340,6 +362,7 @@ def malformed_stale(mq):
         eventually(lambda: reason.exists() and reason.stat().st_size, "bad request quarantine")
         check(dead.exists() and json.loads(reason.read_bytes())["reason"], "quarantine lost the request or its reason")
     check(mq.ok("health", {})["status"] == "ok", "bad request stopped daemon")
+    link.unlink()
 
 
 def restart(mq):

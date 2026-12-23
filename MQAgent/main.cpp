@@ -387,11 +387,6 @@ auto main(int argc, char* argv[]) -> int
 	Logger::handle().file_mode(config->file);
 	Logger::handle().console_mode(config->console);
 	Logger::handle().log_root(config->log_root);
-	if (config->command == Command::Watch)
-	{
-		// Records below the log level are queued without waking the writer. The interval keeps them from piling up in a quiet watch.
-		Logger::handle().write_interval(100);
-	}
 	block_interrupts(true);
 	Logger::handle().start("yirangmq-agent");
 	block_interrupts(false);

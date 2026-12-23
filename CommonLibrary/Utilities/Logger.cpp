@@ -128,12 +128,13 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(type, message, time)));
-
-		if (type > log_types_)
+		// The database takes every level. Without it, a record above the console and file level has no output.
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -150,12 +151,12 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<WStringLog>(type, message, time)));
-
-		if (type > log_types_)
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<WStringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -172,12 +173,12 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U16StringLog>(type, message, time)));
-
-		if (type > log_types_)
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U16StringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -194,12 +195,12 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U32StringLog>(type, message, time)));
-
-		if (type > log_types_)
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U32StringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{

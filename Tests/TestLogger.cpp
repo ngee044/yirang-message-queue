@@ -133,3 +133,77 @@ TEST(LoggerTest, StopAlwaysEndsTheWriter)
 	log.set_notification_for_database(nullptr);
 	log.database_mode(false);
 }
+
+// ============================================================
+// Logger::write() level check
+//
+// write() used to queue every record and wake the writer only for those within the console and
+// file level. The rest stayed in memory, so an idle daemon kept growing. The database callback
+// takes every level, so it shows what write() queued while nothing else wanted the records.
+// ============================================================
+
+TEST(LoggerTest, RecordsWithoutAnOutputAreNotQueued)
+{
+	std::string queued;
+
+	auto& log = Logger::handle();
+	log.console_mode(LogTypes::Error);
+	log.file_mode(LogTypes::None);
+	log.database_mode(false);
+
+	// The writer is not running yet, so whatever is queued now arrives after start().
+	log.write(LogTypes::Error, "within the level");
+	log.write(LogTypes::Information, "above the level");
+	log.write(LogTypes::Information, std::wstring(L"above the level"));
+	log.write(LogTypes::Information, std::u16string(u"above the level"));
+	log.write(LogTypes::Information, std::u32string(U"above the level"));
+
+	log.console_mode(LogTypes::None);
+	log.database_mode(true);
+	log.set_notification_for_database(
+		[&queued](const std::string&, const std::vector<std::string>& messages) -> bool
+		{
+			for (const auto& message : messages)
+			{
+				queued += message;
+			}
+			return true;
+		});
+	log.start("level");
+	log.stop();
+
+	EXPECT_NE(queued.find("within the level"), std::string::npos);
+	EXPECT_EQ(queued.find("above the level"), std::string::npos);
+
+	log.set_notification_for_database(nullptr);
+	log.database_mode(false);
+}
+
+TEST(LoggerTest, DatabaseRecordsOfAnyLevelWakeTheWriter)
+{
+	std::promise<void> delivered;
+
+	auto& log = Logger::handle();
+	log.console_mode(LogTypes::None);
+	log.file_mode(LogTypes::None);
+	log.database_mode(true);
+	log.write_interval(0);
+	log.set_notification_for_database(
+		[&delivered](const std::string&, const std::vector<std::string>& messages) -> bool
+		{
+			if (messages.front().find("above the level") != std::string::npos)
+			{
+				delivered.set_value();
+			}
+			return true;
+		});
+	log.start("database");
+	std::this_thread::sleep_for(std::chrono::milliseconds(100)); // let the writer reach its wait
+	log.write(LogTypes::Packet, "above the level");
+
+	EXPECT_EQ(delivered.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+	log.stop();
+	log.set_notification_for_database(nullptr);
+	log.database_mode(false);
+}

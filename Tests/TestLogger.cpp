@@ -3,7 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <format>
+#include <future>
+#include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,5 +70,66 @@ TEST(LoggerTest, ConcurrentWritesAreAllDelivered)
 
 	log.set_notification_for_database(nullptr);
 	log.database_mode(false);
-	Logger::destroy();
+}
+
+// ============================================================
+// Logger::stop() wake-up
+//
+// run() checks the stop flag and then waits. stop() used to set the flag and notify without
+// mutex_, so a wake-up that fell in between was lost and the join never returned. The callback
+// runs just before that gap, and calling stop() a nanosecond later each round sweeps across it.
+// The sweep repeats because a single pass sometimes misses the gap. With one CPU it is hardly
+// ever hit, so a pass there proves little.
+// ============================================================
+
+TEST(LoggerTest, StopAlwaysEndsTheWriter)
+{
+	std::promise<void> finished;
+	std::thread watchdog(
+		[done = finished.get_future()]()
+		{
+			if (done.wait_for(std::chrono::seconds(60)) == std::future_status::timeout)
+			{
+				std::cerr << "Logger::stop() did not return" << std::endl;
+				std::_Exit(EXIT_FAILURE); // Nothing else can end the join inside stop().
+			}
+		});
+
+	std::atomic<bool> written{ false };
+
+	auto& log = Logger::handle();
+	log.console_mode(LogTypes::None);
+	log.file_mode(LogTypes::None);
+	log.log_root("no-such-directory"); // start() and stop() scan it for old logs every round
+	log.database_mode(true);
+	log.write_interval(0);
+	log.set_notification_for_database(
+		[&written](const std::string&, const std::vector<std::string>&) -> bool
+		{
+			written.store(true);
+			return true;
+		});
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+	for (int round = 0; round < 5000 && std::chrono::steady_clock::now() < deadline; ++round)
+	{
+		written.store(false);
+		log.start("stop");
+		while (!written.load())
+		{
+			std::this_thread::yield();
+		}
+
+		const auto stop_at = std::chrono::steady_clock::now() + std::chrono::nanoseconds(round % 1000);
+		while (std::chrono::steady_clock::now() < stop_at)
+		{
+		}
+		log.stop();
+	}
+
+	finished.set_value();
+	watchdog.join();
+
+	log.set_notification_for_database(nullptr);
+	log.database_mode(false);
 }

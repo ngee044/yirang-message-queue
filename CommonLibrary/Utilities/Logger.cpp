@@ -214,8 +214,14 @@ namespace Utilities
 			return;
 		}
 
-		thread_stop_.store(true);
-		condition_.notify_one();
+		{
+			// run() checks thread_stop_ under mutex_ and then waits. Without the lock this wake-up
+			// could fall in between and be lost, and the join below would never return.
+			std::scoped_lock<std::mutex> guard(mutex_);
+
+			thread_stop_.store(true);
+			condition_.notify_one();
+		}
 
 		if (thread_->joinable())
 		{

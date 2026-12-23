@@ -343,7 +343,8 @@ auto ask(const AgentConfigurations& config) -> Result
 	}
 	if (outcome->succeeded())
 	{
-		std::cout << outcome->assistant_text << '\n';
+		// One write, so the log writer cannot get in before the newline.
+		std::cout << std::format("{}\n", outcome->assistant_text);
 	}
 	if (outcome->status != "completed")
 	{
@@ -386,8 +387,11 @@ auto main(int argc, char* argv[]) -> int
 	Logger::handle().file_mode(config->file);
 	Logger::handle().console_mode(config->console);
 	Logger::handle().log_root(config->log_root);
-	// Logger::stop can lose its own wake-up and wait forever; with an interval the writer thread looks again.
-	Logger::handle().write_interval(100);
+	if (config->command == Command::Watch)
+	{
+		// Records below the log level are queued without waking the writer. The interval keeps them from piling up in a quiet watch.
+		Logger::handle().write_interval(100);
+	}
 	block_interrupts(true);
 	Logger::handle().start("yirangmq-agent");
 	block_interrupts(false);

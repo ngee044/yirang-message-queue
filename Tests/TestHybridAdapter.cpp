@@ -251,6 +251,30 @@ TEST_F(HybridAdapterTest, LeaseMalformedPayloadRollsBack)
 	EXPECT_EQ(recovered.message->attempt, 1);
 }
 
+TEST_F(HybridAdapterTest, LeaseUnreadablePayloadRollsBack)
+{
+	if (!fs::exists(unreadable_file))
+	{
+		GTEST_SKIP() << "This system has no file that fails when it is read";
+	}
+
+	auto envelope = make_envelope("telemetry");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	auto path = fs::path(active_dir("telemetry")) / (envelope.message_id + ".json");
+	auto backup = path.string() + ".backup";
+	fs::rename(path, backup);
+	fs::create_symlink(unreadable_file, path);
+
+	auto result = adapter_->lease_next("telemetry", "worker-01", 30);
+	EXPECT_FALSE(result.leased);
+	EXPECT_TRUE(result.error.has_value());
+
+	fs::rename(backup, path);
+	auto recovered = adapter_->lease_next("telemetry", "worker-01", 30);
+	ASSERT_TRUE(recovered.message.has_value()) << recovered.error.value_or("");
+	EXPECT_EQ(recovered.message->attempt, 1);
+}
+
 TEST_F(HybridAdapterTest, AckDeletesPayload)
 {
 	auto env = make_envelope("jobs", R"({"action":"build"})");
@@ -500,6 +524,56 @@ TEST_F(HybridAdapterTest, ConsistencyMissingPayload)
 		}
 	}
 	EXPECT_TRUE(found_missing) << "Should find the specific missing payload issue";
+}
+
+// ---------------------------------------------------------------------------
+// Links that cannot be followed do not end the check, not even one in place of
+// archive/. A queue whose messages cannot be listed is left out of it: reported as
+// missing, they would go to the DLQ.
+// ---------------------------------------------------------------------------
+TEST_F(HybridAdapterTest, ConsistencySkipsUnreadableLinks)
+{
+	for (int index = 0; index < 8; ++index)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("links"))));
+		const auto queue = std::format("not-indexed-{}", index);
+		fs::create_directories(active_dir(queue));
+		std::ofstream(active_dir(queue) + "/orphan.json") << "{}";
+		fs::create_symlink("archive", archive_dir(queue));
+		add_unreadable_link(payload_root(), index);
+		add_unreadable_link(active_dir("links"), index);
+	}
+	std::ofstream(active_dir("links") + "/orphan.json") << "{}";
+
+	auto [report, check_err] = adapter_->check_consistency("");
+	EXPECT_FALSE(check_err.has_value()) << check_err.value_or("");
+	EXPECT_EQ(report.orphan_payloads, 9);
+	EXPECT_EQ(report.missing_payloads, 0);
+}
+
+TEST_F(HybridAdapterTest, UnlistedPayloadsAreNotReportedMissing)
+{
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("unlisted"))));
+	const auto dead = adapter_->lease_next("unlisted", "worker-01", 30);
+	ASSERT_TRUE(dead.leased);
+	ASSERT_TRUE(std::get<0>(adapter_->nack(*dead.lease, "failed", false)));
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("unlisted"))));
+
+	for (const auto& folder : { active_dir("unlisted"), dlq_dir("unlisted") })
+	{
+		fs::rename(folder, folder + ".backup");
+		fs::create_symlink(fs::path(folder).filename(), folder);
+
+		auto [report, check_err] = adapter_->check_consistency("unlisted");
+		EXPECT_EQ(report.missing_payloads, 0) << folder;
+		EXPECT_EQ(std::get<0>(adapter_->repair_consistency(report)), 0) << folder;
+
+		fs::remove(folder);
+		fs::rename(folder + ".backup", folder);
+	}
+
+	auto result = adapter_->lease_next("unlisted", "worker-01", 30);
+	EXPECT_TRUE(result.leased) << result.error.value_or("no message");
 }
 
 // ---------------------------------------------------------------------------

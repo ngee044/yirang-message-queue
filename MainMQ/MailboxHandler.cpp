@@ -476,8 +476,16 @@ auto MailboxHandler::read_request_file(const std::string& file_path)
 		return { std::nullopt, std::format("cannot open file: {}", file_path) };
 	}
 
-	std::string content((std::istreambuf_iterator<char>(file)),
-		std::istreambuf_iterator<char>());
+	std::string content;
+	try
+	{
+		content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	}
+	catch (const std::ios_base::failure& e)
+	{
+		// libstdc++ throws when a read fails, for example with EIO.
+		return { std::nullopt, std::format("cannot read file: {}: {}", file_path, e.what()) };
+	}
 	file.close();
 
 	return parse_request(content, file_path);

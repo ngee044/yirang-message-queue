@@ -4,6 +4,7 @@
 #include "Logger.h"
 #include "TempDir.h"
 
+#include <filesystem>
 #include <format>
 #include <string>
 
@@ -81,6 +82,17 @@ inline auto make_hybrid_config(const std::string& temp_dir) -> BackendConfig
 	config.filesystem.dlq_dir = "dlq";
 	config.filesystem.meta_dir = "meta";
 	return config;
+}
+
+// Reading this file fails with EIO on Linux. Other systems do not have it, so a link to it leads nowhere there.
+inline const std::filesystem::path unreadable_file = "/proc/self/mem";
+
+// Helper: add a link to itself, whose status cannot be read. Folders are read in no particular order, so tests
+// add eight of them in turn with eight files: a scan that stops at a link then misses a file.
+inline auto add_unreadable_link(const std::filesystem::path& folder, int index) -> void
+{
+	const auto link = std::format("loop-{}.json", index);
+	std::filesystem::create_symlink(link, folder / link);
 }
 
 // Helper: initialize logger for tests (silent mode)

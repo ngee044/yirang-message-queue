@@ -712,22 +712,25 @@ nlohmann::json payload;
 payload["queue"]   = "telemetry";
 payload["message"] = frame.dump();          // 주의: JSON 텍스트(문자열)로 넣는다
 
-auto [sent, response] = MailboxIPC::send_request(config, "sensor-gateway", "publish", payload, 5000);
+auto response = MailboxIPC::send_request(config, "sensor-gateway", "publish", payload, 5000);
 
-if (!sent)                                   // 전송·응답 수신 실패. response["error"]는 문자열
+if (!response)                               // 전송·응답 수신 실패. response.error()는 문자열
 {
     return;
 }
-if (!response.value("ok", false))            // 명령 실패. response["error"]는 {code, message} 객체
+if (!response->value("ok", false))           // 명령 실패. (*response)["error"]는 {code, message} 객체
 {
     return;
 }
-auto message_key = response["data"]["messageKey"].get<std::string>();
+auto message_key = (*response)["data"]["messageKey"].get<std::string>();
 ```
 
 소비 루프는 다음 형태가 됩니다. 롱폴링이 없으므로 대기는 애플리케이션이 담당합니다.
 
 ```cpp
+#include <chrono>
+#include <thread>
+
 nlohmann::json ask;
 ask["queue"]                = "telemetry";
 ask["consumerId"]           = "worker-01";
@@ -735,14 +738,14 @@ ask["visibilityTimeoutSec"] = 30;
 
 while (running)
 {
-    auto [sent, response] = MailboxIPC::send_request(config, "worker-01", "consume_next", ask, 5000);
-    if (!sent || !response.value("ok", false))
+    auto response = MailboxIPC::send_request(config, "worker-01", "consume_next", ask, 5000);
+    if (!response || !response->value("ok", false))
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         continue;
     }
 
-    const auto& data = response["data"];
+    const auto& data = (*response)["data"];
     if (data["message"].is_null())            // 빈 큐는 오류가 아니다
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -839,7 +842,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestFile` / `TestLogger` / `TestConverter` | 공용 유틸리티 |
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 
-단위·계약 테스트는 337개이며, 기본 빌드에서는 감시 에이전트 시험 37개(실행 파일 6개)를 더해 374개를 실행합니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다.
+단위·계약 테스트는 345개이며, 기본 빌드에서는 감시 에이전트 시험 37개(실행 파일 6개)를 더해 382개를 실행합니다. macOS에서는 읽기 오류를 만들 수 없어 그 가운데 2개를 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

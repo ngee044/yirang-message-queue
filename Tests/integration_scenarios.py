@@ -18,6 +18,9 @@ import time
 import traceback
 import uuid
 
+# Reading this file fails with EIO on Linux. macOS does not have it.
+UNREADABLE = Path("/proc/self/mem")
+
 
 def check(condition, message):
     if not condition:
@@ -65,7 +68,7 @@ class Daemon:
             ],
         }
         names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
-                 "delay", "ttl", "concurrent", "batch", "restart", "background"]
+                 "delay", "ttl", "concurrent", "batch", "damaged", "restart", "background"]
         names.extend(extra_queues)
         config["queues"] = []
         for name in names:
@@ -115,7 +118,10 @@ class Daemon:
     def submit(self, content, request_id):
         path = self.root / "ipc/requests" / f"{request_id}.json"
         temporary = path.with_suffix(".tmp")
-        temporary.write_bytes(content if isinstance(content, bytes) else content.encode())
+        if isinstance(content, Path):
+            temporary.symlink_to(content)
+        else:
+            temporary.write_bytes(content if isinstance(content, bytes) else content.encode())
         temporary.replace(path)
         return path
 
@@ -352,9 +358,10 @@ def malformed_stale(mq):
     link = mq.root / "ipc/requests/loop.json"
     link.symlink_to(link.name)
     deep = '{"requestId":"deep","clientId":"deep","command":"health","payload":{"extra":%s}}' % ("[" * 60000 + "]" * 60000)
-    # The parser's error for each of the last two quotes a byte that is not valid UTF-8 on its own.
+    # The parser's error for each of the last two texts quotes a byte that is not valid UTF-8 on its own.
     for content in ("{", json.dumps({"requestId": "expired", "clientId": "expired", "command": "health",
-                                    "deadlineMs": 1, "payload": {}}), deep, b'{"requestId": "\xff"}', "한글"):
+                                    "deadlineMs": 1, "payload": {}}), deep, b'{"requestId": "\xff"}', "한글",
+                    *([UNREADABLE] if UNREADABLE.exists() else [])):
         request_id = uuid.uuid4().hex
         mq.submit(content, request_id)
         dead = mq.root / "ipc/dead" / f"{request_id}.json"
@@ -363,6 +370,22 @@ def malformed_stale(mq):
         check(dead.exists() and json.loads(reason.read_bytes())["reason"], "quarantine lost the request or its reason")
     check(mq.ok("health", {})["status"] == "ok", "bad request stopped daemon")
     link.unlink()
+    # Links like this in the folders of a queue, or a stored message that cannot be read, must not stop it either.
+    key = mq.publish("damaged", "kept")
+    stored = next((mq.root / "data").rglob(key.rsplit(":", 1)[1] + ".json"), None)
+    links = [stored.with_name("loop.json"), stored.parent.with_name("dlq") / "loop.json"] if stored else []
+    for link in links:
+        link.symlink_to(link.name)
+    if stored and UNREADABLE.exists():
+        kept = stored.rename(stored.with_suffix(".kept"))
+        stored.symlink_to(UNREADABLE)
+        mq.reject("consume", {"queue": "damaged", "consumerId": "worker"}, "ERR_INTERNAL_ERROR")
+        kept.replace(stored)
+    check(mq.state("damaged", ready=1), "message lost beside links")
+    mq.settle("ack", mq.lease("damaged", key))
+    mq.empty("damaged")
+    for link in links:
+        link.unlink()
 
 
 def restart(mq):

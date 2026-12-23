@@ -1253,6 +1253,11 @@ auto HybridAdapter::read_message(const std::string& queue, const std::string& me
 	{
 		return { std::nullopt, "invalid stored envelope or payload" };
 	}
+	catch (const std::ios_base::failure& e)
+	{
+		// libstdc++ throws when a read fails, for example with EIO.
+		return { std::nullopt, std::format("cannot read payload file: {}", e.what()) };
+	}
 }
 
 auto HybridAdapter::move_payload_to_archive(const std::string& queue, const std::string& message_id)
@@ -1541,11 +1546,11 @@ auto HybridAdapter::get_all_queues(void) -> std::vector<std::string>
 	std::error_code ec;
 	if (std::filesystem::exists(payload_root_, ec))
 	{
-		for (const auto& entry : std::filesystem::directory_iterator(payload_root_, ec))
+		for (std::filesystem::directory_iterator entry(payload_root_, ec), end; entry != end; entry.increment(ec))
 		{
-			if (entry.is_directory())
+			if (entry->is_directory(ec))
 			{
-				std::string queue_name = entry.path().filename().string();
+				std::string queue_name = entry->path().filename().string();
 				if (std::find(queues.begin(), queues.end(), queue_name) == queues.end())
 				{
 					queues.push_back(queue_name);
@@ -1565,22 +1570,27 @@ auto HybridAdapter::list_payload_files(const std::string& queue, const std::stri
 	std::string dir_path = std::format("{}/{}/{}", payload_root_, queue, subdir);
 
 	std::error_code ec;
-	if (!std::filesystem::exists(dir_path, ec))
+	if (!std::filesystem::exists(dir_path, ec) && !ec)
 	{
 		return { message_ids, std::nullopt };
 	}
 
-	for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec))
+	std::error_code status_ec;
+	for (std::filesystem::directory_iterator entry(dir_path, ec), end; entry != end; entry.increment(ec))
 	{
-		if (entry.is_regular_file())
+		if (entry->is_regular_file(status_ec))
 		{
-			std::string filename = entry.path().filename().string();
+			std::string filename = entry->path().filename().string();
 			// Remove .json extension
 			if (filename.size() > 5 && filename.substr(filename.size() - 5) == ".json")
 			{
 				message_ids.push_back(filename.substr(0, filename.size() - 5));
 			}
 		}
+	}
+	if (ec)
+	{
+		return { message_ids, std::format("cannot list {}: {}", dir_path, ec.message()) };
 	}
 
 	return { message_ids, std::nullopt };
@@ -1731,6 +1741,17 @@ auto HybridAdapter::check_consistency(const std::string& queue)
 		auto [active_files, active_files_error] = list_payload_files(q, "active");
 		auto [dlq_files, dlq_files_error] = list_payload_files(q, "dlq");
 		auto [archive_files, archive_files_error] = list_payload_files(q, "archive");
+		auto list_error = active_files_error ? active_files_error : dlq_files_error;
+		if (list_error.has_value())
+		{
+			// Payloads left out of a list would be reported as missing, and repair would move their messages to the DLQ.
+			// The archive is only searched for stale files, so a part of its list does no harm.
+			Logger::handle().write(
+				LogTypes::Error,
+				std::format("Failed to list payload files for queue {}: {}", q, list_error.value())
+			);
+			continue;
+		}
 
 		// Check for orphan payloads in active/ (file exists but no index)
 		for (const auto& file_id : active_files)

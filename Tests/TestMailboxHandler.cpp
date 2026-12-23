@@ -1254,7 +1254,7 @@ TEST_F(MailboxHandlerTest, PublishRefusesDeeplyNestedMessageAndAttributes)
 	{
 		for (const auto& refused : { publish(nested_arrays(levels), "{}"), publish("{}", nested_arrays(levels)) })
 		{
-			ASSERT_FALSE(refused.value("ok", true)) << levels;
+			ASSERT_FALSE(refused.value("ok", true)) << levels << " " << refused.dump();
 			EXPECT_EQ(refused["error"]["code"], "ERR_INVALID_REQUEST");
 		}
 	}
@@ -1264,7 +1264,8 @@ TEST_F(MailboxHandlerTest, PublishRefusesDeeplyNestedMessageAndAttributes)
 	auto brackets = json({ { "text", "\"" + std::string(500, '[') } }).dump();
 	for (const auto& message : { nested_arrays(100), brackets, std::string(500, '[') })
 	{
-		EXPECT_TRUE(publish(message, nested_arrays(100)).value("ok", false)) << message.substr(0, 40);
+		const auto accepted = publish(message, nested_arrays(100));
+		EXPECT_TRUE(accepted.value("ok", false)) << message.substr(0, 40) << " " << accepted.dump();
 	}
 	EXPECT_EQ(mock_backend_->get_enqueue_calls().size(), 3u);
 }
@@ -1328,7 +1329,6 @@ TEST_F(MailboxHandlerTest, UnreadableLinksDoNotStopCleanup)
 {
 	const auto long_ago = fs::file_time_type::clock::now() - std::chrono::hours(48);
 	std::vector<std::string> old_files;
-	// Folders are read in no particular order, so eight of each make a cleanup that stops at a link leave a file.
 	for (int index = 0; index < 8; ++index)
 	{
 		for (const auto& name : { std::format("dead/old-{}.json", index), std::format("responses/client/old-{}.json", index),
@@ -1340,10 +1340,9 @@ TEST_F(MailboxHandlerTest, UnreadableLinksDoNotStopCleanup)
 			fs::last_write_time(file_path, long_ago);
 			old_files.push_back(file_path);
 		}
-		const auto link = std::format("loop-{}.json", index);
-		for (const std::string folder : { "/dead/", "/responses/", "/responses/client/" })
+		for (const std::string folder : { "/dead", "/responses", "/responses/client" })
 		{
-			fs::create_symlink(link, config_.root + folder + link);
+			add_unreadable_link(config_.root + folder, index);
 		}
 	}
 
@@ -1357,6 +1356,28 @@ TEST_F(MailboxHandlerTest, UnreadableLinksDoNotStopCleanup)
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
 	EXPECT_EQ(old_files, std::vector<std::string>{});
+}
+
+TEST_F(MailboxHandlerTest, UnreadableRequestFileGoesToDead)
+{
+	if (!fs::exists(unreadable_file))
+	{
+		GTEST_SKIP() << "This system has no file that fails when it is read";
+	}
+
+	fs::create_directories(config_.root + "/requests");
+	fs::create_symlink(unreadable_file, config_.root + "/requests/bad-read.json");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	// Files are taken in name order, so this answer means the worker outlived the unreadable request.
+	write_request(make_request_json("req-after-bad-read", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-bad-read").has_value());
+
+	std::ifstream reason_file(config_.root + "/dead/bad-read.json.reason");
+	auto reason = json::parse(reason_file)["reason"].get<std::string>();
+	EXPECT_TRUE(reason.starts_with("cannot read file")) << reason;
 }
 
 TEST_F(MailboxHandlerTest, MissingRequestIdGoesToDead)

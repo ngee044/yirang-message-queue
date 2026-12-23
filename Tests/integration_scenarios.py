@@ -15,6 +15,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import traceback
 import uuid
 
 
@@ -627,11 +628,11 @@ def watch_scripted(binary_dir, mq):
     batches = [row for row in read_rows(stopped, "report") if row["type"] == "batch"]
     check([row.get("llmError") for row in batches] == ["cancelled"], f"signal ignored: {batches}")
 
-    # So does a signal during the tool calls of an ask.
-    log = root / "agent.log"
-    run_agent(root, agent, lambda _: eventually(lambda: "agent.tool.call" in log.read_text(), "tool call"), "why?",
-              command="ask")
-    check("without a diagnosis: cancelled" in log.read_text(), "ask ignored the signal")
+    # So does a signal during the tool calls of an ask, which start once the question and the reply are on record.
+    known = len(read_rows(root, "transcript"))
+    run_agent(root, agent, lambda _: eventually(lambda: len(read_rows(root, "transcript")) >= known + 2, "tool calls"),
+              "why?", command="ask")
+    check("without a diagnosis: cancelled" in (root / "agent.log").read_text(), "ask ignored the signal")
 
     script.write_text("[]")
     asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
@@ -668,33 +669,55 @@ def answer_prompt(root, agent, answer):
     check(code == 0, f"ask on a terminal ended with {code}: {output.decode(errors='replace')}")
 
 
-def signal_background_ask(root, agent):
-    """Signal an ask that the kernel stopped because it needed the terminal from the background."""
+def terminal_session(play, failure):
+    """Let play() lead a new terminal session in a child, which has to end with exit code 0."""
     leader, terminal = pty.fork()
-    if leader == 0:  # Plays the shell: without a parent in its session the agent would not be stopped.
+    if leader == 0:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)  # Under nohup the hang-up below would end nothing.
         code = 1
         try:
-            if hasattr(os, "sched_setaffinity"):  # A signal taken by the wrong thread only shows reliably on one CPU.
-                os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
-            process = subprocess.Popen([agent, "ask", "reprocess"], cwd=root, preexec_fn=os.setpgrp)
-            try:
-                eventually(lambda: os.WIFSTOPPED(os.waitpid(process.pid, os.WNOHANG | os.WUNTRACED)[1]), "stopped")
-                process.send_signal(signal.SIGTERM)
-                process.send_signal(signal.SIGCONT)
-                code = process.wait(timeout=5)
-            finally:
-                process.kill()
+            code = play()
+        except Exception:
+            traceback.print_exc()
         finally:
             os._exit(code)  # Never return into the runner from here.
     output = b""
     try:
-        while chunk := os.read(terminal, 4096):
+        while select.select([terminal], [], [], 20)[0] and (chunk := os.read(terminal, 4096)):
             output += chunk
     except OSError:  # Linux reports a closed terminal as EIO.
         pass
-    os.close(terminal)
-    check(os.waitpid(leader, 0)[1] == 0,
-          f"background ask did not stop or ignored SIGTERM: {output.decode(errors='replace')}")
+    os.close(terminal)  # Hangs up on a process that still waits for input.
+    code = os.waitstatus_to_exitcode(os.waitpid(leader, 0)[1])
+    check(code == 0, f"{failure}, exit code {code}: {output.decode(errors='replace')}")
+
+
+def signal_background_ask(root, agent):
+    """Signal an ask that the kernel stopped because it needed the terminal from the background."""
+    def shell():  # The kernel only stops the agent while a parent in its session could bring it forward.
+        if hasattr(os, "sched_setaffinity"):  # A signal taken by the wrong thread only shows reliably on one CPU.
+            os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+        process = subprocess.Popen([agent, "ask", "reprocess"], cwd=root, preexec_fn=os.setpgrp)
+        try:
+            eventually(lambda: os.WIFSTOPPED(os.waitpid(process.pid, os.WNOHANG | os.WUNTRACED)[1]), "stopped")
+            process.send_signal(signal.SIGTERM)
+            process.send_signal(signal.SIGCONT)
+            return process.wait(timeout=5)
+        finally:
+            process.kill()
+
+    terminal_session(shell, "background ask did not stop or ignored SIGTERM")
+
+
+def orphan_background_ask(root, agent):
+    """Run ask in the background with no shell to bring it forward: it is refused instead of left waiting."""
+    def orphan():
+        foreground = subprocess.Popen(["sleep", "30"], preexec_fn=os.setpgrp)
+        os.tcsetpgrp(0, foreground.pid)
+        os.chdir(root)
+        os.execv(agent, [agent, "ask", "reprocess"])
+
+    terminal_session(orphan, "background ask without a shell was not refused")
 
 
 def ask_approval(binary_dir, mq):
@@ -718,8 +741,10 @@ def ask_approval(binary_dir, mq):
     check(asked.returncode == 0 and len(results) == 1 and "unattended" in results[0], f"wrong denial: {results}")
 
     signal_background_ask(root, agent)
-    check(sorted(row["status"] for row in read_rows(root, "report")) == ["cancelled", "completed"],
-          "background ask was not cancelled")
+    orphan_background_ask(root, agent)
+    check(sorted(row["status"] for row in read_rows(root, "report")) == ["cancelled", "completed", "completed"],
+          "background ask was not cancelled, or not refused without a shell")
+    check(mq.state("agent", dlq=1), "background ask reprocessed the dead letter")
 
     def interrupt(number, reply=b""):
         def act(pid, terminal):

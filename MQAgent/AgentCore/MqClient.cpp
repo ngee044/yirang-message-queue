@@ -17,13 +17,14 @@ auto MailboxMqClient::call(const std::string& command, const Json& payload) -> R
 {
 	std::lock_guard lock(mutex_);
 	auto& count = counts_[command];
-	++count.sent;
 	auto response = MailboxIPC::send_request(config_, id_, command, payload, config_.timeout_ms);
+	// MailboxClient exposes its failures only as strings.
+	const bool unsent = !response && response.error() == "failed to write request";
+	// The daemon never counts a request that was not written, so the rules must not subtract it either.
+	count.sent += !unsent;
 	if (!response)
 	{
-		// MailboxClient exposes its failures only as strings.
-		bool timeout = response.error() == "timeout waiting for response";
-		bool unsent = response.error() == "failed to write request";
+		const bool timeout = response.error() == "timeout waiting for response";
 		count.timeouts += timeout;
 		return {false, timeout, nullptr, timeout ? "TIMEOUT" : unsent ? "TRANSPORT" : "INVALID_RESPONSE",
 				response.error()};

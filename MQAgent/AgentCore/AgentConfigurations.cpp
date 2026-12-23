@@ -57,12 +57,17 @@ auto add_queues(RuleSettings& rules, const Json& config, bool registered) -> voi
 	}
 	for (const auto& queue : queues)
 	{
-		auto name = queue.at("name").get<std::string>();
-		if (!valid_name(name, 256))
+		const auto name = queue.is_object() ? queue.value("name", Json()) : Json();
+		if (!name.is_string() || !valid_name(name.get<std::string>(), 256))
 		{
+			if (registered)
+			{
+				// The daemon drops only this entry and serves the rest.
+				continue;
+			}
 			throw std::invalid_argument("queue name");
 		}
-		rules.thresholds.try_emplace(name, registered ? 0 : number(queue, "backlogThreshold", 0, 0));
+		rules.thresholds.try_emplace(name.get<std::string>(), registered ? 0 : number(queue, "backlogThreshold", 0, 0));
 	}
 }
 

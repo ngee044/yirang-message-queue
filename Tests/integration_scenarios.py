@@ -5,7 +5,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
+import pty
+import resource
+import select
 import shutil
 import signal
 import subprocess
@@ -427,24 +431,29 @@ def check_demo_failures(binary_dir):
                         process.wait(timeout=3)
 
 
-def prepare_agent(binary_dir, root, provider=None):
+def prepare_agent(binary_dir, root, script=None, allow_mutation=False):
+    """Copy only the binary: the resources beside it may hold a user's own settings."""
     agent = root / "yirangmq-agent"
-    for name in (agent.name, "agent_configuration.json", "agent_system_prompt.md"):
-        shutil.copy2(binary_dir / name, root / name)
-    path = root / "agent_configuration.json"
-    config = json.loads(path.read_text())
-    # The copied configuration may point at a real service; pin every path to this root.
-    config.update(
-        clientId="yirang-agent", queues=[{"name": "agent"}], daemonConfigPath="",
-        ipc={"root": "./ipc", "requestsDir": "requests", "responsesDir": "responses", "timeoutMs": 500},
-        logging={"writeConsole": 3, "writeFile": 0, "logRoot": "./logs"},
-    )
-    config["watch"].update(pollIntervalMs=1000, unreachableCount=2)
-    config["output"]["reportDir"] = str(root)
-    config["output"]["transcriptDir"] = str(root)
-    config["provider"].update(provider or {})
-    path.write_text(json.dumps(config))
+    shutil.copy2(binary_dir / agent.name, agent)
+    (root / "agent_system_prompt.md").write_text("Diagnose the queue.")
+    provider = {"type": "none"} if script is None else {"type": "scripted", "scriptPath": str(script)}
+    write_agent_config(root, {
+        "ipc": {"root": "./ipc", "requestsDir": "requests", "responsesDir": "responses", "timeoutMs": 500},
+        "clientId": "yirang-agent",
+        "queues": [{"name": "agent"}],
+        "watch": {"pollIntervalMs": 1000, "unreachableCount": 2},
+        "agent": {"allowMutation": allow_mutation},
+        "provider": provider,
+        "output": {"transcriptDir": str(root), "reportDir": str(root)},
+        "logging": {"logRoot": "./logs"},
+    })
     return agent
+
+
+def write_agent_config(root, changes):
+    path = root / "agent_configuration.json"
+    config = json.loads(path.read_text()) if path.exists() else {}
+    path.write_text(json.dumps({**config, **changes}))
 
 
 def read_rows(root, prefix):
@@ -456,9 +465,9 @@ def read_rows(root, prefix):
     return rows
 
 
-def run_agent(root, agent, scenario, *args):
+def run_agent(root, agent, scenario, *args, command="watch"):
     with (root / "agent.log").open("w") as log:
-        process = subprocess.Popen([agent, "watch", *args], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen([agent, command, *args], cwd=root, stdout=log, stderr=subprocess.STDOUT)
 
         def find_row(prefix, **expected):
             check(process.poll() is None, "agent exited unexpectedly")
@@ -488,6 +497,12 @@ def trigger_dlq(mq, find_row):
     return key, event
 
 
+def limit_file_size():
+    """Room for the baseline and event rows but not for the batch row."""
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (500, 500))
+
+
 def watch_no_llm(binary_dir, mq):
     root = mq.root
     agent = prepare_agent(binary_dir, root)
@@ -505,17 +520,38 @@ def watch_no_llm(binary_dir, mq):
     check(any(down[0] in row.get("events", []) for row in read_rows(root, "report")),
           "shutdown lost the final batch")
 
-    path = root / "agent_configuration.json"
-    config = json.loads(path.read_text())
-    config["daemonConfigPath"] = str(root / "main_mq_configuration.json")
-    path.write_text(json.dumps(config))
+    # Ctrl-C on "watch | tee" closes the console first.
+    with subprocess.Popen([agent, "watch", "--no-llm", "--report-dir", str(root / "piped")], cwd=root,
+                          stdout=subprocess.PIPE) as process:
+        try:
+            eventually(lambda: read_rows(root / "piped", "report"), "piped baseline", timeout=8)
+            process.stdout.close()
+            process.terminate()
+            check(process.wait(timeout=5) == 0, f"closed console ended watch with {process.returncode}")
+        finally:
+            process.kill()
+
+    # Like the daemon, the agent leaves out only the broken entries of the daemon configuration.
+    daemon_config = root / "main_mq_configuration.json"
+    config = json.loads(daemon_config.read_text())
+    config["queues"][:0] = [{"name": "line 1"}, {"name": 7}, {}, "text"]
+    daemon_config.write_text(json.dumps(config))
+    write_agent_config(root, {"daemonConfigPath": str(daemon_config)})
     bounded = root / "bounded"
     done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(bounded)],
                           cwd=root, capture_output=True, text=True, timeout=10)
     check(done.returncode == 0, f"bounded watch failed: {done.stdout}{done.stderr}")
     rows = read_rows(bounded, "report")
     check(len(rows) == 1 and not rows[0]["daemonReachable"], "bad bounded baseline")
-    check("background" in [queue["name"] for queue in rows[0]["queues"]], "daemon queues not loaded")
+    names = [queue["name"] for queue in rows[0]["queues"]]
+    check("background" in names and "line 1" not in names, f"wrong daemon queues: {names}")
+
+    # A bounded run waits for its last batch, but not for one that cannot be written.
+    write_agent_config(root, {"daemonConfigPath": "", "watch": {"pollIntervalMs": 1000, "unreachableCount": 1}})
+    done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(root / "full")],
+                          cwd=root, capture_output=True, text=True, timeout=10, preexec_fn=limit_file_size)
+    check(done.returncode == 1 and "could not be written" in done.stdout,
+          f"unwritable batch ended with {done.returncode}: {done.stdout}{done.stderr}")
 
 
 def scripted_reply(stop_reason, *content):
@@ -534,7 +570,7 @@ def watch_scripted(binary_dir, mq):
                         "input": {"queue": "agent", "limit": 10}}),
         scripted_reply("end_turn", {"type": "text", "text": "IT-15 diagnosis: a message moved to the DLQ."}),
     ]))
-    agent = prepare_agent(binary_dir, root, {"type": "scripted", "scriptPath": str(script)})
+    agent = prepare_agent(binary_dir, root, script)
     mq.start()
     asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
     check(asked.returncode == 0 and "IT-15 diagnosis" in asked.stdout, f"ask failed: {asked.stdout}{asked.stderr}")
@@ -566,12 +602,148 @@ def watch_scripted(binary_dir, mq):
         check(down in fallback["events"] and fallback["mode"] == "rules", "fallback row lost the event")
 
     run_agent(root, agent, scenario)
+
+    # A bounded run finishes the diagnosis of its last cycle instead of cancelling it.
+    write_agent_config(root, {"queues": [{"name": "agent", "backlogThreshold": 1}]})
+    script.write_text(json.dumps([scripted_reply("end_turn", {"type": "text", "text": "bounded diagnosis"})]))
+    mq.start()
+    mq.publish("agent", "agent-test")
+    bounded = root / "bounded"
+    done = subprocess.run([agent, "watch", "--max-cycles", "1", "--report-dir", str(bounded)],
+                          cwd=root, capture_output=True, text=True, timeout=10)
+    check(done.returncode == 0, f"bounded watch failed: {done.stdout}{done.stderr}")
+    batches = [row for row in read_rows(bounded, "report") if row["type"] == "batch"]
+    check([row.get("assistantText") for row in batches] == ["bounded diagnosis"], f"diagnosis lost: {batches}")
+
+    # A signal still cancels that diagnosis.
+    script.write_text(json.dumps([
+        scripted_reply("tool_use", *({"type": "tool_use", "id": f"toolu_{number}", "name": "mq_health", "input": {}}
+                                     for number in range(200))),
+        scripted_reply("end_turn", {"type": "text", "text": "too late"}),
+    ]))
+    stopped = root / "stopped"
+    run_agent(root, agent, lambda _: eventually(lambda: read_rows(stopped, "report"), "bounded baseline", timeout=8),
+              "--max-cycles", "1", "--report-dir", str(stopped))
+    batches = [row for row in read_rows(stopped, "report") if row["type"] == "batch"]
+    check([row.get("llmError") for row in batches] == ["cancelled"], f"signal ignored: {batches}")
+
+    # So does a signal during the tool calls of an ask.
+    log = root / "agent.log"
+    run_agent(root, agent, lambda _: eventually(lambda: "agent.tool.call" in log.read_text(), "tool call"), "why?",
+              command="ask")
+    check("without a diagnosis: cancelled" in log.read_text(), "ask ignored the signal")
+
     script.write_text("[]")
     asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
     check(asked.returncode == 1 and "script_exhausted" in asked.stderr, "ask without a diagnosis must fail")
 
 
-AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted)]
+def answer_prompt(root, agent, answer):
+    """Run ask on a real terminal and let answer(pid, terminal) act once the approval prompt is shown.
+
+    The prompt has to reach the terminal although stderr does not, and an approval typed before it is void.
+    """
+    terminal, inner = pty.openpty()
+    os.write(terminal, b"y\n")
+    with (root / "agent.log").open("a") as log:
+        process = subprocess.Popen([agent, "ask", "reprocess the dead letter"], cwd=root, stdin=inner, stdout=inner,
+                                   stderr=log)
+    os.close(inner)
+    output = b""
+    deadline = time.monotonic() + 8
+    try:
+        while process.poll() is None and time.monotonic() < deadline:
+            if select.select([terminal], [], [], 0.02)[0]:
+                try:
+                    output += os.read(terminal, 4096)
+                except OSError:  # Linux reports a closed terminal as EIO.
+                    pass
+            if answer and b"[y/N]: " in output:
+                answer(process.pid, terminal)
+                answer = None
+    finally:
+        process.kill()
+        code = process.wait()
+        os.close(terminal)
+    check(code == 0, f"ask on a terminal ended with {code}: {output.decode(errors='replace')}")
+
+
+def signal_background_ask(root, agent):
+    """Signal an ask that the kernel stopped because it needed the terminal from the background."""
+    leader, terminal = pty.fork()
+    if leader == 0:  # Plays the shell: without a parent in its session the agent would not be stopped.
+        code = 1
+        try:
+            if hasattr(os, "sched_setaffinity"):  # A signal taken by the wrong thread only shows reliably on one CPU.
+                os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+            process = subprocess.Popen([agent, "ask", "reprocess"], cwd=root, preexec_fn=os.setpgrp)
+            try:
+                eventually(lambda: os.WIFSTOPPED(os.waitpid(process.pid, os.WNOHANG | os.WUNTRACED)[1]), "stopped")
+                process.send_signal(signal.SIGTERM)
+                process.send_signal(signal.SIGCONT)
+                code = process.wait(timeout=5)
+            finally:
+                process.kill()
+        finally:
+            os._exit(code)  # Never return into the runner from here.
+    output = b""
+    try:
+        while chunk := os.read(terminal, 4096):
+            output += chunk
+    except OSError:  # Linux reports a closed terminal as EIO.
+        pass
+    os.close(terminal)
+    check(os.waitpid(leader, 0)[1] == 0,
+          f"background ask did not stop or ignored SIGTERM: {output.decode(errors='replace')}")
+
+
+def ask_approval(binary_dir, mq):
+    root = mq.root
+    script = root / "provider_script.json"
+    agent = prepare_agent(binary_dir, root, script, allow_mutation=True)
+    mq.start()
+    key = mq.publish("agent", "agent-test")
+    mq.settle("nack", mq.lease("agent", key), requeue=False, reason="agent-test")
+    script.write_text(json.dumps([
+        scripted_reply("tool_use", {"type": "tool_use", "id": "toolu_reprocess", "name": "mq_reprocess_dlq",
+                                    "input": {"message_key": key}}),
+        scripted_reply("end_turn", {"type": "text", "text": "IT-16 done"}),
+    ]))
+
+    # Nobody is asked without a terminal, and the transcript must not blame an operator for it.
+    asked = subprocess.run([agent, "ask", "reprocess"], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=10)
+    results = [block["content"] for row in read_rows(root, "transcript") if row.get("role") == "user"
+               for block in row["content"] if block["type"] == "tool_result"]
+    check(asked.returncode == 0 and len(results) == 1 and "unattended" in results[0], f"wrong denial: {results}")
+
+    signal_background_ask(root, agent)
+    check(sorted(row["status"] for row in read_rows(root, "report")) == ["cancelled", "completed"],
+          "background ask was not cancelled")
+
+    def interrupt(number, reply=b""):
+        def act(pid, terminal):
+            os.kill(pid, number)
+            os.write(terminal, reply)
+        return act
+
+    # A signal ends the prompt by itself, and an approval typed right after it is void.
+    for answer, status, kept in (
+            (interrupt(signal.SIGINT), "cancelled", True),
+            (interrupt(signal.SIGTERM), "cancelled", True),
+            (interrupt(signal.SIGINT, b"y\n"), "cancelled", True),
+            (interrupt(signal.SIGTERM, b"y\n"), "cancelled", True),
+            (lambda _, terminal: os.write(terminal, b"n\n"), "completed", True),
+            (lambda _, terminal: os.write(terminal, b"\x04"), "completed", True),
+            (lambda _, terminal: os.write(terminal, b"y\n"), "completed", False)):
+        before = {row["sessionId"] for row in read_rows(root, "report")}
+        answer_prompt(root, agent, answer)
+        rows = [row for row in read_rows(root, "report") if row["sessionId"] not in before]
+        check([row["status"] for row in rows] == [status], f"expected {status}: {rows}")
+        check(mq.state("agent", dlq=1) if kept else mq.state("agent", ready=1), f"wrong queue state after {status}")
+
+
+AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted), ("IT-16", ask_approval)]
 
 
 def agent_scenarios(binary_dir, backends):
@@ -606,7 +778,7 @@ def agent_scenarios(binary_dir, backends):
 
 
 def main():
-    check(len(CASES) == 13, "IT-14/15 are reserved for agent scenarios")
+    check(len(CASES) == 13, "IT-14 and later are reserved for agent scenarios")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("/app"))
     parser.add_argument("--backend", choices=["all", "sqlite", "filesystem", "hybrid"], default="all")

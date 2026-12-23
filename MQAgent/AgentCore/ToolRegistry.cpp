@@ -14,19 +14,14 @@ auto DenyApprover::approve(const std::string&, const Json&) -> bool
 	return false;
 }
 
-StreamApprover::StreamApprover(std::istream& input, std::ostream& output) : input_(input), output_(output)
+PromptApprover::PromptApprover(PromptReader ask) : ask_(std::move(ask))
 {
 }
 
-auto StreamApprover::approve(const std::string& tool, const Json& input) -> bool
+auto PromptApprover::approve(const std::string& tool, const Json& input) -> bool
 {
 	// ensure_ascii keeps model-chosen control or bidi characters from reaching the terminal raw.
-	output_ << std::format("Allow {} {}? [y/N]: ", tool, input.dump(-1, ' ', true)) << std::flush;
-	std::string answer;
-	if (!std::getline(input_, answer))
-	{
-		return false;
-	}
+	const auto answer = ask_(std::format("Allow {} {}? [y/N]: ", tool, input.dump(-1, ' ', true)));
 	return answer == "y" || answer == "Y" || answer == "yes";
 }
 
@@ -77,16 +72,19 @@ auto ToolRegistry::invoke(const std::string& name, const Json& input, IApprover&
 	case Policy::Deny:
 		return tool_error("DENIED", "denied by policy in unattended mode");
 	case Policy::Ask:
-		if (!approver.approve(name, input))
-		{
-			return tool_error("DENIED", "rejected by operator");
-		}
-		// The prompt can outlive a cancel; an approval given after it must not run the tool.
+	{
+		const bool approved = approver.approve(name, input);
+		// The prompt can outlive a cancel; whatever was answered then must not run the tool or count as a refusal.
 		if (stop.stop_requested())
 		{
 			return tool_error("CANCELLED", "request cancelled before the tool ran");
 		}
+		if (!approved)
+		{
+			return tool_error("DENIED", "rejected by operator");
+		}
 		break;
+	}
 	case Policy::Bypass:
 		break;
 	}

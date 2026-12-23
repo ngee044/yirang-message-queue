@@ -103,15 +103,18 @@ auto QueueWatcher::queue_watcher_poll_job(void) -> Result
 auto QueueWatcher::poll(void) -> Result
 {
 	Snapshot sample;
-	auto health = client_.call("health", Json::object());
-	const bool unsent = health.error_code == "TRANSPORT";
-	if (unsent && !previous_)
+	std::string unsent;
+	auto call = [this, &unsent](const std::string& command, const Json& payload) -> Reply
 	{
-		return std::unexpected(std::format("{} under {}", health.error_message, config_.ipc.root));
-	}
+		auto reply = client_.call(command, payload);
+		if (reply.error_code == "TRANSPORT")
+		{
+			unsent = reply.error_message;
+		}
+		return reply;
+	};
+	auto health = call("health", Json::object());
 	sample.reachable = health.ok;
-	// After a good start a failed write may be transient, so it counts toward daemon.unreachable instead.
-	sample.timeout = health.timeout || unsent;
 	Json queues = Json::array();
 	for (const auto& [name, threshold] : config_.rules.thresholds)
 	{
@@ -122,7 +125,7 @@ auto QueueWatcher::poll(void) -> Result
 
 		if (health.ok)
 		{
-			auto status = client_.call("status", {{"queue", name}});
+			auto status = call("status", {{"queue", name}});
 			if (status.ok)
 			{
 				auto& q = sample.queues[name];
@@ -135,13 +138,18 @@ auto QueueWatcher::poll(void) -> Result
 				}
 				else
 				{
-					auto dlq = client_.call("list_dlq", {{"queue", name}, {"limit", dlq_sample_limit}});
+					auto dlq = call("list_dlq", {{"queue", name}, {"limit", dlq_sample_limit}});
 					if (dlq.ok)
 					{
 						q.keys.emplace();
 						for (const auto& message : dlq.data.at("messages"))
 						{
 							q.keys->insert(message.at("messageKey").get<std::string>());
+						}
+						if (q.metrics.at("dlq") < q.keys->size())
+						{
+							// Dead letters that arrived after status; a count behind its keys would hide them for good.
+							q.metrics["dlq"] = q.keys->size();
 						}
 					}
 				}
@@ -167,12 +175,18 @@ auto QueueWatcher::poll(void) -> Result
 	if (health.ok && running_)
 	{
 		sample.self = client_.counters();
-		auto metrics = client_.call("metrics", Json::object());
+		auto metrics = call("metrics", Json::object());
 		if (metrics.ok)
 		{
 			sample.daemon = std::move(metrics.data);
 		}
 	}
+	if (!previous_ && !unsent.empty())
+	{
+		return std::unexpected(std::format("{} under {}", unsent, config_.ipc.root));
+	}
+	// After a good start a failed write may be transient, so it counts toward daemon.unreachable instead.
+	sample.timeout = health.timeout || !unsent.empty();
 	sample.ts = clock_();
 	if (!previous_)
 	{

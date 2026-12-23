@@ -4,19 +4,24 @@
 #include "QueueWatcher.h"
 #include "ScriptedProvider.h"
 #include "ThreadWorker.h"
+#include <cerrno>
 #include <condition_variable>
 #include <csignal>
+#include <cstdio>
 #include <format>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stop_token>
+#include <string>
 #include <thread>
 #ifdef _WIN32
-#include <cstdio>
 #include <io.h>
 #else
+#include <fcntl.h>
+#include <sys/select.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -32,19 +37,48 @@ auto handle_signal(int) -> void
 	interrupted.test_and_set();
 }
 
-auto stdin_is_terminal(void) -> bool
+// With restart off a signal ends a terminal call. From the background, Linux would restart that call and stop the
+// process again before anyone looks at the flag.
+auto handle_interrupts([[maybe_unused]] bool restart) -> void
 {
 #ifdef _WIN32
-	return _isatty(_fileno(stdin)) != 0;
+	std::signal(SIGINT, handle_signal);
+	std::signal(SIGTERM, handle_signal);
 #else
-	return isatty(STDIN_FILENO) != 0;
+	struct sigaction action = {};
+	action.sa_handler = handle_signal;
+	action.sa_flags = restart ? SA_RESTART : 0;
+	sigaction(SIGINT, &action, nullptr);
+	sigaction(SIGTERM, &action, nullptr);
+#endif
+}
+
+// Threads started while blocked leave the signals to the main thread, the one that makes the terminal calls.
+auto block_interrupts([[maybe_unused]] bool block) -> void
+{
+#ifndef _WIN32
+	sigset_t interrupts;
+	sigemptyset(&interrupts);
+	sigaddset(&interrupts, SIGINT);
+	sigaddset(&interrupts, SIGTERM);
+	pthread_sigmask(block ? SIG_BLOCK : SIG_UNBLOCK, &interrupts, nullptr);
+#endif
+}
+
+auto is_terminal(std::FILE* stream) -> bool
+{
+#ifdef _WIN32
+	return _isatty(_fileno(stream)) != 0;
+#else
+	return isatty(fileno(stream)) != 0;
 #endif
 }
 
 // The signal handler only sets a flag; this thread turns it into a stop request.
 auto relay_interrupt(std::stop_source source) -> std::jthread
 {
-	return std::jthread(
+	block_interrupts(true);
+	std::jthread relay(
 		[source](std::stop_token own) mutable
 		{
 			std::mutex mutex;
@@ -59,6 +93,86 @@ auto relay_interrupt(std::stop_source source) -> std::jthread
 				}
 			}
 		});
+	block_interrupts(false);
+	return relay;
+}
+
+#ifndef _WIN32
+// Waits for one operator line; nullopt on end of input or a signal.
+auto read_terminal_line(int terminal) -> std::optional<std::string>
+{
+	std::string line;
+	char next = 0;
+	while (next != '\n')
+	{
+		if (interrupted.test())
+		{
+			return std::nullopt;
+		}
+		// Read before waiting: only a read stops a background process, or refuses it when nobody can resume it.
+		const auto size = read(terminal, &next, 1);
+		if (size == 1)
+		{
+			line += next;
+		}
+		else if (size < 0 && errno == EAGAIN)
+		{
+			// A signal right before select would go unnoticed, so wait in steps and keep looking at the flag.
+			fd_set input;
+			FD_ZERO(&input);
+			FD_SET(terminal, &input);
+			timeval step{0, 50 * 1000};
+			select(terminal + 1, &input, nullptr, nullptr, &step);
+		}
+		else if (size == 0 || errno != EINTR)
+		{
+			return std::nullopt;
+		}
+	}
+	line.pop_back();
+	return line;
+}
+#endif
+
+auto ask_terminal(const std::string& prompt, std::stop_source& stop) -> std::optional<std::string>
+{
+	std::optional<std::string> line;
+	handle_interrupts(false);
+#ifndef _WIN32
+	if (!interrupted.test())
+	{
+		// Input typed before the prompt was shown cannot be an answer to it.
+		tcflush(STDIN_FILENO, TCIFLUSH);
+	}
+#endif
+	if (!interrupted.test())
+	{
+		// With stderr redirected the operator would be asked without seeing it.
+		(is_terminal(stderr) ? std::cerr : std::cout) << prompt << std::flush;
+#ifdef _WIN32
+		// Ctrl-C ends a blocked console read by itself.
+		if (std::string input; std::getline(std::cin, input))
+		{
+			line = std::move(input);
+		}
+#else
+		// O_NONBLOCK needs a descriptor of its own because the shell shares the flags of stdin.
+		const char* name = ttyname(STDIN_FILENO);
+		const int own = name ? open(name, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC) : -1;
+		line = read_terminal_line(own < 0 ? STDIN_FILENO : own);
+		if (own >= 0)
+		{
+			close(own);
+		}
+#endif
+	}
+	handle_interrupts(true);
+	if (interrupted.test())
+	{
+		// relay_interrupt may still be up to one step behind the flag.
+		stop.request_stop();
+	}
+	return line;
 }
 
 auto make_provider(const AgentConfigurations& config) -> std::expected<std::unique_ptr<ILlmProvider>, std::string>
@@ -142,10 +256,16 @@ auto watch(const AgentConfigurations& config) -> Result
 		}
 	}
 	watcher.stop();
-	watcher.wait_for_poll();
+	// A run that used up --max-cycles still gets its diagnoses, unless reports cannot be written.
+	while (!interrupted.test() && !watcher.failed() && !consumer.failing() &&
+		   !queue.wait_empty(std::chrono::milliseconds(100)))
+	{
+	}
 	// Pending batches are still reported; an in-flight LLM request is cancelled and falls back to rules.
 	// Only LLM batches call tools; a tool call already sent to the daemon may run up to the IPC timeout.
+	// Cancel before waiting for the last poll, or the loop would go on to its next turn meanwhile.
 	consumer.cancel();
+	watcher.wait_for_poll();
 	const auto tool_call = std::chrono::milliseconds(provider ? config.ipc.timeout_ms : 0);
 	bool drained = queue.wait_empty(config.interval + tool_call + std::chrono::seconds(2));
 	consumer.stop();
@@ -188,12 +308,11 @@ auto ask(const AgentConfigurations& config) -> Result
 	{
 		return opened;
 	}
-	StreamApprover terminal(std::cin, std::cerr);
-	DenyApprover deny;
-	IApprover& approver =
-		config.approval_mode == "interactive" && stdin_is_terminal() ? static_cast<IApprover&>(terminal) : deny;
-	AgentLoop loop(**provider, tools, approver, transcript, LoopSettings{config.system_prompt, config.max_turns, false});
 	std::stop_source stop;
+	PromptApprover terminal([&stop](const std::string& prompt) { return ask_terminal(prompt, stop); });
+	const bool attended = config.approval_mode == "interactive" && is_terminal(stdin);
+	AgentLoop loop(**provider, tools, terminal, transcript,
+				   LoopSettings{config.system_prompt, config.max_turns, !attended});
 	std::expected<LoopOutcome, std::string> outcome;
 	{
 		auto relay = relay_interrupt(stop);
@@ -259,12 +378,19 @@ auto main(int argc, char* argv[]) -> int
 		print_usage(std::cerr);
 		return 1;
 	}
-	std::signal(SIGINT, handle_signal);
-	std::signal(SIGTERM, handle_signal);
+	handle_interrupts(true);
+#ifndef _WIN32
+	// Ctrl-C on "watch | tee" ends tee first; a late console line must not cut the shutdown short.
+	std::signal(SIGPIPE, SIG_IGN);
+#endif
 	Logger::handle().file_mode(config->file);
 	Logger::handle().console_mode(config->console);
 	Logger::handle().log_root(config->log_root);
+	// Logger::stop can lose its own wake-up and wait forever; with an interval the writer thread looks again.
+	Logger::handle().write_interval(100);
+	block_interrupts(true);
 	Logger::handle().start("yirangmq-agent");
+	block_interrupts(false);
 	for (const auto& name : config->rules.collisions)
 	{
 		Logger::handle().write(LogTypes::Information, std::format("WARNING INC-26: {} collides with metaDir", name));

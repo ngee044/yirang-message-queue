@@ -1,6 +1,5 @@
 #include "MqTools.h"
 #include <gtest/gtest.h>
-#include <sstream>
 using namespace Agent;
 
 namespace
@@ -124,18 +123,26 @@ TEST(AgentToolsTest, ApprovalPolicy)
 	EXPECT_EQ(fixed.asked, 3);
 	EXPECT_EQ(result["content"]["code"], "CANCELLED");
 	EXPECT_TRUE(client.last.is_null());
+	// A cancelled prompt answers nothing; that is not a refusal by the operator.
+	fixed.answer = false;
+	result = registry.invoke("mq_reprocess_dlq", input, fixed, false, cancel.get_token());
+	EXPECT_EQ(result["content"]["code"], "CANCELLED");
 
-	std::istringstream yes("y\n");
-	std::ostringstream prompt;
-	StreamApprover terminal_yes(yes, prompt);
-	EXPECT_TRUE(terminal_yes.approve("mq_reprocess_dlq", input));
-	EXPECT_NE(prompt.str().find("mq_reprocess_dlq"), std::string::npos);
-	std::istringstream no("n\n");
-	StreamApprover terminal_no(no, prompt);
-	EXPECT_FALSE(terminal_no.approve("mq_reprocess_dlq", input));
-	std::istringstream closed;
-	StreamApprover terminal_eof(closed, prompt);
-	EXPECT_FALSE(terminal_eof.approve("mq_reprocess_dlq", input));
+	std::string shown;
+	std::optional<std::string> line;
+	PromptApprover terminal(
+		[&](const std::string& prompt)
+		{
+			shown = prompt;
+			return line;
+		});
+	for (const auto& [answer, approved] : std::vector<std::pair<std::optional<std::string>, bool>>{
+			 {"y", true}, {"Y", true}, {"yes", true}, {"n", false}, {"", false}, {"y ", false}, {std::nullopt, false}})
+	{
+		line = answer;
+		EXPECT_EQ(terminal.approve("mq_reprocess_dlq", {{"message_key", "\u202e\x1b[2J"}}), approved);
+	}
+	EXPECT_EQ(shown, R"(Allow mq_reprocess_dlq {"message_key":"\u202e\u001b[2J"}? [y/N]: )");
 	DenyApprover deny;
 	EXPECT_FALSE(deny.approve("mq_reprocess_dlq", input));
 }

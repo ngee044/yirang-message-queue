@@ -1,8 +1,7 @@
 #pragma once
 #include "MqClient.h"
 #include <functional>
-#include <istream>
-#include <ostream>
+#include <optional>
 #include <stop_token>
 
 namespace Agent
@@ -44,15 +43,17 @@ public:
 	auto approve(const std::string& tool, const Json& input) -> bool override;
 };
 
-class StreamApprover final : public IApprover
+// Shows the prompt and returns the operator's line; nullopt when input ended or the request was cancelled.
+using PromptReader = std::function<std::optional<std::string>(const std::string& prompt)>;
+
+class PromptApprover final : public IApprover
 {
 public:
-	StreamApprover(std::istream& input, std::ostream& output);
+	explicit PromptApprover(PromptReader ask);
 	auto approve(const std::string& tool, const Json& input) -> bool override;
 
 private:
-	std::istream& input_;
-	std::ostream& output_;
+	PromptReader ask_;
 };
 
 class ToolRegistry

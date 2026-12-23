@@ -39,6 +39,7 @@ public:
 	auto start(void) -> Result;
 	auto cancel(void) -> void;
 	auto stop(void) -> void;
+	auto failing(void) const -> bool;
 
 protected:
 	auto event_consumer_job(void) -> Result;
@@ -52,7 +53,7 @@ private:
 	std::size_t batch_size_;
 	BatchProcessor processor_;
 	std::stop_source cancel_;
-	std::atomic<bool> running_ = false;
+	std::atomic<bool> running_ = false, failing_ = false;
 	std::mutex mutex_;
 	std::condition_variable cv_;
 };

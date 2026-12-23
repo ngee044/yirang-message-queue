@@ -36,8 +36,12 @@ add_subdirectory(MainMQ)
 add_subdirectory(Samples)
 if(YIRANG_BUILD_AGENT)
 	add_subdirectory(MQAgent)
+else()
+	# Binaries of an earlier ON build would still run and count as results of this one.
+	file(GLOB STALE_AGENT_TESTS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/TestAgent*")
+	file(REMOVE ${STALE_AGENT_TESTS} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/yirangmq-agent${CMAKE_EXECUTABLE_SUFFIX}")
 endif()
-# Turning the option off leaves the old binary behind, so integration scenarios read this marker instead.
+# Integration scenarios read this marker to tell a disabled agent from a missing binary.
 file(GENERATE OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/yirangmq-agent.enabled"
 	CONTENT "$<BOOL:${YIRANG_BUILD_AGENT}>\n")
 #add_subdirectory(ExampleProject)

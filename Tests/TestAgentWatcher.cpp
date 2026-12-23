@@ -16,6 +16,11 @@ class CycleClient final : public IMqClient
 public:
 	std::deque<std::optional<int>> cycles;
 	std::string failure = "TIMEOUT";
+	// This command alone cannot be written from the given cycle on.
+	std::string unwritable;
+	int unwritable_from = 1;
+	// list_dlq answers in the second cycle with this many keys instead of the status count.
+	std::optional<int> listed;
 
 	auto call(const std::string& command, const Json&) -> Reply override
 	{
@@ -28,6 +33,11 @@ public:
 			}
 			dlq_ = cycles.front();
 			cycles.pop_front();
+			++cycle_;
+		}
+		if (command == unwritable && cycle_ >= unwritable_from)
+		{
+			return {false, false, nullptr, "TRANSPORT", "failed to write request"};
 		}
 		if (!dlq_)
 		{
@@ -44,7 +54,8 @@ public:
 		if (command == "list_dlq")
 		{
 			Json messages = Json::array();
-			for (int index = 0; index < *dlq_; ++index)
+			const int count = cycle_ == 2 ? listed.value_or(*dlq_) : *dlq_;
+			for (int index = 0; index < count; ++index)
 			{
 				messages.push_back({{"messageKey", std::format("key-{}", index)}});
 			}
@@ -60,6 +71,7 @@ public:
 
 private:
 	std::optional<int> dlq_;
+	int cycle_ = 0;
 };
 
 class Sink final : public IReportSink
@@ -127,6 +139,34 @@ TEST(AgentWatcherTest, MissedReplyKeepsDlqBaseline)
 	EXPECT_EQ(event["payload"]["partialKeys"], false);
 }
 
+// TC-AGT-16: status and list_dlq are two requests, so their counts can differ.
+TEST(AgentWatcherTest, DlqListMayDifferFromCount)
+{
+	struct Case
+	{
+		int counted, listed;
+		Json keys;
+		bool partial;
+	};
+	// A dead letter that arrived in between is reported at once; an unreadable one still raises the count.
+	for (const auto& expected : {Case{1, 2, {"key-1"}, false}, Case{2, 1, Json::array(), true}})
+	{
+		Fixture f;
+		CycleClient client;
+		client.cycles = {1, expected.counted, 2};
+		client.listed = expected.listed;
+		f.config.max_cycles = 3;
+		QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [] { return int64_t{0}; });
+		f.run(watcher);
+		ASSERT_EQ(f.sink.events.size(), 1u) << expected.counted;
+		const auto& payload = f.sink.events.front()["payload"];
+		EXPECT_EQ(payload["previous"], 1);
+		EXPECT_EQ(payload["current"], 2);
+		EXPECT_EQ(payload["newKeys"], expected.keys);
+		EXPECT_EQ(payload["partialKeys"], expected.partial);
+	}
+}
+
 // TC-AGT-17
 TEST(AgentWatcherTest, UnwritableMailboxFailsButSilentDaemonDoesNot)
 {
@@ -141,6 +181,11 @@ TEST(AgentWatcherTest, UnwritableMailboxFailsButSilentDaemonDoesNot)
 		QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [] { return int64_t{0}; });
 		f.run(watcher);
 		EXPECT_TRUE(watcher.failed());
+		// The daemon never saw the request, so nothing may be subtracted from its totals.
+		const auto count = client.counters()["health"];
+		EXPECT_EQ(count.sent, 0);
+		EXPECT_EQ(count.errors, 0);
+		EXPECT_EQ(count.timeouts, 0);
 	}
 	Fixture f;
 	f.config.ipc = {(temp.path_obj() / "ipc").string(), "requests", "responses", 50};
@@ -151,6 +196,36 @@ TEST(AgentWatcherTest, UnwritableMailboxFailsButSilentDaemonDoesNot)
 	EXPECT_FALSE(watcher.failed());
 	ASSERT_EQ(f.sink.events.size(), 1u);
 	EXPECT_EQ(f.sink.events.front()["kind"], "daemon.unreachable");
+	EXPECT_EQ(client.counters()["health"].sent, 2);
+	EXPECT_EQ(client.counters()["health"].timeouts, 2);
+}
+
+// TC-AGT-17: the first cycle fails on any request it cannot write; a later cycle only counts it.
+TEST(AgentWatcherTest, WriteFailureInsideCycle)
+{
+	for (const std::string command : {"status", "list_dlq", "metrics"})
+	{
+		Fixture first;
+		CycleClient client;
+		client.unwritable = command;
+		client.cycles = {1};
+		first.config.max_cycles = 1;
+		QueueWatcher watcher(first.pool, first.config, client, first.queue, first.sink, [] { return int64_t{0}; });
+		first.run(watcher);
+		EXPECT_TRUE(watcher.failed()) << command;
+
+		Fixture later;
+		CycleClient started;
+		started.unwritable = command;
+		started.unwritable_from = 2;
+		started.cycles = {1, 1, 1};
+		later.config.max_cycles = 3;
+		QueueWatcher running(later.pool, later.config, started, later.queue, later.sink, [] { return int64_t{0}; });
+		later.run(running);
+		EXPECT_FALSE(running.failed()) << command;
+		ASSERT_EQ(later.sink.events.size(), 1u) << command;
+		EXPECT_EQ(later.sink.events.front()["kind"], "daemon.unreachable");
+	}
 }
 
 // TC-AGT-17: once started, a failed request write counts like a missed reply.
@@ -191,4 +266,54 @@ TEST(AgentWatcherTest, EventWriteFailureDuringStopIsReported)
 	EXPECT_TRUE(f.pool->stop(true));
 	EXPECT_TRUE(watcher.failed());
 	EXPECT_TRUE(f.queue.begin_dequeue(1).empty());
+}
+
+// TC-AGT-14: the watcher hands its own requests to the rules, so only outside traffic is judged.
+TEST(AgentWatcherTest, OwnRequestsAreSubtracted)
+{
+	// A daemon that counts like the real one: a metrics reply does not include its own request yet.
+	class CountingClient final : public IMqClient
+	{
+	public:
+		auto call(const std::string& command, const Json&) -> Reply override
+		{
+			auto& count = counts_[command];
+			++count.sent;
+			if (command == "status")
+			{
+				++count.errors;
+				++total_;
+				++error_;
+				return {false, false, nullptr, "ERR_INTERNAL", "refused"};
+			}
+			Json data = Json::object();
+			if (command == "metrics")
+			{
+				data = {{"timestamp", 1},
+						{"uptimeMs", 1},
+						{"requests", {{"total", total_}, {"error", error_}}},
+						{"commands", {{"consume", 0}, {"nack", 0}}}};
+				total_ += 20;
+				error_ += 4;
+			}
+			++total_;
+			return {true, false, std::move(data), {}, {}};
+		}
+
+		auto counters(void) -> Counters override
+		{
+			return counts_;
+		}
+
+	private:
+		Counters counts_;
+		int total_ = 0, error_ = 0;
+	};
+	Fixture f;
+	CountingClient client;
+	f.config.max_cycles = 2;
+	QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [] { return int64_t{0}; });
+	f.run(watcher);
+	ASSERT_EQ(f.sink.events.size(), 1u);
+	EXPECT_EQ(f.sink.events.front()["payload"], Json({{"ratio", 0.2}, {"total", 20}, {"errors", 4}}));
 }

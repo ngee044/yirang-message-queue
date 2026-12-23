@@ -1,6 +1,8 @@
 #include "EventConsumer.h"
 #include "TempDir.h"
+#include "ThreadWorker.h"
 #include <gtest/gtest.h>
+#include <atomic>
 #ifndef _WIN32
 #include <csignal>
 #include <sys/resource.h>
@@ -21,7 +23,7 @@ class Sink final : public IReportSink
 {
 public:
 	Json row;
-	bool fail = true;
+	std::atomic<bool> fail = true;
 
 	auto event(const Json&) -> Result override
 	{
@@ -74,6 +76,31 @@ TEST(AgentEventQueueTest, FailedReportRetriesSameBatch)
 	EXPECT_EQ(sink.row["events"], events);
 	EXPECT_EQ(sink.row["summary"], "daemon.unreachable daemon: timeouts=2");
 	EXPECT_TRUE(queue.begin_dequeue(1).empty());
+}
+
+// A bounded watch waits for its reports; this is what ends that wait when they cannot be written.
+TEST(AgentEventQueueTest, FailingFollowsTheLastBatch)
+{
+	AgentEventQueue queue;
+	Sink sink;
+	auto pool = std::make_shared<Thread::ThreadPool>("AgentEventQueueTest");
+	pool->push(std::make_shared<Thread::ThreadWorker>(
+		std::vector<Thread::JobPriorities>{Thread::JobPriorities::LongTerm}, "consumer_worker"));
+	ASSERT_TRUE(pool->start());
+	EventConsumer consumer(pool, queue, sink, std::chrono::milliseconds(1), 1);
+	EXPECT_FALSE(consumer.failing());
+	queue.enqueue({{"kind", "daemon.unreachable"}, {"queue", nullptr}, {"payload", {{"timeouts", 2}}}});
+	ASSERT_TRUE(consumer.start());
+	for (int step = 0; step < 500 && !consumer.failing(); ++step)
+	{
+		EXPECT_FALSE(queue.wait_empty(std::chrono::milliseconds(10)));
+	}
+	EXPECT_TRUE(consumer.failing());
+	sink.fail = false;
+	EXPECT_TRUE(queue.wait_empty(std::chrono::seconds(5)));
+	consumer.stop();
+	EXPECT_TRUE(pool->stop(true));
+	EXPECT_FALSE(consumer.failing());
 }
 
 TEST(AgentEventQueueTest, ReportsAreReadableBeforeClose)

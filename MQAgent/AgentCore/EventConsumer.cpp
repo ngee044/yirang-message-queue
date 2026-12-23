@@ -135,6 +135,11 @@ auto EventConsumer::stop(void) -> void
 	cv_.notify_all();
 }
 
+auto EventConsumer::failing(void) const -> bool
+{
+	return failing_;
+}
+
 auto EventConsumer::consume_batch(void) -> Result
 {
 	auto delivery = queue_.begin_dequeue(batch_size_);
@@ -166,7 +171,9 @@ auto EventConsumer::event_consumer_job(void) -> Result
 		{
 			continue;
 		}
-		if (auto result = consume_batch(); !result)
+		auto result = consume_batch();
+		failing_ = !result;
+		if (!result)
 		{
 			Logger::handle().write(LogTypes::Error, std::format("Batch failed: {}", result.error()));
 			std::unique_lock lock(mutex_);

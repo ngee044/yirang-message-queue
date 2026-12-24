@@ -1393,8 +1393,9 @@ auto HybridAdapter::move_payload(const std::string& queue, const std::string& me
 		return { false, ec.message() };
 	}
 
-	// If a power failure undid this move, the message would be taken for one whose ACK or move to the DLQ was cut short.
-	if (target_path == active_path)
+	// Outside active/, the payload was left by a request that was cut short. If a power failure undid this move, that request
+	// would be finished instead of this one.
+	if (source_path != active_path)
 	{
 		fsync_parent_directory(target_path);
 	}

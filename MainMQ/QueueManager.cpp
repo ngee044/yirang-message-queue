@@ -74,7 +74,12 @@ auto QueueManager::stop(void) -> void
 		return;
 	}
 
-	running_.store(false);
+	{
+		// 잠금 없이 내리면 wait_next_sweep() 이 running_ 을 확인하고 잠들기 직전에 알림이 지나갈 수 있다.
+		std::lock_guard<std::mutex> lock(sweep_mutex_);
+		running_.store(false);
+	}
+
 	sweep_cv_.notify_all();
 	thread_pool_->stop(true);
 

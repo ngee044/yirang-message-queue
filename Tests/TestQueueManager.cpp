@@ -985,3 +985,32 @@ TEST_F(QueueManagerTest, ExpiredMessagesAreHandledDespiteListError)
 	EXPECT_NE(records.find("Failed to get expired inflight messages: cannot list leases"), std::string::npos) << records;
 	EXPECT_NE(records.find("Retrying message msg-listed"), std::string::npos) << records;
 }
+
+// A sweep checks the stop flag and then waits. A wake-up that falls in between is lost, and stop() takes a whole
+// interval. The gap is short, so stop() is called a little later each round after the last sweep has started.
+TEST_F(QueueManagerTest, StopDoesNotWaitForTheNextSweep)
+{
+	config_.lease_sweep_interval_ms = 20000;
+	config_.retry_sweep_interval_ms = 20000;
+	config_.ttl_sweep_interval_ms = 20000;
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	for (int round = 0; round < 1000 && std::chrono::steady_clock::now() < deadline; ++round)
+	{
+		mock_backend_ = std::make_shared<MockBackendAdapter>();
+		queue_manager_ = create_manager();
+		ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+		while (mock_backend_->get_started_sweeps() < 3)
+		{
+			std::this_thread::yield();
+		}
+
+		const auto stop_at = std::chrono::steady_clock::now() + std::chrono::nanoseconds(round);
+		while (std::chrono::steady_clock::now() < stop_at)
+		{
+		}
+		const auto begin = std::chrono::steady_clock::now();
+		queue_manager_->stop();
+		ASSERT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10)) << "round " << round;
+	}
+}

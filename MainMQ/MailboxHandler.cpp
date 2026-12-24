@@ -185,7 +185,11 @@ auto MailboxHandler::stop(void) -> void
 		return;
 	}
 
-	running_.store(false);
+	{
+		// Without the lock, a worker that has just checked running_ but does not wait yet would miss the wake-up.
+		std::lock_guard<std::mutex> lock(pending_mutex_);
+		running_.store(false);
+	}
 
 	// Notify waiting threads
 	pending_cv_.notify_all();

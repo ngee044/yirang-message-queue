@@ -420,6 +420,24 @@ def restart(mq):
     mq.empty("restart")
 
 
+def stop_during_start(mq):
+    """Send SIGTERM as soon as the daemon has made its last mailbox folder, before it answers requests."""
+    dead = mq.root / "ipc/dead"
+    shutil.rmtree(dead)
+    with subprocess.Popen([str(mq.root / "MainMQ")], cwd=mq.root, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            deadline = time.monotonic() + 5
+            # Do not sleep here, or the daemon has finished starting before the signal is sent.
+            while not dead.exists():
+                check(process.poll() is None and time.monotonic() < deadline, "daemon did not make its mailbox folders")
+            process.terminate()
+            output = process.communicate(timeout=10)[0]
+        finally:
+            process.kill()
+    check(process.returncode == 0 and "Yi-Rang MQ stopped." in output,
+          f"daemon stopped during startup ended with {process.returncode}: {output}")
+
+
 def client_timeout(mq):
     mq.stop()
     mq.cli("yirangmq-cli-publisher", "health", success=False)
@@ -442,14 +460,22 @@ def client_timeout(mq):
     done = subprocess.run([str(mq.root / "MainMQ")], **gone(mq.root), capture_output=True, text=True, timeout=5)
     check(done.returncode == 1 and "Failed to initialize backend" in done.stdout,
           f"daemon without a working folder ended with {done.returncode}: {done.stdout}{done.stderr}")
+    # A file in place of the mailbox folder: the daemon must still say why it ends.
+    mailbox = mq.root / "ipc"
+    kept = mailbox.rename(mq.root / "ipc.kept")
+    mailbox.touch()
+    done = subprocess.run([str(mq.root / "MainMQ")], cwd=mq.root, capture_output=True, text=True, timeout=5)
+    check(done.returncode == 1 and "Failed to start MailboxHandler: failed to create directory" in done.stdout,
+          f"daemon without a mailbox folder ended with {done.returncode}: {done.stdout}{done.stderr}")
+    mailbox.unlink()
+    kept.rename(mailbox)
+    stop_during_start(mq)
     # A configuration that cannot be read leaves the daemon with its defaults.
     config = mq.root / "main_mq_configuration.json"
     kept = config.rename(config.with_suffix(".kept"))
     for target in (config.name, UNREADABLE):
         config.symlink_to(target)
         mq.start()
-        # The daemon may answer just before it handles SIGTERM, so do not stop it at once.
-        mq.cli("yirangmq-cli-publisher", "health")
         mq.stop()
         config.unlink()
     kept.replace(config)

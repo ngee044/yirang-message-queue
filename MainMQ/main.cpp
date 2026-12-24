@@ -80,6 +80,9 @@ auto main(int argc, char* argv[]) -> int
 		queue_manager_->register_queue(queue_config.name, queue_config.policy);
 	}
 
+	// Before the first worker thread starts, so that a stop request during startup also shuts down cleanly.
+	register_signal();
+
 	// Start QueueManager
 	auto [started, start_error] = queue_manager_->start();
 	if (!started)
@@ -114,6 +117,7 @@ auto main(int argc, char* argv[]) -> int
 	{
 		Logger::handle().write(LogTypes::Error, std::format("Failed to start MailboxHandler: {}",
 			mailbox_error.value_or("unknown error")));
+		mailbox_handler_.reset();
 		queue_manager_->stop();
 		queue_manager_.reset();
 		configurations_.reset();
@@ -125,9 +129,6 @@ auto main(int argc, char* argv[]) -> int
 	Logger::handle().write(LogTypes::Information, std::format("Operation mode: {}",
 		configurations_->operation_mode() == OperationMode::MailboxSqlite ? "mailbox_sqlite" :
 		configurations_->operation_mode() == OperationMode::MailboxFileSystem ? "mailbox_fs" : "hybrid"));
-
-	// Setup signal handlers
-	register_signal();
 
 	Logger::handle().write(LogTypes::Information, "Yi-Rang MQ is running. Press Ctrl+C to stop.");
 

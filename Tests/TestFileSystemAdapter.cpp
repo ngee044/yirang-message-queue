@@ -605,3 +605,83 @@ TEST_F(FileSystemAdapterTest, LeaseRejectsMissingPayloadField)
 	EXPECT_EQ(recovered.message->attempt, 1);
 	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
 }
+
+// ---------------------------------------------------------------------------
+// Links that cannot be followed and files that cannot be read must not end a scan
+// ---------------------------------------------------------------------------
+TEST_F(FileSystemAdapterTest, UnreadableLinksInQueueFoldersAreSkipped)
+{
+	const auto queue_dir = temp_dir_->path_obj() / "fs/links";
+	for (int index = 0; index < 8; ++index)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("links"))));
+		add_unreadable_link(queue_dir / "inbox", index);
+	}
+	EXPECT_EQ(std::get<0>(adapter_->metrics("links")).ready, 8u);
+
+	for (int index = 0; index < 8; ++index)
+	{
+		auto result = adapter_->lease_next("links", "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("");
+		ASSERT_TRUE(std::get<0>(adapter_->nack(*result.lease, "failed", false)));
+		add_unreadable_link(queue_dir / "dlq", index);
+	}
+	EXPECT_EQ(std::get<0>(adapter_->list_dlq_messages("links", 100)).size(), 8u);
+	EXPECT_EQ(std::get<0>(adapter_->purge_dlq_messages("links", fs_now_ms())), 8);
+}
+
+TEST_F(FileSystemAdapterTest, UnreadableLinksDoNotHideExpiredLeases)
+{
+	for (int index = 0; index < 8; ++index)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("links"))));
+		ASSERT_TRUE(adapter_->lease_next("links", "worker", 0).leased);
+		add_unreadable_link(temp_dir_->path_obj() / "fs/meta/leases", index);
+	}
+
+	EXPECT_EQ(std::get<0>(adapter_->get_expired_inflight_messages()).size(), 8u);
+	EXPECT_EQ(std::get<0>(adapter_->recover_expired_leases()), 8);
+}
+
+TEST_F(FileSystemAdapterTest, UnreadableLinksDoNotStopSweeps)
+{
+	const auto root = temp_dir_->path_obj() / "fs";
+	for (int index = 0; index < 8; ++index)
+	{
+		const auto due = make_envelope(std::format("queue-{}", index));
+		auto expired = make_envelope(due.queue);
+		expired.expired_at_ms = fs_now_ms() - 1000;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(due)));
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(expired)));
+		const auto filename = due.message_id + ".json";
+		fs::rename(root / due.queue / "inbox" / filename, root / due.queue / "delayed" / filename);
+		add_unreadable_link(root, index);
+	}
+
+	EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 8);
+	EXPECT_EQ(std::get<0>(adapter_->purge_expired_messages()), 8);
+}
+
+TEST_F(FileSystemAdapterTest, UnreadableMessageDoesNotHoldUpOthers)
+{
+	const auto unreadable = make_envelope("io_error");
+	const auto readable = make_envelope("io_error");
+	auto expired = make_envelope("io_error");
+	expired.expired_at_ms = fs_now_ms() - 1000;
+	for (const auto& envelope : { unreadable, readable, expired })
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	}
+	const auto path = temp_dir_->path_obj() / "fs/io_error/inbox" / (unreadable.message_id + ".json");
+	fs::remove(path);
+	fs::create_symlink(unreadable_file, path);
+
+	EXPECT_EQ(std::get<0>(adapter_->purge_expired_messages()), 1);
+	auto result = adapter_->lease_next("io_error", "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("");
+	EXPECT_EQ(result.message->key, readable.key);
+
+	result = adapter_->lease_next("io_error", "worker", 30);
+	EXPECT_FALSE(result.leased);
+	EXPECT_EQ(result.error.has_value(), fs::exists(unreadable_file));
+}

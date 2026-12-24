@@ -83,6 +83,17 @@ auto send_request(
 	request["deadlineMs"] = deadline;
 	request["payload"] = payload;
 
+	std::string request_text;
+	try
+	{
+		request_text = request.dump(2);
+	}
+	catch (const json::exception& e)
+	{
+		// Text that is not UTF-8 is reported, not replaced: replacing it would change a message unnoticed.
+		return std::unexpected(std::format("failed to write request: {}", e.what()));
+	}
+
 	// Ensure directories exist
 	std::filesystem::path requests_path = config.root;
 	requests_path /= config.requests_dir;
@@ -97,7 +108,7 @@ auto send_request(
 
 	// Write request file
 	auto request_file = (requests_path / std::format("{}.json", request_id)).string();
-	if (!atomic_write(request_file, request.dump(2)))
+	if (!atomic_write(request_file, request_text))
 	{
 		return std::unexpected("failed to write request");
 	}
@@ -113,8 +124,17 @@ auto send_request(
 			std::ifstream file(response_file);
 			if (file.is_open())
 			{
-				std::string content((std::istreambuf_iterator<char>(file)),
-					std::istreambuf_iterator<char>());
+				std::string content;
+				try
+				{
+					content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+				}
+				catch (const std::ios_base::failure& e)
+				{
+					// libstdc++ throws when a read fails, for example with EIO.
+					std::filesystem::remove(response_file, ec);
+					return std::unexpected(std::format("cannot read response: {}", e.what()));
+				}
 				file.close();
 
 				// Delete response file after reading

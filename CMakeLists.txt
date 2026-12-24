@@ -26,6 +26,7 @@ project(${PROJECT_NAME} VERSION 1.0.0.0)
 
 find_package(Threads REQUIRED)
 
+option(YIRANG_BUILD_AGENT "Build MQ monitoring agent" ON)
 option(BUILD_TESTS "Build unit tests" ON)
 
 add_subdirectory(CommonLibrary)
@@ -33,6 +34,16 @@ add_subdirectory(MainMQ)
 
 # Samples
 add_subdirectory(Samples)
+if(YIRANG_BUILD_AGENT)
+	add_subdirectory(MQAgent)
+else()
+	# Binaries of an earlier ON build would still run and count as results of this one.
+	file(GLOB STALE_AGENT_TESTS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/TestAgent*")
+	file(REMOVE ${STALE_AGENT_TESTS} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/yirangmq-agent${CMAKE_EXECUTABLE_SUFFIX}")
+endif()
+# Integration scenarios read this marker to tell a disabled agent from a missing binary.
+file(GENERATE OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/yirangmq-agent.enabled"
+	CONTENT "$<BOOL:${YIRANG_BUILD_AGENT}>\n")
 #add_subdirectory(ExampleProject)
 
 # Tests

@@ -653,14 +653,14 @@ auto FileSystemAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std:
 		return { 0, std::nullopt };
 	}
 
-	for (const auto& entry : std::filesystem::directory_iterator(meta_dir, ec))
+	for (std::filesystem::directory_iterator entry(meta_dir, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_regular_file())
+		if (!entry->is_regular_file(ec))
 		{
 			continue;
 		}
 
-		auto [content, read_error] = read_file(entry.path().string());
+		auto [content, read_error] = read_file(entry->path().string());
 		if (!content.has_value())
 		{
 			continue;
@@ -703,7 +703,7 @@ auto FileSystemAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std:
 				}
 
 				// Delete lease meta
-				std::filesystem::remove(entry.path(), ec);
+				std::filesystem::remove(entry->path(), ec);
 			}
 		}
 		catch (...)
@@ -729,14 +729,14 @@ auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, st
 
 	// Scan all queue directories for delayed messages
 	std::error_code ec;
-	for (const auto& entry : std::filesystem::directory_iterator(fs_config_.root, ec))
+	for (std::filesystem::directory_iterator entry(fs_config_.root, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_directory())
+		if (!entry->is_directory(ec))
 		{
 			continue;
 		}
 
-		auto queue_name = entry.path().filename().string();
+		auto queue_name = entry->path().filename().string();
 		if (queue_name == fs_config_.meta_dir)
 		{
 			continue;
@@ -813,14 +813,14 @@ auto FileSystemAdapter::get_expired_inflight_messages(void) -> std::tuple<std::v
 		return { expired, std::nullopt };
 	}
 
-	for (const auto& entry : std::filesystem::directory_iterator(meta_dir, ec))
+	for (std::filesystem::directory_iterator entry(meta_dir, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_regular_file())
+		if (!entry->is_regular_file(ec))
 		{
 			continue;
 		}
 
-		auto [content, read_error] = read_file(entry.path().string());
+		auto [content, read_error] = read_file(entry->path().string());
 		if (!content.has_value())
 		{
 			continue;
@@ -1024,8 +1024,16 @@ auto FileSystemAdapter::read_file(const std::string& file_path)
 		return { std::nullopt, std::format("cannot open file: {}", file_path) };
 	}
 
-	std::string content((std::istreambuf_iterator<char>(file)),
-		std::istreambuf_iterator<char>());
+	std::string content;
+	try
+	{
+		content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+	}
+	catch (const std::ios_base::failure& e)
+	{
+		// libstdc++ throws when a read fails, for example with EIO.
+		return { std::nullopt, std::format("cannot read file: {}: {}", file_path, e.what()) };
+	}
 	file.close();
 
 	return { content, std::nullopt };
@@ -1065,11 +1073,11 @@ auto FileSystemAdapter::list_json_files(const std::string& dir_path) -> std::vec
 		return files;
 	}
 
-	for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec))
+	for (std::filesystem::directory_iterator entry(dir_path, ec), end; entry != end; entry.increment(ec))
 	{
-		if (entry.is_regular_file())
+		if (entry->is_regular_file(ec))
 		{
-			auto path = entry.path();
+			auto path = entry->path();
 			if (path.extension() == ".json")
 			{
 				files.push_back(path.string());
@@ -1389,14 +1397,14 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 
 	// Scan all queue directories for inbox (ready) and delayed messages
 	std::error_code ec;
-	for (const auto& entry : std::filesystem::directory_iterator(fs_config_.root, ec))
+	for (std::filesystem::directory_iterator entry(fs_config_.root, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_directory())
+		if (!entry->is_directory(ec))
 		{
 			continue;
 		}
 
-		auto queue_name = entry.path().filename().string();
+		auto queue_name = entry->path().filename().string();
 		if (queue_name == fs_config_.meta_dir)
 		{
 			continue;
@@ -1491,14 +1499,14 @@ auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t old
 	}
 
 	int32_t purged = 0;
-	for (const auto& entry : std::filesystem::directory_iterator(dlq_dir, ec))
+	for (std::filesystem::directory_iterator entry(dlq_dir, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry.is_regular_file() || entry.path().extension() != ".json")
+		if (!entry->is_regular_file(ec) || entry->path().extension() != ".json")
 		{
 			continue;
 		}
 
-		auto [content, read_error] = read_file(entry.path().string());
+		auto [content, read_error] = read_file(entry->path().string());
 		if (!content.has_value())
 		{
 			continue;
@@ -1519,7 +1527,7 @@ auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t old
 		if (dlq_at > 0 && dlq_at <= older_than_ms)
 		{
 			std::error_code rm_ec;
-			std::filesystem::remove(entry.path(), rm_ec);
+			std::filesystem::remove(entry->path(), rm_ec);
 			if (!rm_ec)
 			{
 				purged++;

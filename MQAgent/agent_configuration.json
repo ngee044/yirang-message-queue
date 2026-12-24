@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "0.1",
+  "ipc": { "root": "./ipc", "requestsDir": "requests", "responsesDir": "responses", "timeoutMs": 3000 },
+  "clientId": "yirang-agent",
+  "queues": [ { "name": "telemetry", "backlogThreshold": 1000 } ],
+  "daemonConfigPath": "",
+  "watch": { "pollIntervalMs": 5000, "cooldownSec": 600, "maxLlmCallsPerHour": 6, "maxBatchEvents": 20,
+             "unreachableCount": 2, "errorRateRatio": 0.2, "errorRateMinRequests": 20,
+             "stalledCycles": 6, "retryStormCycles": 3, "nackSurgePerCycle": 20, "inflightSuspectCycles": 12 },
+  "agent": { "maxTurns": 8, "approvalMode": "interactive", "allowMutation": false },
+  "provider": { "type": "anthropic", "model": "claude-opus-5-5", "effort": "medium",
+                "maxTokens": 16000, "apiKeyEnv": "ANTHROPIC_API_KEY", "fallbacks": true,
+                "scriptPath": "" },
+  "output": { "transcriptDir": "./agent/sessions", "reportDir": "./agent/reports" },
+  "logging": { "writeConsole": 3, "writeFile": 0, "logRoot": "./logs" }
+}

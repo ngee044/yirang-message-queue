@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <chrono>
 
@@ -144,6 +145,25 @@ TEST_F(HybridAdapterTest, OpenClose)
 	EXPECT_TRUE(ok) << "Failed to re-open after close: " << err.value_or("unknown");
 }
 
+TEST_F(HybridAdapterTest, OpenReportsUnreadableSchema)
+{
+	// Reading a folder fails on Linux. Other systems read it as an empty schema, which cannot set up a new database.
+	const auto folder = temp_dir_->path_obj() / "folder.sql";
+	const auto link = temp_dir_->path_obj() / "link.sql";
+	fs::create_directory(folder);
+	fs::create_symlink(link.filename(), link);
+
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/unreadable_schema.db";
+	for (const auto& schema : { folder, link })
+	{
+		HybridAdapter adapter(schema.string());
+		auto [ok, err] = adapter.open(config);
+		EXPECT_FALSE(ok) << schema;
+		EXPECT_TRUE(err.has_value()) << schema;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // TypeMismatch: open with wrong BackendType
 // Note: HybridAdapter does not check config.type, so open succeeds regardless.
@@ -167,6 +187,45 @@ TEST_F(HybridAdapterTest, TypeMismatch)
 	EXPECT_TRUE(ok) << "HybridAdapter does not reject mismatched config.type";
 
 	other_adapter.close();
+}
+
+// ---------------------------------------------------------------------------
+// EnqueueReportsFailedCommit: neither the commit nor the clean-up after it succeeds
+// ---------------------------------------------------------------------------
+TEST_F(HybridAdapterTest, EnqueueReportsFailedCommit)
+{
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/locked.db";
+	config.sqlite.journal_mode = "DELETE";
+	config.sqlite.busy_timeout_ms = 1000;
+	HybridAdapter adapter(schema_path_);
+	ASSERT_TRUE(std::get<0>(adapter.open(config)));
+
+	// The commit waits for this reader until the busy timeout. Meanwhile the payload becomes a folder that is not empty.
+	DataBase::SQLite reader;
+	ASSERT_TRUE(reader.open(config.sqlite.db_path));
+	ASSERT_TRUE(reader.execute("BEGIN; SELECT COUNT(*) FROM kv;"));
+	const auto envelope = make_envelope("locked");
+	const auto payload = fs::path(active_dir(envelope.queue)) / (envelope.message_id + ".json");
+	const auto helper = std::async(std::launch::async, [&payload]()
+	{
+		std::error_code ec;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!fs::remove(payload, ec) && std::chrono::steady_clock::now() < deadline)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		fs::create_directories(payload / "kept", ec);
+	});
+
+	auto [ok, err] = adapter.enqueue(envelope);
+	helper.wait();
+	EXPECT_FALSE(ok);
+	EXPECT_TRUE(err.has_value());
+
+	ASSERT_TRUE(reader.execute("COMMIT;"));
+	auto [next_ok, next_err] = adapter.enqueue(make_envelope("locked"));
+	EXPECT_TRUE(next_ok) << next_err.value_or("");
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +307,30 @@ TEST_F(HybridAdapterTest, LeaseMalformedPayloadRollsBack)
 	auto recovered = adapter_->lease_next("telemetry", "worker-01", 30);
 	ASSERT_TRUE(recovered.leased) << recovered.error.value_or("unknown");
 	ASSERT_TRUE(recovered.message.has_value());
+	EXPECT_EQ(recovered.message->attempt, 1);
+}
+
+TEST_F(HybridAdapterTest, LeaseUnreadablePayloadRollsBack)
+{
+	if (!fs::exists(unreadable_file))
+	{
+		GTEST_SKIP() << "This system has no file that fails when it is read";
+	}
+
+	auto envelope = make_envelope("telemetry");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	auto path = fs::path(active_dir("telemetry")) / (envelope.message_id + ".json");
+	auto backup = path.string() + ".backup";
+	fs::rename(path, backup);
+	fs::create_symlink(unreadable_file, path);
+
+	auto result = adapter_->lease_next("telemetry", "worker-01", 30);
+	EXPECT_FALSE(result.leased);
+	EXPECT_TRUE(result.error.has_value());
+
+	fs::rename(backup, path);
+	auto recovered = adapter_->lease_next("telemetry", "worker-01", 30);
+	ASSERT_TRUE(recovered.message.has_value()) << recovered.error.value_or("");
 	EXPECT_EQ(recovered.message->attempt, 1);
 }
 
@@ -500,6 +583,56 @@ TEST_F(HybridAdapterTest, ConsistencyMissingPayload)
 		}
 	}
 	EXPECT_TRUE(found_missing) << "Should find the specific missing payload issue";
+}
+
+// ---------------------------------------------------------------------------
+// Links that cannot be followed do not end the check, not even one in place of
+// archive/. A queue whose messages cannot be listed is left out of it: reported as
+// missing, they would go to the DLQ.
+// ---------------------------------------------------------------------------
+TEST_F(HybridAdapterTest, ConsistencySkipsUnreadableLinks)
+{
+	for (int index = 0; index < 8; ++index)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("links"))));
+		const auto queue = std::format("not-indexed-{}", index);
+		fs::create_directories(active_dir(queue));
+		std::ofstream(active_dir(queue) + "/orphan.json") << "{}";
+		fs::create_symlink("archive", archive_dir(queue));
+		add_unreadable_link(payload_root(), index);
+		add_unreadable_link(active_dir("links"), index);
+	}
+	std::ofstream(active_dir("links") + "/orphan.json") << "{}";
+
+	auto [report, check_err] = adapter_->check_consistency("");
+	EXPECT_FALSE(check_err.has_value()) << check_err.value_or("");
+	EXPECT_EQ(report.orphan_payloads, 9);
+	EXPECT_EQ(report.missing_payloads, 0);
+}
+
+TEST_F(HybridAdapterTest, UnlistedPayloadsAreNotReportedMissing)
+{
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("unlisted"))));
+	const auto dead = adapter_->lease_next("unlisted", "worker-01", 30);
+	ASSERT_TRUE(dead.leased);
+	ASSERT_TRUE(std::get<0>(adapter_->nack(*dead.lease, "failed", false)));
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("unlisted"))));
+
+	for (const auto& folder : { active_dir("unlisted"), dlq_dir("unlisted") })
+	{
+		fs::rename(folder, folder + ".backup");
+		fs::create_symlink(fs::path(folder).filename(), folder);
+
+		auto [report, check_err] = adapter_->check_consistency("unlisted");
+		EXPECT_EQ(report.missing_payloads, 0) << folder;
+		EXPECT_EQ(std::get<0>(adapter_->repair_consistency(report)), 0) << folder;
+
+		fs::remove(folder);
+		fs::rename(folder + ".backup", folder);
+	}
+
+	auto result = adapter_->lease_next("unlisted", "worker-01", 30);
+	EXPECT_TRUE(result.leased) << result.error.value_or("no message");
 }
 
 // ---------------------------------------------------------------------------

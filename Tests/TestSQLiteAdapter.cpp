@@ -108,6 +108,25 @@ TEST_F(SQLiteAdapterTest, OpenWithTypeMismatchFails)
 	EXPECT_TRUE(err.has_value());
 }
 
+TEST_F(SQLiteAdapterTest, OpenReportsUnreadableSchema)
+{
+	// Reading a folder fails on Linux. Other systems read it as an empty schema, which must be reported as well.
+	const auto folder = temp_dir_->path_obj() / "folder.sql";
+	const auto link = temp_dir_->path_obj() / "link.sql";
+	fs::create_directory(folder);
+	fs::create_symlink(link.filename(), link);
+
+	auto config = make_sqlite_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/unreadable_schema.db";
+	for (const auto& schema : { folder, link })
+	{
+		SQLiteAdapter adapter(schema.string());
+		auto [ok, err] = adapter.open(config);
+		EXPECT_FALSE(ok) << schema;
+		EXPECT_TRUE(err.has_value()) << schema;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Enqueue and Lease tests
 // ---------------------------------------------------------------------------
@@ -887,4 +906,25 @@ TEST_F(SQLiteAdapterTest, LeaseMalformedEnvelopeRollsBack)
 	ASSERT_TRUE(recovered.message.has_value());
 	EXPECT_EQ(recovered.message->attempt, 1);
 	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
+}
+
+// TC-SQL-29
+TEST_F(SQLiteAdapterTest, NackDoesNotRequeueWhenTheAttemptsCannotBeRead)
+{
+	const auto envelope = make_envelope("unreadable");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(leased.leased) << leased.error.value_or("");
+
+	// The query for the attempts needs this column, the update that would requeue the message does not.
+	DataBase::SQLite other;
+	ASSERT_TRUE(other.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(other.execute("ALTER TABLE msg_index RENAME COLUMN attempt TO renamed;"));
+	// The first query fails while it runs. The second one is not even prepared, because the new schema is known by then.
+	EXPECT_FALSE(std::get<0>(adapter_->nack(*leased.lease, "failed", true, 1)));
+	EXPECT_FALSE(std::get<0>(adapter_->nack(*leased.lease, "failed", true, 1)));
+
+	auto [metrics, error] = adapter_->metrics(envelope.queue);
+	ASSERT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(metrics.inflight, 1u);
 }

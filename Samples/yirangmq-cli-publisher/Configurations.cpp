@@ -60,12 +60,13 @@ auto Configurations::client_id() -> std::string { return client_id_; }
 
 auto Configurations::load() -> void
 {
+	std::error_code ec;
 	std::filesystem::path path = root_path_ + "publisher_configuration.json";
-	if (!std::filesystem::exists(path))
+	if (!std::filesystem::exists(path, ec))
 	{
 		// Try alternate name
 		path = root_path_ + "publisher.json";
-		if (!std::filesystem::exists(path))
+		if (!std::filesystem::exists(path, ec))
 		{
 			return;
 		}

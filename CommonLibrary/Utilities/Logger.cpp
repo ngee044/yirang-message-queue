@@ -26,8 +26,7 @@ namespace Utilities
 		, max_lines_(10000)
 		, file_backup_mode_(false)
 	{
-		locale_mode(std::locale(""));
-		log_root_ = std::format("{}/", std::filesystem::current_path().string());
+		log_root("");
 
 		log_types_ = std::max(file_mode_, console_mode_);
 	}
@@ -61,7 +60,10 @@ namespace Utilities
 
 		if (log_root_.empty())
 		{
-			log_root_ = std::filesystem::current_path().string();
+			// Without ec, current_path() throws if the working folder is gone.
+			std::error_code ec;
+			const auto folder = std::filesystem::current_path(ec);
+			log_root_ = ec ? "." : folder.string();
 		}
 
 		// write_log() concatenates log_root_ with the file name, so a root without a trailing
@@ -128,12 +130,13 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(type, message, time)));
-
-		if (type > log_types_)
+		// The database takes every level. Without it, a record above the console and file level has no output.
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<StringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -150,12 +153,12 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<WStringLog>(type, message, time)));
-
-		if (type > log_types_)
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<WStringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -172,12 +175,12 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U16StringLog>(type, message, time)));
-
-		if (type > log_types_)
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U16StringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -194,12 +197,12 @@ namespace Utilities
 			return;
 		}
 
-		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U32StringLog>(type, message, time)));
-
-		if (type > log_types_)
+		if (type > log_types_ && !database_mode_)
 		{
 			return;
 		}
+
+		messages_.push_back(std::dynamic_pointer_cast<Log>(std::make_shared<U32StringLog>(type, message, time)));
 
 		if (write_interval_ == 0)
 		{
@@ -214,8 +217,14 @@ namespace Utilities
 			return;
 		}
 
-		thread_stop_.store(true);
-		condition_.notify_one();
+		{
+			// run() checks thread_stop_ under mutex_ and then waits. Without the lock this wake-up
+			// could fall in between and be lost, and the join below would never return.
+			std::scoped_lock<std::mutex> guard(mutex_);
+
+			thread_stop_.store(true);
+			condition_.notify_one();
+		}
 
 		if (thread_->joinable())
 		{
@@ -474,19 +483,21 @@ namespace Utilities
 			return previous_check_flag;
 		}
 
+		// This runs on the writer thread, where an exception ends the process.
+		std::error_code ec;
 		std::filesystem::path targetDir(log_root_);
-		if (std::filesystem::exists(log_root_) != true)
+		if (std::filesystem::exists(log_root_, ec) != true)
 		{
 			return previous_check_flag;
 		}
 
 		std::string extension;
 		std::chrono::system_clock::time_point file_time;
-		std::filesystem::directory_iterator iterator(targetDir), endItr;
+		std::filesystem::directory_iterator iterator(targetDir, ec), endItr;
 
-		for (; iterator != endItr; ++iterator)
+		for (; iterator != endItr; iterator.increment(ec))
 		{
-			if (std::filesystem::is_regular_file(iterator->path()) != true)
+			if (std::filesystem::is_regular_file(iterator->path(), ec) != true)
 			{
 				continue;
 			}
@@ -496,15 +507,20 @@ namespace Utilities
 				continue;
 			}
 
+			const auto last_write = std::filesystem::last_write_time(iterator->path(), ec);
+			if (ec)
+			{
+				continue;
+			}
+
 			// Use the file clock's own now(): mixing system_clock and file_clock epochs (they
 			// differ on libstdc++) made every .log look decades old and be deleted at startup. (D-08)
 			auto hours = std::chrono::duration_cast<std::chrono::hours>(
-				std::filesystem::file_time_type::clock::now()
-				- std::filesystem::last_write_time(iterator->path().string()));
+				std::filesystem::file_time_type::clock::now() - last_write);
 
 			if ((hours.count() / 24) > life_cycle_period_.load())
 			{
-				std::filesystem::remove(iterator->path());
+				std::filesystem::remove(iterator->path(), ec);
 			}
 		}
 

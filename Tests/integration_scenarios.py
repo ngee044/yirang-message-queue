@@ -5,13 +5,21 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
+import pty
+import resource
+import select
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
+import traceback
 import uuid
+
+# Reading this file fails with EIO on Linux. macOS does not have it.
+UNREADABLE = Path("/proc/self/mem")
 
 
 def check(condition, message):
@@ -29,8 +37,15 @@ def eventually(probe, description, timeout=8):
     raise AssertionError(f"timeout: {description}")
 
 
+def gone(root):
+    """Options that start a program in a folder that is removed just before the program begins."""
+    folder = root / "gone"
+    folder.mkdir()
+    return {"cwd": folder, "preexec_fn": folder.rmdir}
+
+
 class Daemon:
-    def __init__(self, binary_dir, root, backend, mode):
+    def __init__(self, binary_dir, root, backend, mode, extra_queues=()):
         self.root = root
         self.process = None
         self.log = (root / "daemon.log").open("w")
@@ -56,10 +71,12 @@ class Daemon:
             "rules": [
                 {"field": "deviceId", "type": "required"},
                 {"field": "deviceId", "type": "type", "expectedType": "string"},
+                {"field": "deviceId", "type": "pattern", "value": "^[^ ]+$"},
             ],
         }
         names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
-                 "delay", "ttl", "concurrent", "batch", "restart", "background"]
+                 "delay", "ttl", "concurrent", "batch", "damaged", "restart", "background"]
+        names.extend(extra_queues)
         config["queues"] = []
         for name in names:
             queue_policy = copy.deepcopy(policy)
@@ -67,6 +84,17 @@ class Daemon:
             config["queues"].append({"name": name, "policy": queue_policy, "messageSchema": schema})
         (root / "main_mq_configuration.json").write_text(json.dumps(config))
         (root / "ipc/requests").mkdir(parents=True)
+        # No program may end because of a file it cannot read or delete: the CLIs start with their
+        # defaults, and whoever cleans up the logs leaves this expired one alone. In event mode the
+        # CLIs have no configuration file at all, and the folder of the logs cannot even be listed.
+        for name in ("publisher", "consumer") if mode == "poll" else ():
+            (root / f"{name}_configuration.json").symlink_to(f"{name}_configuration.json")
+            (root / f"{name}.json").mkdir()
+        logs = root / "logs"
+        logs.mkdir()
+        (logs / "expired.log").touch()
+        os.utime(logs / "expired.log", (0, 0))
+        logs.chmod(0o555 if mode == "poll" else 0)
 
     def start(self):
         check(self.process is None, "daemon already owned")
@@ -104,11 +132,15 @@ class Daemon:
             self.process.kill()
             self.process.wait(timeout=5)
         self.log.close()
+        (self.root / "logs").chmod(0o755)
 
     def submit(self, content, request_id):
         path = self.root / "ipc/requests" / f"{request_id}.json"
         temporary = path.with_suffix(".tmp")
-        temporary.write_text(content)
+        if isinstance(content, Path):
+            temporary.symlink_to(content)
+        else:
+            temporary.write_bytes(content if isinstance(content, bytes) else content.encode())
         temporary.replace(path)
         return path
 
@@ -140,7 +172,7 @@ class Daemon:
 
     def reject(self, command, payload, code):
         response = self.call(command, payload)
-        check(not response["ok"], f"unexpected success: {command} {payload}")
+        check(not response["ok"], f"unexpected success: {command} {payload}"[:500])
         check(response["error"]["code"] == code, f"wrong rejection: {response}")
 
     def publish(self, queue, marker="sample", **options):
@@ -172,17 +204,18 @@ class Daemon:
         check(self.state(queue), f"messages remain in {queue}")
         check(self.consume(queue)["message"] is None, f"unexpected delivery in {queue}")
 
-    def cli(self, binary, *args, success=True):
+    def cli(self, binary, *args, success=True, **options):
         result = subprocess.run(
             [str(self.root / binary), *args, "--ipc-root", str(self.root / "ipc"),
-             "--timeout", "1000"], cwd=self.root, capture_output=True, text=True, timeout=3,
+             "--timeout", "1000"], **{"cwd": self.root, **options}, capture_output=True, text=True, timeout=3,
         )
         check(result.returncode == (0 if success else 1),
               f"CLI {args} exit {result.returncode}: {result.stdout} {result.stderr}")
+        return result.stdout
 
 
 def health_cli(mq):
-    mq.cli("yirangmq-cli-publisher", "health")
+    mq.cli("yirangmq-cli-publisher", "health", **gone(mq.root))
     mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli",
            "--message", '{"deviceId":"cli-marker","note":"a{b}c"}')
     result = mq.consume("cli")
@@ -203,13 +236,30 @@ def health_cli(mq):
 def invalid_requests(mq):
     mq.reject("publish", {"queue": "invalid", "message": "{}"}, "ERR_VALIDATION_FAILED")
     mq.reject("publish", {"queue": "invalid", "message": "{"}, "ERR_VALIDATION_FAILED")
+    mq.reject("publish", {"queue": "invalid", "message": "한글"}, "ERR_VALIDATION_FAILED")
     mq.reject("publish", {"queue": "../escape", "message": "{}"}, "ERR_INVALID_REQUEST")
     mq.reject("ack", {"messageKey": "msg_invalid:id"}, "ERR_INVALID_REQUEST")
     mq.reject("unsupported", {}, "ERR_UNKNOWN_COMMAND")
     mq.cli("yirangmq-cli-publisher", "--queue", "invalid", "--message", "{}", success=False)
+    # The clients report an argument in another encoding themselves and send nothing.
+    euc_kr = "한글".encode("euc-kr")
+    for command in (("yirangmq-cli-publisher", "--queue", "invalid", "--message", euc_kr),
+                    ("yirangmq-cli-consumer", "consume", "--queue", euc_kr)):
+        output = mq.cli(*command, success=False)
+        check("Request failed" in output and "invalid UTF-8" in output, f"unclear client error: {output}")
+    check(not list((mq.root / "ipc/requests").iterdir()), "refused request left behind")
+    # This many levels or characters overflowed the stack of the daemon.
+    nested = "[" * 60000 + "]" * 60000
+    for options in ({"message": nested}, {"message": '{"deviceId":"x"}', "attributes": nested}):
+        mq.reject("publish", {"queue": "invalid", **options}, "ERR_INVALID_REQUEST")
+    long_id = "a" * 60000
+    mq.reject("publish", {"queue": "invalid", "message": json.dumps({"deviceId": long_id + " "})},
+              "ERR_VALIDATION_FAILED")
     mq.empty("invalid")
-    key = mq.publish("invalid")
-    mq.settle("ack", mq.lease("invalid", key))
+    key = mq.publish("invalid", long_id)
+    result = mq.lease("invalid", key)
+    check(result["message"]["payload"] == {"deviceId": long_id}, "long value changed")
+    mq.settle("ack", result)
     mq.empty("invalid")
 
 
@@ -323,12 +373,38 @@ def batch(mq):
 
 
 def malformed_stale(mq):
+    # A link that cannot be followed is left alone and must not hold up the requests beside it.
+    link = mq.root / "ipc/requests/loop.json"
+    link.symlink_to(link.name)
+    deep = '{"requestId":"deep","clientId":"deep","command":"health","payload":{"extra":%s}}' % ("[" * 60000 + "]" * 60000)
+    # The parser's error for each of the last two texts quotes a byte that is not valid UTF-8 on its own.
     for content in ("{", json.dumps({"requestId": "expired", "clientId": "expired", "command": "health",
-                                    "deadlineMs": 1, "payload": {}})):
+                                    "deadlineMs": 1, "payload": {}}), deep, b'{"requestId": "\xff"}', "한글",
+                    *([UNREADABLE] if UNREADABLE.exists() else [])):
         request_id = uuid.uuid4().hex
         mq.submit(content, request_id)
-        eventually(lambda: list((mq.root / "ipc/dead").glob(f"{request_id}*")), "bad request quarantine")
+        dead = mq.root / "ipc/dead" / f"{request_id}.json"
+        reason = dead.with_suffix(".json.reason")
+        eventually(lambda: reason.exists() and reason.stat().st_size, "bad request quarantine")
+        check(dead.exists() and json.loads(reason.read_bytes())["reason"], "quarantine lost the request or its reason")
     check(mq.ok("health", {})["status"] == "ok", "bad request stopped daemon")
+    link.unlink()
+    # Links like this in the folders of a queue, or a stored message that cannot be read, must not stop it either.
+    key = mq.publish("damaged", "kept")
+    stored = next((mq.root / "data").rglob(key.rsplit(":", 1)[1] + ".json"), None)
+    links = [stored.with_name("loop.json"), stored.parent.with_name("dlq") / "loop.json"] if stored else []
+    for link in links:
+        link.symlink_to(link.name)
+    if stored and UNREADABLE.exists():
+        kept = stored.rename(stored.with_suffix(".kept"))
+        stored.symlink_to(UNREADABLE)
+        mq.reject("consume", {"queue": "damaged", "consumerId": "worker"}, "ERR_INTERNAL_ERROR")
+        kept.replace(stored)
+    check(mq.state("damaged", ready=1), "message lost beside links")
+    mq.settle("ack", mq.lease("damaged", key))
+    mq.empty("damaged")
+    for link in links:
+        link.unlink()
 
 
 def restart(mq):
@@ -348,6 +424,35 @@ def client_timeout(mq):
     mq.stop()
     mq.cli("yirangmq-cli-publisher", "health", success=False)
     check(not list((mq.root / "ipc/requests").glob("*.json")), "timed-out client left request behind")
+    # A folder in place of the response: reading it fails on Linux and yields nothing on macOS.
+    def answer():
+        request = eventually(lambda: next((mq.root / "ipc/requests").glob("*.json"), None), "client request", timeout=3)
+        response = mq.root / "ipc/responses" / json.loads(request.read_text())["clientId"] / request.name
+        request.unlink()
+        response.mkdir()
+        return response
+
+    with ThreadPoolExecutor(1) as pool:
+        answered = pool.submit(answer)
+        output = mq.cli("yirangmq-cli-publisher", "health", success=False)
+    response = answered.result()
+    check("timeout" not in output, f"client did not notice the unreadable response: {output}")
+    check(not response.exists(), "client left the unreadable response behind")
+    # The paths of this daemon are relative, so it needs its working folder.
+    done = subprocess.run([str(mq.root / "MainMQ")], **gone(mq.root), capture_output=True, text=True, timeout=5)
+    check(done.returncode == 1 and "Failed to initialize backend" in done.stdout,
+          f"daemon without a working folder ended with {done.returncode}: {done.stdout}{done.stderr}")
+    # A configuration that cannot be read leaves the daemon with its defaults.
+    config = mq.root / "main_mq_configuration.json"
+    kept = config.rename(config.with_suffix(".kept"))
+    for target in (config.name, UNREADABLE):
+        config.symlink_to(target)
+        mq.start()
+        # The daemon may answer just before it handles SIGTERM, so do not stop it at once.
+        mq.cli("yirangmq-cli-publisher", "health")
+        mq.stop()
+        config.unlink()
+    kept.replace(config)
     mq.start()
     mq.cli("yirangmq-cli-publisher", "health")
 
@@ -426,7 +531,387 @@ def check_demo_failures(binary_dir):
                         process.wait(timeout=3)
 
 
+def prepare_agent(binary_dir, root, script=None, allow_mutation=False):
+    """Copy only the binary: the resources beside it may hold a user's own settings."""
+    agent = root / "yirangmq-agent"
+    shutil.copy2(binary_dir / agent.name, agent)
+    (root / "agent_system_prompt.md").write_text("Diagnose the queue.")
+    provider = {"type": "none"} if script is None else {"type": "scripted", "scriptPath": str(script)}
+    write_agent_config(root, {
+        "ipc": {"root": "./ipc", "requestsDir": "requests", "responsesDir": "responses", "timeoutMs": 500},
+        "clientId": "yirang-agent",
+        "queues": [{"name": "agent"}],
+        "watch": {"pollIntervalMs": 1000, "unreachableCount": 2},
+        "agent": {"allowMutation": allow_mutation},
+        "provider": provider,
+        "output": {"transcriptDir": str(root), "reportDir": str(root)},
+        "logging": {"logRoot": "./logs"},
+    })
+    return agent
+
+
+def write_agent_config(root, changes):
+    path = root / "agent_configuration.json"
+    config = json.loads(path.read_text()) if path.exists() else {}
+    path.write_text(json.dumps({**config, **changes}))
+
+
+def read_rows(root, prefix):
+    rows = []
+    for report in root.glob(f"{prefix}-*.jsonl"):
+        for line in report.read_text().splitlines(keepends=True):
+            if line.endswith("\n"):
+                rows.append(json.loads(line))
+    return rows
+
+
+def run_agent(root, agent, scenario, *args, command="watch"):
+    with (root / "agent.log").open("w") as log:
+        process = subprocess.Popen([agent, command, *args], cwd=root, stdout=log, stderr=subprocess.STDOUT)
+
+        def find_row(prefix, **expected):
+            check(process.poll() is None, "agent exited unexpectedly")
+            for row in read_rows(root, prefix):
+                if all(row.get(key) == value for key, value in expected.items()):
+                    return row
+            return None
+
+        try:
+            scenario(find_row)
+            process.terminate()
+            check(process.wait(timeout=5) == 0, "agent did not exit cleanly")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def trigger_dlq(mq, find_row):
+    baseline = eventually(lambda: find_row("report", type="baseline"), "baseline", timeout=8)
+    check(baseline["daemonReachable"] and baseline["queues"][0]["registered"], "bad baseline")
+    key = mq.publish("agent", "agent-test")
+    lease = mq.lease("agent", key)
+    mq.settle("nack", lease, requeue=False, reason="agent-test")
+    event = eventually(lambda: find_row("events", kind="dlq.increased", queue="agent"), "DLQ increase", timeout=8)
+    check(event["payload"]["newKeys"] == [key], "wrong DLQ key")
+    return key, event
+
+
+def limit_file_size():
+    """Room for the baseline and event rows but not for the batch row."""
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (500, 500))
+
+
+def watch_no_llm(binary_dir, mq):
+    root = mq.root
+    agent = prepare_agent(binary_dir, root)
+    mq.start()
+
+    def scenario(find_row):
+        _, event = trigger_dlq(mq, find_row)
+        batch = eventually(lambda: find_row("report", type="batch", mode="rules"), "rules report", timeout=8)
+        check(event in batch["events"] and "dlq.increased agent" in batch["summary"], "missing diagnosis")
+        mq.stop()
+        eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
+
+    run_agent(root, agent, scenario, "--no-llm")
+    down = [row for row in read_rows(root, "events") if row["kind"] == "daemon.unreachable"]
+    check(any(down[0] in row.get("events", []) for row in read_rows(root, "report")),
+          "shutdown lost the final batch")
+
+    # Ctrl-C on "watch | tee" closes the console first.
+    with subprocess.Popen([agent, "watch", "--no-llm", "--report-dir", str(root / "piped")], cwd=root,
+                          stdout=subprocess.PIPE) as process:
+        try:
+            eventually(lambda: read_rows(root / "piped", "report"), "piped baseline", timeout=8)
+            process.stdout.close()
+            process.terminate()
+            check(process.wait(timeout=5) == 0, f"closed console ended watch with {process.returncode}")
+        finally:
+            process.kill()
+
+    # Like the daemon, the agent leaves out only the broken entries of the daemon configuration.
+    daemon_config = root / "main_mq_configuration.json"
+    config = json.loads(daemon_config.read_text())
+    config["queues"][:0] = [{"name": "line 1"}, {"name": "a.b"}, {"name": 7}, {}, "text"]
+    daemon_config.write_text(json.dumps(config))
+    write_agent_config(root, {"daemonConfigPath": str(daemon_config)})
+    bounded = root / "bounded"
+    done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(bounded),
+                           "--ipc-root", str(root / "ipc")], **gone(root), capture_output=True, text=True, timeout=10)
+    check(done.returncode == 0, f"bounded watch failed: {done.stdout}{done.stderr}")
+    rows = read_rows(bounded, "report")
+    check(len(rows) == 1 and not rows[0]["daemonReachable"], "bad bounded baseline")
+    names = [queue["name"] for queue in rows[0]["queues"]]
+    check("background" in names and "line 1" not in names and "a.b" not in names, f"wrong daemon queues: {names}")
+
+    # A bounded run waits for its last batch, but not for one that cannot be written.
+    write_agent_config(root, {"daemonConfigPath": "", "watch": {"pollIntervalMs": 1000, "unreachableCount": 1}})
+    done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(root / "full")],
+                          cwd=root, capture_output=True, text=True, timeout=10, preexec_fn=limit_file_size)
+    check(done.returncode == 1 and "could not be written" in done.stdout,
+          f"unwritable batch ended with {done.returncode}: {done.stdout}{done.stderr}")
+
+
+def scripted_reply(stop_reason, *content):
+    return {"type": "message", "role": "assistant", "model": "scripted", "stop_reason": stop_reason,
+            "content": list(content)}
+
+
+def watch_scripted(binary_dir, mq):
+    root = mq.root
+    script = root / "provider_script.json"
+    script.write_text(json.dumps([
+        scripted_reply("tool_use", {"type": "text", "text": "Inspecting the agent queue."},
+                       {"type": "tool_use", "id": "toolu_status", "name": "mq_queue_status",
+                        "input": {"queue": "agent"}},
+                       {"type": "tool_use", "id": "toolu_dlq", "name": "mq_list_dlq",
+                        "input": {"queue": "agent", "limit": 10}}),
+        scripted_reply("end_turn", {"type": "text", "text": "IT-15 diagnosis: a message moved to the DLQ."}),
+    ]))
+    agent = prepare_agent(binary_dir, root, script)
+    mq.start()
+    asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
+    check(asked.returncode == 0 and "IT-15 diagnosis" in asked.stdout, f"ask failed: {asked.stdout}{asked.stderr}")
+    rows = [row for row in read_rows(root, "report") if row["type"] == "ask"]
+    check(rows, "ask row missing")
+    check(rows[0]["status"] == "completed" and rows[0]["turns"] == 2, "bad ask row")
+
+    def scenario(find_row):
+        key, event = trigger_dlq(mq, find_row)
+        batch = eventually(lambda: find_row("report", type="batch", mode="llm"), "LLM diagnosis", timeout=8)
+        check(event in batch["events"] and batch["stopReason"] == "end_turn", "bad LLM batch row")
+        check(batch["assistantText"].startswith("IT-15 diagnosis"), "missing assistant text")
+        entries = [row for row in read_rows(root, "transcript") if row["request_id"] == batch["requestId"]]
+        uses = [block["id"] for row in entries if row.get("role") == "assistant"
+                for block in row["content"] if block["type"] == "tool_use"]
+        results = [block for row in entries if row.get("role") == "user"
+                   for block in row["content"] if block.get("type") == "tool_result"]
+        check(uses == ["toolu_status", "toolu_dlq"], f"unexpected tool calls: {uses}")
+        check([block["tool_use_id"] for block in results] == uses, "unpaired tool_use and tool_result")
+        check(not any(block["is_error"] for block in results), "tool call failed")
+        status = json.loads(results[0]["content"])
+        check(status["registered"] is True and status["metrics"]["dlq"] == 1, "bad mq_queue_status result")
+        dlq = json.loads(results[1]["content"])
+        check(any(message["messageKey"] == key for message in dlq["messages"]), "DLQ key missing from mq_list_dlq")
+        check(entries[-1]["type"] == "outcome" and entries[-1]["status"] == "completed", "loop did not complete")
+        mq.stop()
+        down = eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
+        fallback = eventually(lambda: find_row("report", type="batch", llmError="script_exhausted"),
+                              "rules fallback", timeout=8)
+        check(down in fallback["events"] and fallback["mode"] == "rules", "fallback row lost the event")
+
+    run_agent(root, agent, scenario)
+
+    # A bounded run finishes the diagnosis of its last cycle instead of cancelling it.
+    write_agent_config(root, {"queues": [{"name": "agent", "backlogThreshold": 1}]})
+    script.write_text(json.dumps([scripted_reply("end_turn", {"type": "text", "text": "bounded diagnosis"})]))
+    mq.start()
+    mq.publish("agent", "agent-test")
+    bounded = root / "bounded"
+    done = subprocess.run([agent, "watch", "--max-cycles", "1", "--report-dir", str(bounded)],
+                          cwd=root, capture_output=True, text=True, timeout=10)
+    check(done.returncode == 0, f"bounded watch failed: {done.stdout}{done.stderr}")
+    batches = [row for row in read_rows(bounded, "report") if row["type"] == "batch"]
+    check([row.get("assistantText") for row in batches] == ["bounded diagnosis"], f"diagnosis lost: {batches}")
+
+    # A signal still cancels that diagnosis.
+    script.write_text(json.dumps([
+        scripted_reply("tool_use", *({"type": "tool_use", "id": f"toolu_{number}", "name": "mq_health", "input": {}}
+                                     for number in range(200))),
+        scripted_reply("end_turn", {"type": "text", "text": "too late"}),
+    ]))
+    stopped = root / "stopped"
+    run_agent(root, agent, lambda _: eventually(lambda: read_rows(stopped, "report"), "bounded baseline", timeout=8),
+              "--max-cycles", "1", "--report-dir", str(stopped))
+    batches = [row for row in read_rows(stopped, "report") if row["type"] == "batch"]
+    check([row.get("llmError") for row in batches] == ["cancelled"], f"signal ignored: {batches}")
+
+    # So does a signal during the tool calls of an ask, which start once the question and the reply are on record.
+    known = len(read_rows(root, "transcript"))
+    run_agent(root, agent, lambda _: eventually(lambda: len(read_rows(root, "transcript")) >= known + 2, "tool calls"),
+              "why?", command="ask")
+    check("without a diagnosis: cancelled" in (root / "agent.log").read_text(), "ask ignored the signal")
+
+    script.write_text("[]")
+    asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
+    check(asked.returncode == 1 and "script_exhausted" in asked.stderr, "ask without a diagnosis must fail")
+
+    # The way out of a missing HTTP transport has to be one that the command accepts.
+    write_agent_config(root, {"provider": {"type": "anthropic"}})
+    for args, rules_offered in ((["ask", "q"], False), (["watch"], True)):
+        done = subprocess.run([agent, *args], cwd=root, capture_output=True, text=True, timeout=10)
+        output = done.stdout + done.stderr
+        check(done.returncode == 1 and "provider.type=scripted" in output
+              and ("--no-llm" in output) == rules_offered, f"wrong advice from {args[0]}: {output}")
+
+
+def answer_prompt(root, agent, answer):
+    """Run ask on a real terminal and let answer(pid, terminal) act once the approval prompt is shown.
+
+    The prompt has to reach the terminal although stderr does not, and an approval typed before it is void.
+    """
+    terminal, inner = pty.openpty()
+    os.write(terminal, b"y\n")
+    with (root / "agent.log").open("a") as log:
+        process = subprocess.Popen([agent, "ask", "reprocess the dead letter"], cwd=root, stdin=inner, stdout=inner,
+                                   stderr=log)
+    os.close(inner)
+    output = b""
+    deadline = time.monotonic() + 8
+    try:
+        while process.poll() is None and time.monotonic() < deadline:
+            if select.select([terminal], [], [], 0.02)[0]:
+                try:
+                    output += os.read(terminal, 4096)
+                except OSError:  # Linux reports a closed terminal as EIO.
+                    pass
+            if answer and b"[y/N]: " in output:
+                answer(process.pid, terminal)
+                answer = None
+    finally:
+        process.kill()
+        code = process.wait()
+        os.close(terminal)
+    check(code == 0, f"ask on a terminal ended with {code}: {output.decode(errors='replace')}")
+
+
+def terminal_session(play, failure):
+    """Let play() lead a new terminal session in a child, which has to end with exit code 0."""
+    leader, terminal = pty.fork()
+    if leader == 0:
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)  # Under nohup the hang-up below would end nothing.
+        code = 1
+        try:
+            code = play()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            os._exit(code)  # Never return into the runner from here.
+    output = b""
+    try:
+        while select.select([terminal], [], [], 20)[0] and (chunk := os.read(terminal, 4096)):
+            output += chunk
+    except OSError:  # Linux reports a closed terminal as EIO.
+        pass
+    os.close(terminal)  # Hangs up on a process that still waits for input.
+    code = os.waitstatus_to_exitcode(os.waitpid(leader, 0)[1])
+    check(code == 0, f"{failure}, exit code {code}: {output.decode(errors='replace')}")
+
+
+def signal_background_ask(root, agent):
+    """Signal an ask that the kernel stopped because it needed the terminal from the background."""
+    def shell():  # The kernel only stops the agent while a parent in its session could bring it forward.
+        if hasattr(os, "sched_setaffinity"):  # A signal taken by the wrong thread only shows reliably on one CPU.
+            os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+        process = subprocess.Popen([agent, "ask", "reprocess"], cwd=root, preexec_fn=os.setpgrp)
+        try:
+            eventually(lambda: os.WIFSTOPPED(os.waitpid(process.pid, os.WNOHANG | os.WUNTRACED)[1]), "stopped")
+            process.send_signal(signal.SIGTERM)
+            process.send_signal(signal.SIGCONT)
+            return process.wait(timeout=5)
+        finally:
+            process.kill()
+
+    terminal_session(shell, "background ask did not stop or ignored SIGTERM")
+
+
+def orphan_background_ask(root, agent):
+    """Run ask in the background with no shell to bring it forward: it is refused instead of left waiting."""
+    def orphan():
+        foreground = subprocess.Popen(["sleep", "30"], preexec_fn=os.setpgrp)
+        os.tcsetpgrp(0, foreground.pid)
+        os.chdir(root)
+        os.execv(agent, [agent, "ask", "reprocess"])
+
+    terminal_session(orphan, "background ask without a shell was not refused")
+
+
+def ask_approval(binary_dir, mq):
+    root = mq.root
+    script = root / "provider_script.json"
+    agent = prepare_agent(binary_dir, root, script, allow_mutation=True)
+    mq.start()
+    key = mq.publish("agent", "agent-test")
+    mq.settle("nack", mq.lease("agent", key), requeue=False, reason="agent-test")
+    script.write_text(json.dumps([
+        scripted_reply("tool_use", {"type": "tool_use", "id": "toolu_reprocess", "name": "mq_reprocess_dlq",
+                                    "input": {"message_key": key}}),
+        scripted_reply("end_turn", {"type": "text", "text": "IT-16 done"}),
+    ]))
+
+    # Nobody is asked without a terminal, and the transcript must not blame an operator for it.
+    asked = subprocess.run([agent, "ask", "reprocess"], cwd=root, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=10)
+    results = [block["content"] for row in read_rows(root, "transcript") if row.get("role") == "user"
+               for block in row["content"] if block["type"] == "tool_result"]
+    check(asked.returncode == 0 and len(results) == 1 and "unattended" in results[0], f"wrong denial: {results}")
+
+    signal_background_ask(root, agent)
+    orphan_background_ask(root, agent)
+    check(sorted(row["status"] for row in read_rows(root, "report")) == ["cancelled", "completed", "completed"],
+          "background ask was not cancelled, or not refused without a shell")
+    check(mq.state("agent", dlq=1), "background ask reprocessed the dead letter")
+
+    def interrupt(number, reply=b""):
+        def act(pid, terminal):
+            os.kill(pid, number)
+            os.write(terminal, reply)
+        return act
+
+    # A signal ends the prompt by itself, and an approval typed right after it is void.
+    for answer, status, kept in (
+            (interrupt(signal.SIGINT), "cancelled", True),
+            (interrupt(signal.SIGTERM), "cancelled", True),
+            (interrupt(signal.SIGINT, b"y\n"), "cancelled", True),
+            (interrupt(signal.SIGTERM, b"y\n"), "cancelled", True),
+            (lambda _, terminal: os.write(terminal, b"n\n"), "completed", True),
+            (lambda _, terminal: os.write(terminal, b"\x04"), "completed", True),
+            (lambda _, terminal: os.write(terminal, b"y\n"), "completed", False)):
+        before = {row["sessionId"] for row in read_rows(root, "report")}
+        answer_prompt(root, agent, answer)
+        rows = [row for row in read_rows(root, "report") if row["sessionId"] not in before]
+        check([row["status"] for row in rows] == [status], f"expected {status}: {rows}")
+        check(mq.state("agent", dlq=1) if kept else mq.state("agent", ready=1), f"wrong queue state after {status}")
+
+
+AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted), ("IT-16", ask_approval)]
+
+
+def agent_scenarios(binary_dir, backends):
+    passed = failed = skipped = 0
+    enabled = (binary_dir / "yirangmq-agent.enabled").read_text().strip() == "1"
+    for backend in backends:
+        if not enabled:
+            print("SKIP agent scenarios: YIRANG_BUILD_AGENT is off", flush=True)
+            skipped += 1
+            continue
+        for number, scenario in AGENT_CASES:
+            label = f"agent/{backend}/{number}/{scenario.__name__}"
+            with tempfile.TemporaryDirectory(prefix="yirangmq-agent-") as directory:
+                root = Path(directory)
+                mq = Daemon(binary_dir, root, backend, "poll", extra_queues=("agent",))
+                try:
+                    scenario(binary_dir, mq)
+                    passed += 1
+                    print(f"PASS {label}", flush=True)
+                except (AssertionError, OSError, ValueError, KeyError, TypeError, IndexError,
+                        subprocess.SubprocessError) as error:
+                    failed += 1
+                    print(f"FAIL {label}: {error}", flush=True)
+                    mq.log.flush()
+                    for path in (root / "daemon.log", root / "agent.log"):
+                        if path.exists():
+                            print(path.read_text(errors="replace")[-8000:], flush=True)
+                finally:
+                    mq.cleanup()
+    print(f"Agent scenarios: {passed} passed, {failed} failed, {skipped} skipped", flush=True)
+    return failed
+
+
 def main():
+    check(len(CASES) == 13, "IT-14 and later are reserved for agent scenarios")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("/app"))
     parser.add_argument("--backend", choices=["all", "sqlite", "filesystem", "hybrid"], default="all")
@@ -435,6 +920,8 @@ def main():
     binary_dir = args.bin_dir.resolve()
     backends = ["sqlite", "filesystem", "hybrid"] if args.backend == "all" else [args.backend]
     modes = ["poll", "event"] if args.mode == "all" else [args.mode]
+    # The programs must not depend on the locale that their environment names.
+    os.environ["LC_ALL"] = "not-installed"
     check_demo_failures(binary_dir)
     passed = 0
     failed = 0
@@ -463,10 +950,11 @@ def main():
                     failed += 1
                     print(f"FAIL {label}: {error}", flush=True)
                     mq.log.flush()
-                    print((mq.root / "daemon.log").read_text()[-8000:], flush=True)
+                    print((mq.root / "daemon.log").read_text(errors="replace")[-8000:], flush=True)
                 finally:
                     mq.cleanup()
     print(f"Operational scenarios: {passed} passed, {failed} failed", flush=True)
+    failed += agent_scenarios(binary_dir, backends)
     return 1 if failed else 0
 
 

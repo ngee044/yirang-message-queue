@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <expected>
+#include <filesystem>
 #include <ios>
 #include <fstream>
 #include <iterator>
@@ -81,6 +83,46 @@ TEST_F(FileTest, ReadFromWriteOnlyHandleFails)
 	EXPECT_FALSE(read_result.has_value()) << "read from an out-mode handle must be rejected";
 	out.close();
 }
+
+// The standard library throws on the failures below. An uncaught one ended the programs, so File must report them.
+
+TEST_F(FileTest, OpenReportsPathsThatCannotBeUsed)
+{
+	std::filesystem::create_symlink("loop", path_for("loop"));
+	std::ofstream(path_for("file")) << "not a folder";
+
+	for (const std::string name : { "loop", "file/folder/new.log" })
+	{
+		File out;
+		EXPECT_FALSE(out.open(path_for(name), std::ios::out).has_value()) << name;
+	}
+}
+
+TEST_F(FileTest, ReadErrorIsReported)
+{
+	if (!std::filesystem::exists(unreadable_file))
+	{
+		GTEST_SKIP() << "This system has no file that fails when it is read";
+	}
+
+	File in;
+	ASSERT_TRUE(in.open(unreadable_file.string(), std::ios::in | std::ios::binary).has_value());
+	EXPECT_FALSE(in.read_bytes().has_value());
+}
+
+#ifndef _WIN32
+TEST_F(FileTest, OpenDoesNotNeedTheLocaleOfTheEnvironment)
+{
+	const char* value = std::getenv("LC_ALL");
+	const std::string kept = value == nullptr ? "" : value; // An empty value counts as unset.
+	ASSERT_EQ(setenv("LC_ALL", "not-installed", 1), 0);
+
+	File out;
+	EXPECT_NO_THROW(EXPECT_TRUE(out.open(path_for("file"), std::ios::out).has_value()));
+
+	setenv("LC_ALL", kept.c_str(), 1);
+}
+#endif
 
 // Defect D-02: write_file_durable must write exact content and, crucially, report a
 // failure instead of silently leaving a partial file (the class of bug where a full-disk

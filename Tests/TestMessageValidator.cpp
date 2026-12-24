@@ -899,6 +899,53 @@ TEST_F(MessageValidatorTest, CombinedStringLengthRules)
 }
 
 // =============================================================================
+// Pattern rules
+// =============================================================================
+
+TEST_F(MessageValidatorTest, PatternMatchesWholeValueOfAnyLength)
+{
+	ValidationRule rule;
+	rule.field = "id";
+	rule.type = ValidationRuleType::Pattern;
+	rule.pattern = "^[a-z0-9가-힣-]+$";
+	MessageSchema schema;
+	schema.rules = { rule };
+	validator_.register_schema("test_queue", schema);
+
+	// libstdc++'s default matching mode overflows an 8 MB stack at about 26,000 characters.
+	for (const std::string& value : { std::string("sensor-01"), std::string(100000, 'a') })
+	{
+		EXPECT_TRUE(validator_.validate_json(R"({"id":")" + value + R"("})", "test_queue").valid) << value.size();
+		auto rejected = validator_.validate_json(R"({"id":")" + value + R"( "})", "test_queue");
+		ASSERT_EQ(rejected.errors.size(), 1u) << value.size();
+		EXPECT_NE(rejected.errors.front().find("does not match pattern"), std::string::npos) << rejected.errors.front();
+	}
+	EXPECT_TRUE(validator_.validate_json(R"({"id":7})", "test_queue").valid);
+	EXPECT_TRUE(validator_.validate_json("{}", "test_queue").valid);
+}
+
+TEST_F(MessageValidatorTest, PatternWithBackReference)
+{
+	ValidationRule rule;
+	rule.field = "id";
+	rule.type = ValidationRuleType::Pattern;
+	rule.pattern = "^(a|b)\\1*$";
+	MessageSchema schema;
+	schema.rules = { rule };
+	validator_.register_schema("test_queue", schema);
+
+	EXPECT_TRUE(validator_.validate_json(R"({"id":"aaa"})", "test_queue").valid);
+	EXPECT_FALSE(validator_.validate_json(R"({"id":"aba"})", "test_queue").valid);
+#ifdef __GLIBCXX__
+	// Only the mode that recurses supports these, so a long value is refused instead of matched.
+	EXPECT_TRUE(validator_.validate_json(R"({"id":")" + std::string(1000, 'a') + R"("})", "test_queue").valid);
+	auto refused = validator_.validate_json(R"({"id":")" + std::string(1001, 'a') + R"("})", "test_queue");
+	ASSERT_EQ(refused.errors.size(), 1u);
+	EXPECT_NE(refused.errors.front().find("too long or complex"), std::string::npos) << refused.errors.front();
+#endif
+}
+
+// =============================================================================
 // Custom rules
 // =============================================================================
 

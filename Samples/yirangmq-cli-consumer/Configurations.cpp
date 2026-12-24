@@ -57,12 +57,13 @@ auto Configurations::visibility_timeout_sec() -> int32_t { return visibility_tim
 
 auto Configurations::load() -> void
 {
+	std::error_code ec;
 	std::filesystem::path path = root_path_ + "consumer_configuration.json";
-	if (!std::filesystem::exists(path))
+	if (!std::filesystem::exists(path, ec))
 	{
 		// Try alternate name
 		path = root_path_ + "consumer.json";
-		if (!std::filesystem::exists(path))
+		if (!std::filesystem::exists(path, ec))
 		{
 			return;
 		}

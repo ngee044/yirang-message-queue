@@ -2,43 +2,11 @@
 
 #include "BackendAdapter.h"
 #include "Logger.h"
+#include "TempDir.h"
 
 #include <filesystem>
 #include <format>
-#include <random>
 #include <string>
-
-// RAII TempDir: creates a unique temporary directory, removes on destruction
-class TempDir
-{
-public:
-	TempDir(const std::string& prefix = "yirangmq_test_")
-	{
-		std::random_device rd;
-		std::mt19937 gen(rd());
-		std::uniform_int_distribution<uint64_t> dist(0, UINT64_MAX);
-
-		path_ = std::filesystem::temp_directory_path()
-			/ std::format("{}{}_{}", prefix, std::to_string(dist(gen)), std::to_string(dist(gen)));
-
-		std::filesystem::create_directories(path_);
-	}
-
-	~TempDir()
-	{
-		std::error_code ec;
-		std::filesystem::remove_all(path_, ec);
-	}
-
-	TempDir(const TempDir&) = delete;
-	TempDir& operator=(const TempDir&) = delete;
-
-	auto path() const -> std::string { return path_.string(); }
-	auto path_obj() const -> std::filesystem::path { return path_; }
-
-private:
-	std::filesystem::path path_;
-};
 
 // Helper: create a MessageEnvelope for testing
 inline auto make_envelope(
@@ -114,6 +82,17 @@ inline auto make_hybrid_config(const std::string& temp_dir) -> BackendConfig
 	config.filesystem.dlq_dir = "dlq";
 	config.filesystem.meta_dir = "meta";
 	return config;
+}
+
+// Reading this file fails with EIO on Linux. Other systems do not have it, so a link to it leads nowhere there.
+inline const std::filesystem::path unreadable_file = "/proc/self/mem";
+
+// Helper: add a link to itself, whose status cannot be read. Folders are read in no particular order, so tests
+// add eight of them in turn with eight files: a scan that stops at a link then misses a file.
+inline auto add_unreadable_link(const std::filesystem::path& folder, int index) -> void
+{
+	const auto link = std::format("loop-{}.json", index);
+	std::filesystem::create_symlink(link, folder / link);
 }
 
 // Helper: initialize logger for tests (silent mode)

@@ -140,7 +140,8 @@ namespace
 		auto Configurations::load() -> void
 		{
 			std::filesystem::path path = root_path_ + "main_mq_configuration.json";
-			if (!std::filesystem::exists(path))
+			std::error_code ec;
+			if (!std::filesystem::exists(path, ec) && !ec)
 			{
 				Logger::handle().write(LogTypes::Error, std::format("Configuration file does not exist: {}", path.string()));
 				return;

@@ -293,18 +293,6 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 
 	auto& envelope = matched_envelope.value();
 
-	// Move to processing
-	std::filesystem::path src_path(matched_file_path);
-	auto filename = src_path.filename().string();
-	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
-
-	auto [moved, move_error] = move_file(matched_file_path, processing_path);
-	if (!moved)
-	{
-		result.error = move_error;
-		return result;
-	}
-
 	// Create lease token
 	auto lease_id = generate_uuid();
 	auto now = current_time_ms();
@@ -316,7 +304,7 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	lease.consumer_id = consumer_id;
 	lease.lease_until_ms = lease_until;
 
-	// Write lease meta
+	// Write lease meta before the move: a second daemon that starts meanwhile requeues a message in processing without one.
 	LeaseMeta meta;
 	meta.consumer_id = consumer_id;
 	meta.lease_id = lease_id;
@@ -327,9 +315,20 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	auto [meta_ok, meta_error] = write_lease_meta(envelope.key, meta);
 	if (!meta_ok)
 	{
-		// Rollback: move back to inbox
-		move_file(processing_path, matched_file_path);
 		result.error = meta_error;
+		return result;
+	}
+
+	// Move to processing
+	std::filesystem::path src_path(matched_file_path);
+	auto filename = src_path.filename().string();
+	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
+
+	auto [moved, move_error] = move_file(matched_file_path, processing_path);
+	if (!moved)
+	{
+		delete_lease_meta(envelope.key);
+		result.error = move_error;
 		return result;
 	}
 
@@ -878,8 +877,9 @@ auto FileSystemAdapter::delay_message(const std::string& message_key, int64_t de
 	auto message_id = message_key.substr(parts + 1);
 	auto filename = std::format("{}.json", message_id);
 
+	// If the whole folder is missing, someone may have moved the queue away for a while, and the message with it.
 	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
-	if (is_missing(processing_path))
+	if (is_missing(processing_path) && !is_missing(build_queue_path(queue, fs_config_.processing_dir)))
 	{
 		return remove_stale_lease(message_key);
 	}
@@ -962,7 +962,8 @@ auto FileSystemAdapter::move_to_dlq(const std::string& message_key, const std::s
 
 	auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, filename);
 	auto dlq_path = build_queue_path(meta.queue, fs_config_.dlq_dir, filename);
-	if (is_missing(processing_path))
+	// As in delay_message(), a missing folder says nothing about the message.
+	if (is_missing(processing_path) && !is_missing(build_queue_path(meta.queue, fs_config_.processing_dir)))
 	{
 		return remove_stale_lease(message_key);
 	}
@@ -1212,7 +1213,7 @@ auto FileSystemAdapter::requeue_messages_without_lease(void) -> void
 		{
 			Logger::handle().write(
 				LogTypes::Error,
-				std::format("Failed to requeue messages without a lease in queue {}: {}", queue_name, first_error.value())
+				std::format("Failed to look for messages without a lease in queue {}: {}", queue_name, first_error.value())
 			);
 		}
 
@@ -1267,7 +1268,8 @@ auto FileSystemAdapter::deserialize_envelope(const std::string& json_content, co
 	}
 	catch (const json::exception& e)
 	{
-		return { std::nullopt, std::format("envelope parse error: {}", e.what()) };
+		// The text of the exception quotes the stored message.
+		return { std::nullopt, std::format("envelope parse error: json error {}", e.id) };
 	}
 }
 
@@ -1527,7 +1529,7 @@ auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
 	}
 	catch (const json::exception& e)
 	{
-		return { false, std::format("failed to parse DLQ message: {}", e.what()) };
+		return { false, std::format("failed to parse DLQ message: json error {}", e.id) };
 	}
 
 	// Move from DLQ to inbox

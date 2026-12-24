@@ -909,10 +909,14 @@ TEST_F(FileSystemAdapterTest, LeaseIsKeptWhenMessageCannotBeMoved)
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
 	ASSERT_TRUE(adapter_->lease_next("stuck", "worker", 30).leased);
 	const auto queue_dir = temp_dir_->path_obj() / "fs/stuck";
+	const auto sweep_into = [&](const std::string& folder)
+	{
+		return folder == "dlq" ? adapter_->move_to_dlq(envelope.key, "retry limit exceeded")
+							   : adapter_->delay_message(envelope.key, folder == "inbox" ? 0 : 1);
+	};
 	const auto expect_kept = [&](const std::string& folder)
 	{
-		auto [ok, error] = folder == "dlq" ? adapter_->move_to_dlq(envelope.key, "retry limit exceeded")
-										   : adapter_->delay_message(envelope.key, folder == "inbox" ? 0 : 1000);
+		auto [ok, error] = sweep_into(folder);
 		EXPECT_FALSE(ok) << folder;
 		EXPECT_TRUE(error.has_value()) << folder;
 		EXPECT_TRUE(fs::exists(lease_path(envelope))) << folder;
@@ -931,12 +935,76 @@ TEST_F(FileSystemAdapterTest, LeaseIsKeptWhenMessageCannotBeMoved)
 		fs::create_symlink("processing", queue_dir / "processing");
 		expect_kept(folder);
 		restore_folder(queue_dir / "processing");
-	}
 
-	auto [ok, error] = adapter_->delay_message(envelope.key, 1000);
-	EXPECT_TRUE(ok) << error.value_or("");
+		// While someone has the folder of the queue elsewhere, its messages are away but not settled.
+		const auto away = temp_dir_->path_obj() / "stuck.away";
+		fs::rename(queue_dir, away);
+		expect_kept(folder);
+		fs::rename(away, queue_dir);
+
+		auto [ok, error] = sweep_into(folder);
+		EXPECT_TRUE(ok) << folder << ": " << error.value_or("");
+		EXPECT_FALSE(fs::exists(lease_path(envelope))) << folder;
+		EXPECT_TRUE(fs::exists(queue_dir / folder / (envelope.message_id + ".json"))) << folder;
+		if (folder == "delayed")
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 1);
+		}
+		if (folder == "dlq")
+		{
+			EXPECT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(envelope.key)));
+		}
+		ASSERT_TRUE(adapter_->lease_next("stuck", "worker", 30).leased) << folder;
+	}
+}
+
+// TC-FS-27: a second daemon that starts meanwhile requeues a message in processing without a lease, so the lease goes first.
+TEST_F(FileSystemAdapterTest, LeaseIsWrittenBeforeTheMessageIsMoved)
+{
+	const auto envelope = make_envelope("ordered");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto queue_dir = temp_dir_->path_obj() / "fs/ordered";
+	const auto leases = temp_dir_->path_obj() / "fs/meta/leases";
+	const auto message = queue_dir / "inbox" / (envelope.message_id + ".json");
+	const auto expect_not_leased = [&]()
+	{
+		const auto result = adapter_->lease_next("ordered", "worker", 30);
+		EXPECT_FALSE(result.leased);
+		EXPECT_TRUE(result.error.has_value());
+		EXPECT_TRUE(fs::exists(message));
+	};
+
+	// Moving the message away and back would change the time of its folder.
+	const auto long_ago = fs::file_time_type::clock::now() - std::chrono::hours(1);
+	fs::last_write_time(queue_dir / "inbox", long_ago);
+	const auto unchanged = fs::last_write_time(queue_dir / "inbox");
+	std::ofstream(leases) << "not a folder";
+	expect_not_leased();
+	EXPECT_EQ(fs::last_write_time(queue_dir / "inbox"), unchanged);
+	fs::remove(leases);
+
+	block_folder(queue_dir / "processing");
+	expect_not_leased();
 	EXPECT_FALSE(fs::exists(lease_path(envelope)));
-	EXPECT_EQ(std::get<0>(adapter_->metrics("stuck")).delayed, 1u);
+	restore_folder(queue_dir / "processing");
+
+	// The daemon stopped after it had written the lease and before it moved the message.
+	fs::copy_file(message, message.string() + ".backup");
+	ASSERT_TRUE(adapter_->lease_next("ordered", "worker", 30).leased);
+	fs::remove(queue_dir / "processing" / message.filename());
+	fs::rename(message.string() + ".backup", message);
+	ASSERT_TRUE(fs::exists(lease_path(envelope)));
+	reopen();
+
+	const auto result = adapter_->lease_next("ordered", "worker", 30);
+	ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->attempt, 1);
+	EXPECT_FALSE(adapter_->lease_next("ordered", "worker", 30).leased);
+	auto [acked, ack_error] = adapter_->ack(*result.lease);
+	EXPECT_TRUE(acked) << ack_error.value_or("");
+	EXPECT_FALSE(fs::exists(lease_path(envelope)));
+	EXPECT_FALSE(adapter_->lease_next("ordered", "worker", 30).leased);
 }
 
 TEST_F(FileSystemAdapterTest, MessagesWithoutLeaseAreRequeuedOnOpen)
@@ -1034,7 +1102,7 @@ TEST_F(FileSystemAdapterTest, OpenSucceedsBesideFoldersThatCannotBeRequeued)
 	EXPECT_EQ(std::get<0>(adapter_->metrics("no-inbox")).inflight, 1u);
 	for (const std::string queue : { "damaged", "no-inbox", "unlistable" })
 	{
-		EXPECT_NE(records.find("Failed to requeue messages without a lease in queue " + queue), std::string::npos) << records;
+		EXPECT_NE(records.find("Failed to look for messages without a lease in queue " + queue), std::string::npos) << records;
 	}
 	EXPECT_EQ(records.find("lost+found"), std::string::npos) << records;
 }
@@ -1100,4 +1168,29 @@ TEST_F(FileSystemAdapterTest, FolderNamesWithSlashAreAccepted)
 	auto [enqueued, enqueue_error] = inbox_with_slash.enqueue(make_envelope("slash"));
 	EXPECT_TRUE(enqueued) << enqueue_error.value_or("");
 	EXPECT_TRUE(inbox_with_slash.lease_next("slash", "worker", 30).leased);
+}
+
+// TC-FS-29: errors end up in responses and logs.
+TEST_F(FileSystemAdapterTest, ParseErrorsDoNotQuoteTheStoredMessage)
+{
+	const auto envelope = make_envelope("damaged", R"({"password":"secret-value"})");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto queue_dir = temp_dir_->path_obj() / "fs/damaged";
+	const auto filename = envelope.message_id + ".json";
+	std::string content;
+	std::getline(std::ifstream(queue_dir / "inbox" / filename), content, '\0');
+	const auto secret = content.find("secret");
+	ASSERT_NE(secret, std::string::npos);
+	std::ofstream(queue_dir / "inbox" / filename) << content.substr(0, secret + 8);
+	const auto expect_hidden = [](const std::string& error)
+	{
+		EXPECT_EQ(error.find("secret"), std::string::npos) << error;
+		EXPECT_NE(error.find("json error 101"), std::string::npos) << error;
+	};
+
+	fs::rename(queue_dir / "inbox" / filename, queue_dir / "processing" / filename);
+	expect_hidden(records_of([this]() { reopen(); }));
+
+	fs::rename(queue_dir / "processing" / filename, queue_dir / "dlq" / filename);
+	expect_hidden(std::get<1>(adapter_->reprocess_dlq_message(envelope.key)).value_or("no error"));
 }

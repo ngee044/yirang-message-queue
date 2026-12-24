@@ -224,7 +224,6 @@ auto QueueManager::recover_expired_leases(void) -> void
 			LogTypes::Error,
 			std::format("Failed to get expired inflight messages: {}", list_error.value())
 		);
-		return;
 	}
 
 	if (expired_list.empty())

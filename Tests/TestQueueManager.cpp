@@ -2,6 +2,8 @@
 #include "QueueManager.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -60,6 +62,20 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		expired_inflight_messages_ = messages;
+	}
+
+	auto set_expired_list_error(const std::string& error) -> void
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		expired_list_error_ = error;
+	}
+
+	// Result of process_delayed_messages(), purge_expired_messages() and purge_dlq_messages()
+	auto set_sweep_result(int32_t count, const std::string& error) -> void
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		sweep_count_ = count;
+		sweep_error_ = error;
 	}
 
 	auto clear_expired_inflight_messages(void) -> void
@@ -144,14 +160,16 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		process_delayed_call_count_++;
-		return { 0, std::nullopt };
+		started_sweeps_++;
+		return { sweep_count_, sweep_error_ };
 	}
 
 	auto get_expired_inflight_messages(void)
 		-> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		return { expired_inflight_messages_, std::nullopt };
+		started_sweeps_++;
+		return { expired_inflight_messages_, expired_list_error_ };
 	}
 
 	auto delay_message(const std::string& message_key, int64_t delay_ms)
@@ -187,7 +205,16 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		purge_expired_call_count_++;
-		return { 0, std::nullopt };
+		started_sweeps_++;
+		return { sweep_count_, sweep_error_ };
+	}
+
+	auto purge_dlq_messages(const std::string& /*queue*/, int64_t /*older_than_ms*/)
+		-> std::tuple<int32_t, std::optional<std::string>> override
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		purge_dlq_call_count_++;
+		return { sweep_count_, sweep_error_ };
 	}
 
 	auto get_process_delayed_call_count(void) -> int32_t
@@ -202,6 +229,14 @@ public:
 		return purge_expired_call_count_;
 	}
 
+	auto get_purge_dlq_call_count(void) -> int32_t
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return purge_dlq_call_count_;
+	}
+
+	auto get_started_sweeps(void) const -> int32_t { return started_sweeps_.load(); }
+
 private:
 	mutable std::mutex mutex_;
 	std::vector<SavePolicyRecord> save_policy_calls_;
@@ -210,6 +245,11 @@ private:
 	std::vector<ExpiredLeaseInfo> expired_inflight_messages_;
 	int32_t process_delayed_call_count_ = 0;
 	int32_t purge_expired_call_count_ = 0;
+	int32_t purge_dlq_call_count_ = 0;
+	std::atomic<int32_t> started_sweeps_{ 0 };
+	int32_t sweep_count_ = 0;
+	std::optional<std::string> sweep_error_;
+	std::optional<std::string> expired_list_error_;
 };
 
 // ---------------------------------------------------------------------------
@@ -272,6 +312,41 @@ protected:
 	auto wait_for_sweep(int cycles = 3) -> void
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(config_.lease_sweep_interval_ms * cycles));
+	}
+
+	auto wait_until(const std::function<bool(void)>& reached) -> bool
+	{
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (!reached() && std::chrono::steady_clock::now() < deadline)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return reached();
+	}
+
+	// Returns what was logged meanwhile. The logger is not running, so the records wait until it is started here.
+	auto records_of(const std::function<void(void)>& action) -> std::string
+	{
+		TempDir log_root("queue_manager_test_");
+		std::string records;
+		auto& log = Utilities::Logger::handle();
+		log.log_root(log_root.path());
+		log.database_mode(true);
+		log.set_notification_for_database(
+			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
+			{
+				for (const auto& message : messages)
+				{
+					records += message + "\n";
+				}
+				return true;
+			});
+		action();
+		log.start("records");
+		log.stop();
+		log.set_notification_for_database(nullptr);
+		log.database_mode(false);
+		return records;
 	}
 
 	std::shared_ptr<MockBackendAdapter> mock_backend_;
@@ -864,4 +939,49 @@ TEST_F(QueueManagerTest, TTLSweepWorkerCallsPurge)
 
 	// Verify purge_expired_messages was called at least once
 	EXPECT_GE(mock_backend_->get_purge_expired_call_count(), 1);
+}
+
+// A backend that could read only a part of its store returns what it did together with the error.
+TEST_F(QueueManagerTest, SweepResultsAndErrorsAreBothLogged)
+{
+	mock_backend_->set_sweep_result(3, "cannot list store");
+	const auto records = records_of([this]()
+		{
+			queue_manager_ = create_manager();
+			queue_manager_->register_queue("telemetry", make_policy());
+			ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+			EXPECT_TRUE(wait_until([this]()
+				{
+					return mock_backend_->get_process_delayed_call_count() > 0 && mock_backend_->get_purge_dlq_call_count() > 0;
+				}));
+			// Joins the workers, so everything the sweeps log is there afterwards.
+			queue_manager_->stop();
+		});
+
+	for (const std::string expected : {
+		"Processed 3 delayed messages",
+		"Failed to process delayed messages: cannot list store",
+		"Purged 3 expired messages (TTL)",
+		"Failed to purge expired messages: cannot list store",
+		"Purged 3 DLQ messages past retention (7 days) for queue telemetry",
+		"Failed to purge DLQ retention for queue telemetry: cannot list store" })
+	{
+		EXPECT_NE(records.find(expected), std::string::npos) << expected;
+	}
+}
+
+TEST_F(QueueManagerTest, ExpiredMessagesAreHandledDespiteListError)
+{
+	mock_backend_->set_expired_inflight_messages({ { "msg-listed", "telemetry", 1 } });
+	mock_backend_->set_expired_list_error("cannot list leases");
+	const auto records = records_of([this]()
+		{
+			queue_manager_ = create_manager();
+			ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+			EXPECT_TRUE(wait_until([this]() { return !mock_backend_->get_delay_message_calls().empty(); }));
+			queue_manager_->stop();
+		});
+
+	EXPECT_NE(records.find("Failed to get expired inflight messages: cannot list leases"), std::string::npos) << records;
+	EXPECT_NE(records.find("Retrying message msg-listed"), std::string::npos) << records;
 }

@@ -1553,7 +1553,7 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 
 	// Get queue info first
 	std::string check_sql = std::format(
-		"SELECT queue FROM {} WHERE message_key = ? AND state = 'dlq'",
+		"SELECT queue, expired_at FROM {} WHERE message_key = ? AND state = 'dlq'",
 		sqlite_config_.message_index_table
 	);
 
@@ -1573,6 +1573,12 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	}
 
 	std::string queue = check_stmt->column_text(0);
+	const auto expired_at = check_stmt->column_int64(1);
+	if (expired_at > 0 && expired_at <= now)
+	{
+		db_.rollback();
+		return { false, "DLQ message has expired" };
+	}
 
 	// A broken message at the head of the ready queue would block later deliveries.
 	auto message_id = extract_message_id_from_key(message_key);

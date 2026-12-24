@@ -1458,8 +1458,8 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 
 	// Also update kv to remove dlq fields
 	std::string kv_select_sql = std::format(
-		"SELECT value FROM {} WHERE key = ?;",
-		sqlite_config_.kv_table
+		"SELECT value, (SELECT expired_at FROM {} WHERE message_key = key) FROM {} WHERE key = ?;",
+		sqlite_config_.message_index_table, sqlite_config_.kv_table
 	);
 
 	auto kv_select_stmt_result = db_.prepare(kv_select_sql);
@@ -1477,6 +1477,13 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 	{
 		db_.rollback();
 		return { false, step_result == SQLITE_DONE ? "message not found in kv table" : step_error(step_result) };
+	}
+
+	const auto expired_at = kv_select_stmt->column_int64(1);
+	if (expired_at > 0 && expired_at <= now)
+	{
+		db_.rollback();
+		return { false, "DLQ message has expired" };
 	}
 
 	std::string value_json = kv_select_stmt->column_text(0);

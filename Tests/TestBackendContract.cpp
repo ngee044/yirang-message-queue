@@ -6,10 +6,12 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -514,6 +516,57 @@ TEST_P(BackendContractTest, RejectExpiredLeaseBeforeSweep)
 	ASSERT_EQ(expired.size(), 1u);
 	EXPECT_EQ(expired.front().message_key, envelope.key);
 	EXPECT_EQ(expired.front().attempt, 1);
+}
+
+// TC-CONTRACT-20: Redrive must not report success for a message that the next TTL purge deletes
+TEST_P(BackendContractTest, ReprocessRefusesExpiredMessage)
+{
+	const auto now_ms = []() { return make_envelope().created_at_ms; };
+	const auto move_to_dlq = [&](int64_t expired_at_ms) -> std::string
+	{
+		auto envelope = make_envelope("contract-q");
+		envelope.expired_at_ms = expired_at_ms;
+		EXPECT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		const auto result = backend_->lease_next(envelope.queue, "worker", 30);
+		EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_TRUE(std::get<0>(backend_->nack(result.lease.value_or(LeaseToken{}), "failed", false)));
+		return envelope.key;
+	};
+	const auto expect_messages = [&](uint64_t dlq, uint64_t ready)
+	{
+		const auto [metrics, error] = backend_->metrics("contract-q");
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.dlq, dlq);
+		EXPECT_EQ(metrics.ready, ready);
+	};
+
+	// An expired message is not delivered, so the time has to run out in the DLQ.
+	const auto expires_at = now_ms() + 500;
+	const auto expired_key = move_to_dlq(expires_at);
+	while (now_ms() < expires_at)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	const auto [expired_ok, expired_error] = backend_->reprocess_dlq_message(expired_key);
+	EXPECT_FALSE(expired_ok);
+	EXPECT_EQ(expired_error, "DLQ message has expired");
+	expect_messages(1, 0);
+	const auto [listed, list_error] = backend_->list_dlq_messages("contract-q", 10);
+	ASSERT_EQ(listed.size(), 1u) << list_error.value_or("");
+	EXPECT_EQ(listed.front().reason, "failed");
+	EXPECT_EQ(listed.front().attempt, 1);
+
+	for (const auto expired_at_ms : { int64_t{ 0 }, now_ms() + 60000 })
+	{
+		const auto key = move_to_dlq(expired_at_ms);
+		const auto [ok, error] = backend_->reprocess_dlq_message(key);
+		EXPECT_TRUE(ok) << error.value_or("");
+		expect_messages(1, 1);
+		const auto result = backend_->lease_next("contract-q", "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.lease->message_key, key);
+		EXPECT_TRUE(std::get<0>(backend_->ack(*result.lease)));
+	}
 }
 
 // The FileSystem backend has no database.

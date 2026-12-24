@@ -1504,10 +1504,17 @@ auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
 	try
 	{
 		json envelope = json::parse(content.value());
+		const auto now = current_time_ms();
+		const auto expired_at = envelope.value("expiredAt", static_cast<int64_t>(0));
+		if (expired_at > 0 && expired_at <= now)
+		{
+			return { false, "DLQ message has expired" };
+		}
+
 		envelope.erase("dlqReason");
 		envelope.erase("dlqAt");
 		envelope["attempt"] = 0;
-		envelope["availableAt"] = current_time_ms();
+		envelope["availableAt"] = now;
 
 		// Write updated content
 		auto [write_ok, write_error] = atomic_write(dlq_path, envelope.dump(2));

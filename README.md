@@ -14,7 +14,7 @@ Yi-Rang MQ는 **파일 시스템만으로 동작하는 메시지 큐 데몬**입
 SQS의 사용 모델 — 발행, 소비, 가시성 타임아웃, 재시도, 데드레터 큐 — 를 그대로 가져오면서, 브로커 프로세스 하나와 JSON 설정 파일 하나로 끝나도록 만들었습니다.
 
 ```
-바이너리 3개 · 런타임 의존성 2개(libsqlite3, liblz4) · 네트워크 포트 0개
+핵심 바이너리 3개(데몬 1 + CLI 2) · 추가 공유 라이브러리 0개(SQLite·lz4는 정적 링크) · 네트워크 포트 0개
 ```
 
 ## 왜 필요한가
@@ -33,7 +33,7 @@ Yi-Rang MQ는 이 네 가지에 답하기 위한 최소한의 장치만 갖췄�
 | 문제 | 해결 방식 |
 |------|-----------|
 | 네트워크 스택 없음 | 파일 기반 Mailbox IPC — 소켓·포트·방화벽 설정 없음 |
-| 저사양 디바이스 | SQLite 또는 순수 파일 시스템, 런타임 의존성 2개 |
+| 저사양 디바이스 | SQLite 또는 순수 파일 시스템, C/C++ 런타임 외 공유 라이브러리 의존 없음 |
 | 전원 차단 / 재시작 | Lease 만료 자동 회수 + 지수 백오프 재시도 + DLQ 격리 |
 | 중복 처리 위험 | Lease 토큰 검증(fencing) — 만료된 소유권의 확정은 거부 |
 | 복잡한 브로커 설정 | JSON 설정 파일 하나, 즉시 기동 |
@@ -183,7 +183,7 @@ sequenceDiagram
 
     Note over A: 뒤늦게 되살아나 옛 토큰으로 확정 시도
     A->>MQ: ack { leaseId = L1 }
-    MQ-->>A: ok=false — ack rejected:<br/>message is not inflight, or the lease<br/>is held by another consumer
+    MQ-->>A: ok=false — ack rejected:<br/>lease not held, already expired,<br/>or held by another consumer
 ```
 
 재배달까지 걸리는 시간은 `가시성 타임아웃 + lease 스윕 주기(≤1초) + 백오프 + retry 스윕 주기(≤1초)`입니다. 위 예시(가시성 2초, 백오프 초기값 1초)에서는 통상 3~5초입니다.
@@ -225,7 +225,7 @@ stateDiagram-v2
     [*] --> delayed : publish — delayMs 지정 시
 
     ready --> inflight : consume_next — lease 획득
-    inflight --> [*] : ack — 삭제
+    inflight --> [*] : ack — 삭제 (FileSystem·Hybrid는 archive/로 이동)
 
     inflight --> ready : nack (requeue true) — 즉시 재획득 가능
     inflight --> delayed : lease 만료 — 백오프 적용
@@ -370,7 +370,7 @@ cd build/out
 ```bash
 cd build/out
 
-# 소비 (consume 생략 가능)
+# 소비
 ./yirangmq-cli-consumer consume --queue telemetry --consumer-id worker-01
 ```
 
@@ -513,6 +513,45 @@ sqlite3 data/yirangmq.db \
 ls data/fs/telemetry/     # inbox/ processing/ delayed/ archive/ dlq/
 ```
 
+### 감시 에이전트 (선택)
+
+`yirangmq-agent`는 데몬을 Mailbox IPC로 주기적으로 조회해 이상 징후를 파일로 남기는 별도 프로세스입니다. 기본 빌드에 포함되며, 데몬과 CLI는 이 프로그램 없이 동작합니다.
+
+| 기능 | 현재 상태 |
+|------|-----------|
+| 규칙 기반 감시 `watch --no-llm` | 동작합니다. LLM 없이 아래 규칙으로 탐지합니다 |
+| LLM 진단 `ask`, LLM 모드 `watch` | 실제 API 전송이 아직 없습니다. 실행할 수 있는 provider는 시험용 `scripted`뿐이며, 출고 설정(`provider.type: "anthropic"`) 그대로는 안내 문구와 함께 종료 코드 1로 끝납니다 |
+
+```bash
+cd build/out
+
+# 데몬과 같은 작업 디렉터리에서 실행한다 (설정의 상대 경로는 작업 디렉터리 기준)
+./yirangmq-agent watch --no-llm
+./yirangmq-agent watch --no-llm --max-cycles 2 --ipc-root ./ipc --report-dir ./agent/reports
+./yirangmq-agent help
+```
+
+설정은 실행 파일 옆의 `agent_configuration.json`에서 읽습니다. 감시할 큐는 `queues[]`에 적거나, `daemonConfigPath`에 데몬 설정 파일 경로를 주어 등록된 큐를 가져옵니다. 조회 주기는 `watch.pollIntervalMs`(기본 5000)입니다.
+
+| 이벤트 | 조건 (기본값) |
+|--------|---------------|
+| `daemon.unreachable` | `health`가 2주기 연속 실패 |
+| `dlq.increased` | 큐의 DLQ 건수가 직전 주기보다 늘어남. 새로 들어온 키를 함께 기록합니다(큐당 한 주기에 50건까지 조회) |
+| `backlog.threshold` | `ready`가 큐별 `backlogThreshold` 이상 |
+| `backlog.stalled` | `ready`가 남아 있는데 줄지 않은 채 6주기 지속 |
+| `retry.storm` | 한 주기의 `nack`이 20건 이상이거나, 큐의 `delayed`가 3주기 연속 증가 |
+| `error.rate` | 한 주기의 요청이 20건 이상이고 그 20% 이상이 실패 |
+| `inflight.suspect` | DLQ를 끈 큐에서 `inflight`가 줄지 않은 채 12주기 지속 |
+
+결과는 `output.reportDir`(기본 `./agent/reports`)의 `events-<세션>.jsonl`(탐지 이벤트)과 `report-<세션>.jsonl`(첫 관측과 묶음 진단)에 남습니다. 콘솔, syslog, 웹훅으로는 알리지 않으므로 이 파일을 읽어 전달하는 수단은 직접 붙여야 합니다.
+
+알아 둘 한계:
+
+- 같은 종류·같은 큐의 이벤트는 쿨다운(`watch.cooldownSec`, 기본 600초) 동안 다시 내지 않습니다. 그 사이에 DLQ가 더 늘어도 그 증가분은 기록되지 않습니다. `dlq.increased`는 DLQ를 확인하라는 신호로 받고, 실제 건수는 `list-dlq`로 확인하십시오.
+- `health`는 성공하는데 큐 조회(`status`)만 실패하는 상태(저장소 고장 등)는 알리지 않습니다.
+- 상태를 메모리에만 두므로 다시 시작하면 그 시점을 기준으로 삼습니다. 에이전트가 꺼져 있던 동안의 변화는 이벤트가 되지 않습니다.
+- Docker runtime 이미지에는 포함되지 않습니다.
+
 ---
 
 ## CLI 레퍼런스
@@ -542,9 +581,9 @@ ls data/fs/telemetry/     # inbox/ processing/ delayed/ archive/ dlq/
 
 | 명령 | 설명 |
 |------|------|
-| (기본) | 메시지 소비 |
+| (인자 없음) | 메시지 소비 — 설정 파일의 큐를 사용합니다. 옵션을 줄 때는 `consume`을 명시해야 합니다 |
 | `consume` | 메시지 소비 — lease 획득 |
-| `ack` | 처리 완료 확정 (메시지 삭제) |
+| `ack` | 처리 완료 확정 (SQLite는 삭제, FileSystem·Hybrid는 `archive/`로 이동) |
 | `nack` | 처리 실패 통보 (재시도 또는 DLQ) |
 | `extend-lease` | 가시성 시간 갱신 |
 | `list-dlq` | DLQ 목록 조회 |
@@ -651,7 +690,7 @@ ls data/fs/telemetry/     # inbox/ processing/ delayed/ archive/ dlq/
 | `ipc.staleTimeoutMs` | `processing/`에 이 시간 이상 머문 요청을 `dead/`로 격리 |
 | `ipc.deadRetentionMs` | `dead/` 항목 보존 기간 (기본 24시간) |
 | `lease.sweepIntervalMs` | 만료 lease 회수 주기 |
-| `policyDefaults` | `queues[]`에 등록되지 않은 큐에 적용되는 기본 정책 |
+| `policyDefaults` | `queues[]` 항목이 생략한 정책 필드에 채워지는 기본값. 등록되지 않은 큐에는 적용되지 않습니다 |
 | `queues[]` | 큐별 정책과 메시지 스키마. **런타임 등록 명령은 없으며, 추가 후 데몬을 재기동해야 합니다** |
 | `retry.backoff` | `exponential` / `linear` / `fixed` (그 외 값은 경고 후 `exponential`로 대체) |
 | `dlq.retentionDays` | DLQ 보존 기간 |
@@ -663,10 +702,12 @@ ls data/fs/telemetry/     # inbox/ processing/ delayed/ archive/ dlq/
 | 백엔드 | 특징 | 적합한 환경 |
 |--------|------|------------|
 | **SQLite** | 트랜잭션, WAL, 빠른 상태 조회 | 기본 선택. 안정적인 lease/retry가 필요한 경우 |
-| **FileSystem** | 디렉터리가 곧 상태, SQLite 불필요 | 현장 디버깅 중심, 의존성을 더 줄여야 하는 경우 |
+| **FileSystem** | 디렉터리가 곧 상태, SQLite 불필요. 소비 한 번이 대기 중인 파일을 모두 읽으므로 적체가 쌓이면 느려집니다 | 현장 디버깅 중심이고 적체가 수백 건 이하로 유지되는 경우 |
 | **Hybrid** | SQLite 인덱스 + 파일 payload | 큰 페이로드와 빠른 조회를 함께 원하는 경우 |
 
 `hybrid`는 설정 파일로만 선택할 수 있습니다(`--backend` 옵션은 `sqlite`와 `filesystem`만 받습니다).
+
+FileSystem과 Hybrid는 확정(`ack`)한 메시지를 지우지 않고 큐별 `archive/` 폴더로 옮기며, 데몬은 이 폴더를 정리하지 않습니다. 저장 공간이 작은 장비에서는 오래된 파일을 주기적으로 직접 지워야 합니다. SQLite는 확정할 때 행을 삭제합니다.
 
 ### Publisher / Consumer 설정
 
@@ -779,8 +820,11 @@ while (running)
 | 가시성 타임아웃 | `consume_next`는 payload의 `visibilityTimeoutSec`을 사용합니다. 큐 정책 값은 lease 만료 회수 경로에서 쓰입니다 |
 | 작업 디렉터리 | IPC 루트는 작업 디렉터리 기준 상대 경로입니다. 데몬과 같은 곳을 가리키게 하십시오 |
 | 재시도 안전성 | `publish`와 `ack`은 멱등하지 않습니다. 타임아웃 후 무조건 재시도하면 중복이 생길 수 있습니다 |
+| 타임아웃의 의미 | 응답 타임아웃은 실패가 아니라 **결과 불명**입니다. 요청이 실행된 뒤 응답만 받지 못했을 수 있습니다. 중복 제거 키가 없으므로 본문에 업무 키를 넣고 소비자가 중복을 걸러야 합니다 |
+| lease 거부의 오류 코드 | 다른 소비자, 만료, 중복 확정으로 거부된 `ack` / `nack` / `extend_lease`는 전용 코드가 아니라 `ERR_INTERNAL_ERROR`로 옵니다. 재시도하지 말고 그 메시지가 다시 배달될 수 있다고 처리하십시오 |
+| 등록되지 않은 큐 | 설정에 없는 큐 이름으로도 발행과 소비가 성공합니다. 이때 스키마 검증과 `retry.limit`가 적용되지 않아 `nack`의 `requeue=true`가 끝없이 반복될 수 있습니다. `status` 응답에 `policy` 키가 없으면 등록되지 않은 큐입니다 |
 
-명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
+명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
 
 ---
 
@@ -803,9 +847,10 @@ while (running)
 
 - **상태 조회**: `status`로 큐별 `ready` / `inflight` / `delayed` / `dlq` 카운트와 적용 중인 정책을 확인합니다.
 - **데몬 지표**: `metrics`로 요청 총계·성공·실패, 명령별 호출 수, 오류 분류(parse / validation / timeout / internal), 처리 시간(총합·평균·파싱·백엔드·응답 쓰기), 최대 대기 깊이를 확인합니다.
-- **헬스 체크**: `health`는 백엔드를 건드리지 않으므로 컨테이너 헬스 프로브로 안전합니다. Docker 이미지에 `HEALTHCHECK`로 등록되어 있습니다.
+- **헬스 체크**: `health`는 백엔드를 건드리지 않으므로 컨테이너 헬스 프로브로 안전합니다. Docker 이미지에 `HEALTHCHECK`로 등록되어 있습니다. 다만 `health`의 성공은 요청 루프가 살아 있다는 뜻일 뿐, 저장소나 설정이 정상이라는 뜻은 아닙니다. 설정 파일이 없거나 JSON이 깨져도 데몬은 오류 로그 한 줄만 남기고 기본값(등록된 큐 0개)으로 기동하므로, 배포 직후 운영 큐의 `status` 응답에 `policy`가 있는지 확인하십시오.
 - **정상 종료**: `SIGINT` / `SIGTERM`을 처리해 워커를 정지한 뒤 종료합니다.
-- **로그**: 콘솔·파일 출력 레벨을 각각 설정하며, 명령행(`--write-console-log`, `--write-file-log`)으로도 조정합니다.
+- **로그**: 콘솔·파일 출력 레벨을 각각 설정하며, 명령행(`--write-console-log`, `--write-file-log`)으로도 조정합니다. 표준 출력을 파일이나 파이프로 받으면 로그가 버퍼에 머물러 종료할 때까지 보이지 않을 수 있습니다. 실행 중에 로그를 봐야 하면 파일 로그를 켜십시오.
+- **감시 에이전트**: 선택 프로그램 `yirangmq-agent`가 큐와 데몬의 지표 변화를 규칙으로 감시해 파일로 남깁니다. 범위와 한계는 [감시 에이전트](#감시-에이전트-선택)를 참조하십시오.
 - **직접 진단**: 브로커 프로토콜을 몰라도 `ls`와 `sqlite3`로 상태를 읽을 수 있습니다. 현장 대응에서 가장 실질적인 이점입니다.
 
 ### 검증 현황
@@ -841,7 +886,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestConfigurations` | 설정 로딩과 검증·폴백 |
 | `TestFile` / `TestLogger` / `TestConverter` | 공용 유틸리티 |
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
-| `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, LLM 실행 루프, 제공자 연동, MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
+| `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
 단위·계약 테스트는 357개이며, 기본 빌드에서는 감시 에이전트 시험 40개(실행 파일 6개)를 더해 397개를 실행합니다. macOS에서는 읽기 오류를 만들 수 없어 그 가운데 3개를 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행하며(9건), `-DYIRANG_BUILD_AGENT=OFF` 빌드에서는 건너뜁니다.
 
@@ -853,12 +898,17 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 
 정직하게 적어 둡니다. 아래에 해당하면 다른 선택이 맞습니다.
 
-- **단일 노드 전용.** 하나의 데이터 경로에는 데몬 인스턴스 하나만 붙습니다. 멀티 디바이스 분산 메시징은 범위 밖입니다.
+- **단일 노드 전용.** 하나의 데이터 경로에는 데몬 인스턴스를 하나만 붙여야 합니다. 데몬은 같은 경로에 두 번째 인스턴스가 붙는 것을 막지 않으므로 서비스 관리자에서 단일 인스턴스를 보장해야 합니다. 멀티 디바이스 분산 메시징은 범위 밖입니다.
 - **롱폴링이 없습니다.** `consume_next`는 즉시 반환하므로 소비자가 폴링 루프를 돌아야 하고, 폴링 간격이 곧 배달 지연의 하한이 됩니다.
-- **요청 처리는 직렬입니다.** 요청 처리 워커가 하나이고 디렉터리 스캔 주기가 `pollIntervalMs`입니다. 초당 수천 건 규모의 처리량을 기대할 설계가 아닙니다.
+- **요청 처리는 직렬입니다.** 요청 처리 워커가 하나이고 디렉터리 스캔 주기가 `pollIntervalMs`입니다. 초당 수천 건 규모의 처리량을 기대할 설계가 아니며, 오래 걸리는 요청 하나가 `health`를 포함한 뒤의 요청을 모두 기다리게 합니다.
+- **호출자 하나의 처리량은 낮습니다.** 제공되는 `MailboxClient`는 응답을 50ms 간격으로 확인합니다. 순차 호출자 하나는 초당 약 17요청(폴링 모드 `pollIntervalMs` 100에서는 약 9요청)이 상한이고, 메시지 한 건의 발행·소비·확정에는 요청 세 번이 듭니다. 아래의 '초당 수십~수백 건'은 여러 호출자의 합계입니다(macOS arm64, SSD에서 측정).
 - **큐 런타임 등록이 없습니다.** 큐 정책과 스키마는 설정 파일에 정의하고 데몬을 재기동해야 반영됩니다.
 - **하드 리얼타임·대용량 스트리밍에는 부적합합니다.** 파일 시스템 왕복과 fsync가 지연의 바닥을 결정합니다.
 - **Docker 볼륨에서는 파일 이벤트가 전달되지 않습니다.** `useFolderWatcher`를 `false`로 두고 폴링 모드로 동작시켜야 합니다(제공되는 이미지는 이미 그렇게 설정됩니다).
+- **정전 내구성은 대상 장비에서 확인해야 합니다.** 기본 SQLite 설정은 WAL과 `synchronous=NORMAL`이어서 전원이 끊기면 마지막 커밋 일부가 되돌려질 수 있습니다. 유실을 허용하지 않는 큐는 `sqlite.synchronous`를 `FULL`로 올리십시오. 프로세스 강제 종료는 시험했지만 실제 전원 차단, 대상 플래시 매체, 장시간 부하는 검증 범위에 없습니다.
+- **시각은 벽시계 기준입니다.** lease 만료, 지연, TTL, 요청 기한이 모두 시스템 시각을 씁니다. RTC가 없거나 시각이 크게 보정되는 장비에서는 시각 동기가 끝난 뒤에 데몬과 클라이언트를 기동하십시오.
+- **빈 큐 확인에도 파일 왕복이 일어납니다.** 롱폴링이 없으므로 소비자의 폴링 한 번이 요청·응답 파일 쓰기와 fsync를 일으킵니다. 플래시 저장장치에서는 폴링 간격을 업무가 허용하는 만큼 길게 잡으십시오.
+- **접근 통제는 IPC 디렉터리의 권한뿐입니다.** `clientId`와 `consumerId`는 호출자가 적어 보내는 값입니다. 여러 계정의 프로세스가 섞이는 장비에서는 IPC 디렉터리의 소유권과 권한을 직접 설계해야 합니다.
 
 반대로, 프로세스가 몇 개에서 수십 개이고 초당 수십~수백 건 규모이며 네트워크 스택을 쓸 수 없거나 쓰고 싶지 않은 단일 장비 환경이라면, 이 큐는 그 자리를 위해 만들어졌습니다.
 
@@ -894,7 +944,7 @@ cd docker
 ./docker-compose.sh clean
 ```
 
-데이터·로그·IPC는 named volume(`yirangmq-data`, `yirangmq-logs`, `yirangmq-ipc`)에 보존됩니다. 다른 컨테이너를 `yirangmq-ipc`에 연결하면 그 프로세스도 같은 큐에 참여합니다 — 컨테이너 간 통신에도 네트워크가 필요하지 않습니다.
+runtime 이미지에는 데몬, CLI 2종, 시연 프로그램만 들어 있고 감시 에이전트는 포함하지 않습니다. 데이터·로그·IPC는 named volume(`yirangmq-data`, `yirangmq-logs`, `yirangmq-ipc`)에 보존됩니다. 다른 컨테이너를 `yirangmq-ipc`에 연결하면 그 프로세스도 같은 큐에 참여합니다 — 컨테이너 간 통신에도 네트워크가 필요하지 않습니다.
 
 ---
 
@@ -911,6 +961,8 @@ cd docker
 
 의존성은 vcpkg로 관리합니다 — `sqlite3`(SQLite 백엔드), `efsw`(파일 이벤트 감지), `lz4`(압축), `nlohmann-json`(JSON), `gtest`(테스트).
 
+감시 에이전트는 기본으로 함께 빌드됩니다. 빼려면 CMake에 `-DYIRANG_BUILD_AGENT=OFF`를 줍니다(`build.sh`에는 이 옵션이 없으므로 `cmake`를 직접 호출합니다).
+
 산출물:
 
 ```
@@ -919,8 +971,12 @@ build/
 │   ├── MainMQ                   # 데몬
 │   ├── yirangmq-cli-publisher   # Publisher CLI
 │   ├── yirangmq-cli-consumer    # Consumer CLI
+│   ├── yirangmq-agent           # 감시 에이전트 (선택)
+│   ├── yirangmq-demo-*          # 시연 프로세스 (sensor / worker / monitor)
+│   ├── run-demo.sh              # 시연 실행 스크립트
 │   ├── Test*                    # 테스트 실행 파일
-│   └── *.json                   # 설정 파일
+│   ├── *.json                   # 설정 파일
+│   └── agent_system_prompt.md   # 에이전트 시스템 프롬프트
 └── lib/
     ├── libMainMQLib.a
     ├── libBackendAdapter.a
@@ -953,16 +1009,23 @@ yirang-message-queue/
 │   ├── Utilities/                 # Logger, File, Folder, FolderWatcher, Converter
 │   ├── DataBase/                  # SQLite 래퍼
 │   └── ThreadPool/                # 워커 스레드풀
+├── MQAgent/                       # 감시 에이전트 (선택, YIRANG_BUILD_AGENT)
+│   ├── AgentCore/                 # 탐지 규칙, 큐 폴링, 보고 기록, 진단 루프, MQ 도구
+│   ├── agent_configuration.json
+│   ├── agent_system_prompt.md
+│   └── main.cpp
 ├── Samples/
 │   ├── yirangmq-cli-publisher/
-│   └── yirangmq-cli-consumer/
-├── Tests/                         # gtest 스위트
+│   ├── yirangmq-cli-consumer/
+│   └── yirangmq-demo/             # 시연용 sensor / worker / monitor
+├── Tests/                         # gtest 스위트, integration_scenarios.py
 ├── docker/
 │   ├── Dockerfile                 # builder / test-runner / integration-test / runtime
 │   ├── docker-compose.yml
 │   ├── docker-compose.sh
 │   └── integration-test.sh
 ├── build.sh
+├── test.sh                        # 단위 → 통합 → 시연 게이트
 └── CMakeLists.txt
 ```
 

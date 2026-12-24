@@ -5,7 +5,6 @@
 #include "SQLite.h"
 
 #include <mutex>
-#include <span>
 #include <string>
 
 // Hybrid Backend: Payload stored in files, state/index in SQLite
@@ -85,8 +84,6 @@ private:
 		std::string payload_path;
 	};
 	auto purge_messages(const std::vector<PurgeTarget>& targets) -> std::tuple<int32_t, std::optional<std::string>>;
-	// Returns the primary SQLite error code along with the error.
-	auto delete_message_rows(std::span<const PurgeTarget> targets) -> std::tuple<int, std::optional<std::string>>;
 
 	auto atomic_write(const std::string& target_path, const std::string& content) -> std::tuple<bool, std::optional<std::string>>;
 

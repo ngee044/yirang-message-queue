@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
 #include <thread>
 #include <chrono>
 
@@ -927,4 +929,76 @@ TEST_F(SQLiteAdapterTest, NackDoesNotRequeueWhenTheAttemptsCannotBeRead)
 	auto [metrics, error] = adapter_->metrics(envelope.queue);
 	ASSERT_FALSE(error.has_value()) << error.value_or("");
 	EXPECT_EQ(metrics.inflight, 1u);
+}
+
+// TC-SQL-31
+TEST_F(SQLiteAdapterTest, PurgeLeavesOnlyTheDamagedRow)
+{
+	constexpr int total = 250;
+	const auto config = make_sqlite_config(temp_dir_->path());
+	const auto& db_path = config.sqlite.db_path;
+	const std::vector<std::vector<std::string>> damaged = { { "msg:purge:id-125" } };
+
+	const auto check = [&](const std::string& state, const std::function<std::tuple<int32_t, std::optional<std::string>>(void)>& purge)
+	{
+		SCOPED_TRACE(state);
+		DataBase::SQLite db;
+		ASSERT_TRUE(db.open(db_path));
+		ASSERT_TRUE(db.execute(std::format(
+			"WITH RECURSIVE ids(id) AS (SELECT 0 UNION ALL SELECT id + 1 FROM ids WHERE id < {} - 1) "
+			"INSERT INTO kv SELECT 'msg:purge:id-' || id, '{{}}', 'message', 1, 1, NULL FROM ids;"
+			"INSERT INTO msg_index (queue, state, available_at, message_key, expired_at, dlq_at) "
+			"SELECT 'purge', '{}', 1, key, 1, 1 FROM kv ORDER BY rowid;"
+			"UPDATE kv SET value = replace(hex(zeroblob(5000)), '0', 'x') WHERE key = '{}';", total, state, damaged[0][0])));
+		const auto page_size = std::stoul(db.query("PRAGMA page_size;")->rows.at(0).at(0));
+
+		// Pages in the cache or in the write-ahead log would hide the damage.
+		db.close();
+		adapter_->close();
+		ASSERT_FALSE(fs::exists(db_path + "-wal"));
+
+		// The value fills two overflow pages. Each starts with the number of the next one, which is zero in the last.
+		std::fstream file(db_path, std::ios::in | std::ios::out | std::ios::binary);
+		const std::string bytes(std::istreambuf_iterator<char>(file), {});
+		std::vector<size_t> first_pages;
+		for (size_t page = 0; page < bytes.size(); page += page_size)
+		{
+			if (bytes.find_first_not_of('x', page + 4) >= page + page_size && bytes.substr(page, 4) != std::string(4, '\0'))
+			{
+				first_pages.push_back(page);
+			}
+		}
+		ASSERT_EQ(first_pages.size(), 1u);
+		file.seekp(static_cast<std::streamoff>(first_pages.front()));
+		file.write("\xff\xff\xff\xff", 4);
+		file.close();
+		ASSERT_TRUE(file.good());
+
+		auto [reopened, open_error] = adapter_->open(config);
+		ASSERT_TRUE(reopened) << open_error.value_or("");
+		auto [purged, error] = purge();
+		EXPECT_NE(error.value_or("").find("malformed"), std::string::npos) << error.value_or("no error");
+		EXPECT_EQ(purged, total - 1);
+
+		// The row is met again by every purge and stays in both tables.
+		auto [purged_later, later_error] = purge();
+		EXPECT_EQ(purged_later, 0);
+		EXPECT_TRUE(later_error.has_value());
+		ASSERT_TRUE(db.open(db_path));
+		for (const auto& sql : { "SELECT message_key FROM msg_index;", "SELECT key FROM kv;" })
+		{
+			const auto left = db.query(sql);
+			ASSERT_TRUE(left.has_value()) << left.error();
+			EXPECT_EQ(left->rows, damaged) << sql;
+		}
+
+		// A new database for the next state
+		db.close();
+		adapter_->close();
+		fs::remove(db_path);
+		ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+	};
+
+	check("ready", [this]() { return adapter_->purge_expired_messages(); });
+	check("dlq", [this]() { return adapter_->purge_dlq_messages("purge", now_ms()); });
 }

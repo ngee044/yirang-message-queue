@@ -4,6 +4,7 @@
 #include "File.h"
 #include "Generator.h"
 #include "Logger.h"
+#include "MessagePurge.h"
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -32,9 +33,6 @@ namespace
 	{
 		return std::format("cannot read database : {}", sqlite3_errstr(step_result));
 	}
-
-	// Messages whose rows are deleted in one transaction. A nearly full disk is more likely to have room for a small one.
-	constexpr size_t purge_batch_size = 100;
 
 	// A payload is moved before the rows are committed, so a crash or a failed commit can leave it moved with the old rows.
 	// Only a source that certainly does not exist proves that. One that cannot be read may still belong to a live message.
@@ -2284,121 +2282,26 @@ auto HybridAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 
 auto HybridAdapter::purge_messages(const std::vector<PurgeTarget>& targets) -> std::tuple<int32_t, std::optional<std::string>>
 {
-	// Best-effort removal of the payload files. Only the rows tell where they are, so the rows go last: a purge cut short
-	// by a full disk or a crash is taken up again by the next one. It also frees the space that deleting the rows needs.
+	// Only the rows tell where the payload files are, so the rows go last: a purge cut short by a full disk or a crash is
+	// taken up again by the next one, and so is a file that cannot be deleted. Deleting the files first also frees the space
+	// that deleting the rows needs.
+	std::vector<std::string> message_keys;
+	std::optional<std::string> file_error;
 	for (const auto& target : targets)
 	{
 		std::error_code ec;
 		std::filesystem::remove(target.payload_path, ec);
-	}
-
-	int32_t purged = 0;
-	std::optional<std::string> first_error;
-	auto batch_size = purge_batch_size;
-	for (size_t begin = 0; begin < targets.size();)
-	{
-		const auto batch = std::span(targets).subspan(begin, std::min(batch_size, targets.size() - begin));
-		auto [error_code, delete_error] = delete_message_rows(batch);
-		if (!delete_error.has_value())
+		if (!ec)
 		{
-			purged += static_cast<int32_t>(batch.size());
+			message_keys.push_back(target.message_key);
 		}
-		else
+		else if (!file_error.has_value())
 		{
-			if (!first_error.has_value())
-			{
-				first_error = delete_error;
-			}
-
-			// Any other failure would only repeat, and on a locked database each attempt waits for the busy timeout.
-			if (error_code != SQLITE_CORRUPT)
-			{
-				break;
-			}
-
-			// A damaged row fails its whole transaction, so this batch is deleted row by row.
-			if (batch.size() > 1)
-			{
-				batch_size = 1;
-				continue;
-			}
-		}
-
-		begin += batch.size();
-		if (begin % purge_batch_size == 0)
-		{
-			batch_size = purge_batch_size;
+			file_error = std::format("cannot delete {}: {}", target.payload_path, ec.message());
 		}
 	}
 
-	if (first_error.has_value())
-	{
-		// Written back, the write-ahead log can be reused by later transactions instead of growing on a full disk.
-		db_.execute("PRAGMA wal_checkpoint;");
-	}
+	auto [purged, row_error] = purge_message_rows(db_, sqlite_config_, message_keys);
 
-	return { purged, first_error };
-}
-
-auto HybridAdapter::delete_message_rows(std::span<const PurgeTarget> targets) -> std::tuple<int, std::optional<std::string>>
-{
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { sqlite3_errcode(db_.handle()), tx_result.error() };
-	}
-
-	// The rollback replaces the error code of the connection.
-	const auto fail = [this](const std::string& error) -> std::tuple<int, std::optional<std::string>>
-	{
-		const auto error_code = sqlite3_errcode(db_.handle());
-		db_.rollback();
-		return { error_code, error };
-	};
-
-	auto idx_stmt_result = db_.prepare(std::format("DELETE FROM {} WHERE message_key = ?", sqlite_config_.message_index_table));
-	if (!idx_stmt_result)
-	{
-		return fail(idx_stmt_result.error());
-	}
-	auto idx_stmt = *idx_stmt_result;
-
-	auto kv_stmt_result = db_.prepare(std::format("DELETE FROM {} WHERE key = ?", sqlite_config_.kv_table));
-	if (!kv_stmt_result)
-	{
-		return fail(kv_stmt_result.error());
-	}
-	auto kv_stmt = *kv_stmt_result;
-
-	for (const auto& target : targets)
-	{
-		idx_stmt->reset();
-		idx_stmt->bind_text(1, target.message_key);
-		if (idx_stmt->step() != SQLITE_DONE)
-		{
-			return fail(std::format("delete index failed: {}", sqlite3_errmsg(db_.handle())));
-		}
-	}
-
-	for (const auto& target : targets)
-	{
-		kv_stmt->reset();
-		kv_stmt->bind_text(1, target.message_key);
-
-		// A row that cannot be deleted is skipped, unless SQLite has ended the transaction, for example on a full disk.
-		// Each further delete would then commit on its own.
-		if (kv_stmt->step() != SQLITE_DONE && sqlite3_get_autocommit(db_.handle()) != 0)
-		{
-			return fail(std::format("delete kv failed: {}", sqlite3_errmsg(db_.handle())));
-		}
-	}
-
-	// SQLite refuses this once a delete has met a damaged page, but not when an index only lacked an entry.
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		return fail(commit_result.error());
-	}
-
-	return { SQLITE_OK, std::nullopt };
+	return { purged, file_error.has_value() ? file_error : row_error };
 }

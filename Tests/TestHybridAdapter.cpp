@@ -1404,3 +1404,36 @@ TEST_F(HybridAdapterTest, ReprocessFinishesInterruptedMove)
 	EXPECT_EQ(result.message->key, dead.message_key);
 	EXPECT_EQ(result.message->attempt, 1);
 }
+
+// TC-HYB-29
+TEST_F(HybridAdapterTest, PurgeKeepsMessageWhosePayloadCannotBeDeleted)
+{
+	constexpr int total = 5;
+	const auto kept = std::string("msg:purge:id-2");
+	const auto check = [&](const std::string& state, const std::string& folder,
+		const std::function<std::tuple<int32_t, std::optional<std::string>>(void)>& purge)
+	{
+		store_messages(database(), state, folder, total);
+		const auto payload = payload_file(folder, kept);
+		fs::remove(payload);
+		fs::create_directories(payload / "kept");
+		// A payload that is gone already is no error.
+		fs::remove(payload_file(folder, "msg:purge:id-4"));
+
+		auto [purged, error] = purge();
+		EXPECT_EQ(purged, total - 1) << state;
+		EXPECT_NE(error.value_or("").find(payload.filename().string()), std::string::npos) << error.value_or("no error");
+		EXPECT_EQ(count("msg_index"), "1") << state;
+		EXPECT_EQ(count(std::format("msg_index JOIN kv ON key = message_key WHERE key = '{}'", kept)), "1") << state;
+
+		fs::remove(payload / "kept");
+		auto [purged_later, later_error] = purge();
+		EXPECT_EQ(purged_later, 1) << state;
+		EXPECT_FALSE(later_error.has_value()) << later_error.value_or("");
+		EXPECT_EQ(count("kv"), "0") << state;
+		EXPECT_TRUE(fs::is_empty(folder)) << state;
+	};
+
+	check("ready", active_dir("purge"), [this]() { return adapter_->purge_expired_messages(); });
+	check("dlq", dlq_dir("purge"), [this]() { return adapter_->purge_dlq_messages("purge", hybrid_now_ms()); });
+}

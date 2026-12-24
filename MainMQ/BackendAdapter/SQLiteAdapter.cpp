@@ -3,6 +3,7 @@
 #include "Converter.h"
 #include "File.h"
 #include "Generator.h"
+#include "MessagePurge.h"
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -1509,12 +1510,6 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 
 	auto now = current_time_ms();
 
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { 0, tx_result.error() };
-	}
-
 	// Get expired message keys for kv table cleanup
 	std::string select_sql = std::format(
 		"SELECT message_key FROM {} WHERE expired_at > 0 AND expired_at <= ? AND state IN ('ready', 'delayed');",
@@ -1524,7 +1519,6 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 	auto select_stmt_result = db_.prepare(select_sql);
 	if (!select_stmt_result)
 	{
-		db_.rollback();
 		return { 0, select_stmt_result.error() };
 	}
 
@@ -1539,63 +1533,10 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 	}
 	if (step_result != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { 0, step_error(step_result) };
 	}
 
-	if (expired_keys.empty())
-	{
-		db_.rollback();
-		return { 0, std::nullopt };
-	}
-
-	// Delete from msg_index
-	std::string delete_idx_sql = std::format(
-		"DELETE FROM {} WHERE expired_at > 0 AND expired_at <= ? AND state IN ('ready', 'delayed');",
-		sqlite_config_.message_index_table
-	);
-
-	auto del_idx_stmt_result = db_.prepare(delete_idx_sql);
-	if (!del_idx_stmt_result)
-	{
-		db_.rollback();
-		return { 0, del_idx_stmt_result.error() };
-	}
-
-	auto del_idx_stmt = *del_idx_stmt_result;
-	del_idx_stmt->bind_int64(1, now);
-
-	if (del_idx_stmt->step() != SQLITE_DONE)
-	{
-		db_.rollback();
-		return { 0, "failed to delete expired messages from index" };
-	}
-
-	// Delete from kv table
-	for (const auto& key : expired_keys)
-	{
-		std::string delete_kv_sql = std::format(
-			"DELETE FROM {} WHERE key = ?;",
-			sqlite_config_.kv_table
-		);
-
-		auto kv_stmt_result = db_.prepare(delete_kv_sql);
-		auto kv_stmt = kv_stmt_result.value_or(nullptr);
-		if (kv_stmt)
-		{
-			kv_stmt->bind_text(1, key);
-			kv_stmt->step();
-		}
-	}
-
-	auto commit_result2 = db_.commit();
-	if (!commit_result2)
-	{
-		db_.rollback();
-		return { 0, commit_result2.error() };
-	}
-
-	return { static_cast<int32_t>(expired_keys.size()), std::nullopt };
+	return purge_message_rows(db_, sqlite_config_, expired_keys);
 }
 
 auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>>
@@ -1607,12 +1548,6 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 		return { 0, "database is not open" };
 	}
 
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { 0, tx_result.error() };
-	}
-
 	// DLQ entries with a recorded dlq_at at or before the cutoff are past retention. (D-07)
 	std::string select_sql = std::format(
 		"SELECT message_key FROM {} WHERE queue = ? AND state = 'dlq' AND dlq_at > 0 AND dlq_at <= ?;",
@@ -1622,7 +1557,6 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 	auto select_stmt_result = db_.prepare(select_sql);
 	if (!select_stmt_result)
 	{
-		db_.rollback();
 		return { 0, select_stmt_result.error() };
 	}
 
@@ -1638,60 +1572,8 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 	}
 	if (step_result != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { 0, step_error(step_result) };
 	}
 
-	if (keys.empty())
-	{
-		db_.rollback();
-		return { 0, std::nullopt };
-	}
-
-	std::string delete_idx_sql = std::format(
-		"DELETE FROM {} WHERE queue = ? AND state = 'dlq' AND dlq_at > 0 AND dlq_at <= ?;",
-		sqlite_config_.message_index_table
-	);
-
-	auto del_stmt_result = db_.prepare(delete_idx_sql);
-	if (!del_stmt_result)
-	{
-		db_.rollback();
-		return { 0, del_stmt_result.error() };
-	}
-
-	auto del_stmt = *del_stmt_result;
-	del_stmt->bind_text(1, queue);
-	del_stmt->bind_int64(2, older_than_ms);
-
-	if (del_stmt->step() != SQLITE_DONE)
-	{
-		db_.rollback();
-		return { 0, "failed to delete dlq messages from index" };
-	}
-
-	for (const auto& key : keys)
-	{
-		std::string delete_kv_sql = std::format(
-			"DELETE FROM {} WHERE key = ?;",
-			sqlite_config_.kv_table
-		);
-
-		auto kv_stmt_result = db_.prepare(delete_kv_sql);
-		auto kv_stmt = kv_stmt_result.value_or(nullptr);
-		if (kv_stmt)
-		{
-			kv_stmt->bind_text(1, key);
-			kv_stmt->step();
-		}
-	}
-
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		return { 0, commit_result.error() };
-	}
-
-	return { static_cast<int32_t>(keys.size()), std::nullopt };
+	return purge_message_rows(db_, sqlite_config_, keys);
 }

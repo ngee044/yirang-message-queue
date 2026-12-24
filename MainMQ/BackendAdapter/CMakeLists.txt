@@ -10,12 +10,14 @@ set(HEADER_FILES
 	SQLiteAdapter.h
 	FileSystemAdapter.h
 	HybridAdapter.h
+	MessagePurge.h
 )
 
 set(SOURCE_FILES
 	SQLiteAdapter.cpp
 	FileSystemAdapter.cpp
 	HybridAdapter.cpp
+	MessagePurge.cpp
 )
 
 add_library(${LIBRARY_NAME} ${HEADER_FILES} ${SOURCE_FILES})

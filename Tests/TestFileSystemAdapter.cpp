@@ -1082,3 +1082,22 @@ TEST_F(FileSystemAdapterTest, UnlistableStoreFoldersAreReportedBySweeps)
 	fs::rename(root.string() + ".backup", root);
 	EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 1);
 }
+
+// TC-FS-28: create_directories() returns false without an error if another program makes the folder first. On macOS a
+// slash at the end of the path does the same. On Linux it does not, so there this test also passed before the fix.
+TEST_F(FileSystemAdapterTest, FolderNamesWithSlashAreAccepted)
+{
+	auto config = make_fs_config(temp_dir_->path());
+	config.filesystem.root = temp_dir_->path() + "/other/";
+	FileSystemAdapter root_with_slash;
+	auto [opened, open_error] = root_with_slash.open(config);
+	EXPECT_TRUE(opened) << open_error.value_or("");
+
+	config = make_fs_config(temp_dir_->path());
+	config.filesystem.inbox_dir = "inbox/";
+	FileSystemAdapter inbox_with_slash;
+	ASSERT_TRUE(std::get<0>(inbox_with_slash.open(config)));
+	auto [enqueued, enqueue_error] = inbox_with_slash.enqueue(make_envelope("slash"));
+	EXPECT_TRUE(enqueued) << enqueue_error.value_or("");
+	EXPECT_TRUE(inbox_with_slash.lease_next("slash", "worker", 30).leased);
+}

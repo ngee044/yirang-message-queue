@@ -223,7 +223,8 @@ auto MailboxHandler::ensure_directories(void) -> std::tuple<bool, std::optional<
 		std::error_code ec;
 		if (!std::filesystem::exists(dir, ec))
 		{
-			if (!std::filesystem::create_directories(dir, ec))
+			std::filesystem::create_directories(dir, ec);
+			if (ec)
 			{
 				return { false, std::format("failed to create directory {}: {}", dir, ec.message()) };
 			}

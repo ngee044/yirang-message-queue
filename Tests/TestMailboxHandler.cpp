@@ -421,6 +421,18 @@ TEST_F(MailboxHandlerTest, StartCreatesDirectories)
 	EXPECT_TRUE(fs::exists(config_.root + "/dead"));
 }
 
+// TC-MBX-36: create_directories() returns false without an error if another program makes the folder first. On macOS a
+// slash at the end of the path does the same. On Linux it does not, so there this test also passed before the fix.
+TEST_F(MailboxHandlerTest, StartAcceptsFolderNameWithSlash)
+{
+	config_.requests_dir = "requests/";
+	handler_ = std::make_unique<MailboxHandler>(mock_backend_, queue_manager_, config_);
+
+	auto [ok, err] = handler_->start();
+	EXPECT_TRUE(ok) << err.value_or("");
+	EXPECT_TRUE(fs::is_directory(config_.root + "/requests"));
+}
+
 TEST_F(MailboxHandlerTest, StartSetsRunning)
 {
 	EXPECT_FALSE(handler_->is_running());

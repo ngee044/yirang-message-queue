@@ -35,6 +35,23 @@ namespace
 
 	// Messages whose rows are deleted in one transaction. A nearly full disk is more likely to have room for a small one.
 	constexpr size_t purge_batch_size = 100;
+
+	// A payload is moved before the rows are committed, so a crash or a failed commit can leave it moved with the old rows.
+	// Only a source that certainly does not exist proves that. One that cannot be read may still belong to a live message.
+	auto was_moved(const std::string& source, const std::string& target) -> bool
+	{
+		std::error_code ec;
+		return std::filesystem::symlink_status(source, ec).type() == std::filesystem::file_type::not_found
+			&& std::filesystem::is_regular_file(target, ec);
+	}
+
+	auto log_finished_move(const std::string& move, const std::string& message_key) -> void
+	{
+		Logger::handle().write(
+			LogTypes::Information,
+			std::format("Finished an interrupted {}: {}", move, message_key)
+		);
+	}
 }
 
 HybridAdapter::HybridAdapter(const std::string& schema_path)
@@ -360,14 +377,46 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
 
-	LeaseResult result;
-	result.leased = false;
-
 	if (!is_open_)
 	{
+		LeaseResult result;
 		result.error = "adapter not open";
 		return result;
 	}
+
+	std::optional<std::string> finished_key;
+	while (true)
+	{
+		auto [result, unread_key] = lease_first_ready(queue, consumer_id, visibility_timeout_sec);
+
+		// A message that is still the first one after it was finished would be picked forever, for example with a damaged index.
+		if (!unread_key.has_value() || unread_key == finished_key)
+		{
+			return result;
+		}
+
+		const auto message_id = extract_message_id_from_key(*unread_key);
+		const auto active_path = build_payload_path(queue, message_id);
+		if (!was_moved(active_path, build_archive_path(queue, message_id)) && !was_moved(active_path, build_dlq_path(queue, message_id)))
+		{
+			return result;
+		}
+
+		auto [finished, finish_error] = move_message_to_dlq(*unread_key, "interrupted move to the DLQ, the original reason was lost");
+		if (!finished)
+		{
+			result.error = finish_error;
+			return result;
+		}
+		finished_key = unread_key;
+	}
+}
+
+auto HybridAdapter::lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
+	-> std::tuple<LeaseResult, std::optional<std::string>>
+{
+	LeaseResult result;
+	result.leased = false;
 
 	auto now = current_time_ms();
 	auto lease_until = now + (static_cast<int64_t>(visibility_timeout_sec) * 1000);
@@ -377,7 +426,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	if (!tx_result)
 	{
 		result.error = tx_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	std::string select_sql = std::format(
@@ -394,7 +443,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = select_stmt_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 	auto select_stmt = *select_stmt_result;
 	select_stmt->bind_text(1, queue);
@@ -410,7 +459,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 		{
 			result.error = step_error(step_result);
 		}
-		return result;
+		return { result, std::nullopt };
 	}
 
 	std::string message_key = select_stmt->column_text(0);
@@ -426,7 +475,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = update_stmt_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 	auto update_stmt = *update_stmt_result;
 	update_stmt->bind_int64(1, lease_until);
@@ -439,7 +488,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = "update inflight failed";
-		return result;
+		return { result, std::nullopt };
 	}
 
 	auto path = build_payload_path(queue, extract_message_id_from_key(message_key));
@@ -448,7 +497,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = read_error;
-		return result;
+		return { result, message_key };
 	}
 
 	auto commit_result = db_.commit();
@@ -456,7 +505,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = commit_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	LeaseToken lease;
@@ -470,7 +519,7 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 	result.message = std::move(message);
 	result.lease = lease;
 
-	return result;
+	return { result, std::nullopt };
 }
 
 auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>>
@@ -514,6 +563,42 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 
 	std::string queue = check_stmt->column_text(0);
 
+	auto [deleted, delete_error] = delete_rows(lease.message_key);
+	if (!deleted)
+	{
+		db_.rollback();
+		return { false, delete_error };
+	}
+
+	auto message_id = extract_message_id_from_key(lease.message_key);
+	const auto moved_before = was_moved(build_payload_path(queue, message_id), build_archive_path(queue, message_id));
+	if (!moved_before)
+	{
+		auto [archive_ok, archive_error] = move_payload_to_archive(queue, message_id);
+		if (!archive_ok)
+		{
+			db_.rollback();
+			return { false, archive_error.value_or("failed to archive payload") };
+		}
+	}
+
+	auto commit_result = db_.commit();
+	if (!commit_result)
+	{
+		db_.rollback();
+		return { false, commit_result.error() };
+	}
+
+	if (moved_before)
+	{
+		log_finished_move("ACK", lease.message_key);
+	}
+
+	return { true, std::nullopt };
+}
+
+auto HybridAdapter::delete_rows(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>
+{
 	std::string delete_idx_sql = std::format(
 		"DELETE FROM {} WHERE message_key = ?",
 		sqlite_config_.message_index_table
@@ -522,15 +607,13 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	auto del_idx_stmt_result = db_.prepare(delete_idx_sql);
 	if (!del_idx_stmt_result)
 	{
-		db_.rollback();
 		return { false, del_idx_stmt_result.error() };
 	}
 	auto del_idx_stmt = *del_idx_stmt_result;
-	del_idx_stmt->bind_text(1, lease.message_key);
+	del_idx_stmt->bind_text(1, message_key);
 
 	if (del_idx_stmt->step() != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { false, "delete index failed" };
 	}
 
@@ -542,31 +625,14 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	auto del_kv_stmt_result = db_.prepare(delete_kv_sql);
 	if (!del_kv_stmt_result)
 	{
-		db_.rollback();
 		return { false, del_kv_stmt_result.error() };
 	}
 	auto del_kv_stmt = *del_kv_stmt_result;
-	del_kv_stmt->bind_text(1, lease.message_key);
+	del_kv_stmt->bind_text(1, message_key);
 
 	if (del_kv_stmt->step() != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { false, "delete kv failed" };
-	}
-
-	auto message_id = extract_message_id_from_key(lease.message_key);
-	auto [archive_ok, archive_error] = move_payload_to_archive(queue, message_id);
-	if (!archive_ok)
-	{
-		db_.rollback();
-		return { false, archive_error.value_or("failed to archive payload") };
-	}
-
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		return { false, commit_result.error() };
 	}
 
 	return { true, std::nullopt };
@@ -625,6 +691,7 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		effective_requeue = false;
 	}
 
+	bool moved_before = false;
 	if (effective_requeue)
 	{
 		std::string update_sql = std::format(
@@ -689,11 +756,15 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		}
 
 		auto message_id = extract_message_id_from_key(lease.message_key);
-		auto [dlq_ok, dlq_error] = move_payload_to_dlq(queue, message_id);
-		if (!dlq_ok)
+		moved_before = was_moved(build_payload_path(queue, message_id), build_dlq_path(queue, message_id));
+		if (!moved_before)
 		{
-			db_.rollback();
-			return { false, dlq_error.value_or("failed to move payload to dlq") };
+			auto [dlq_ok, dlq_error] = move_payload_to_dlq(queue, message_id);
+			if (!dlq_ok)
+			{
+				db_.rollback();
+				return { false, dlq_error.value_or("failed to move payload to dlq") };
+			}
 		}
 	}
 
@@ -702,6 +773,11 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	{
 		db_.rollback();
 		return { false, commit_result.error() };
+	}
+
+	if (moved_before)
+	{
+		log_finished_move("move to the DLQ", lease.message_key);
 	}
 
 	return { true, std::nullopt };
@@ -1147,6 +1223,12 @@ auto HybridAdapter::move_to_dlq(const std::string& message_key, const std::strin
 		return { false, "adapter not open" };
 	}
 
+	return move_message_to_dlq(message_key, reason);
+}
+
+auto HybridAdapter::move_message_to_dlq(const std::string& message_key, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
 	auto now = current_time_ms();
 
 	auto tx_result = db_.begin_transaction();
@@ -1180,6 +1262,28 @@ auto HybridAdapter::move_to_dlq(const std::string& message_key, const std::strin
 	if (step_result == SQLITE_ROW)
 	{
 		queue = check_stmt->column_text(0);
+	}
+
+	const auto message_id = extract_message_id_from_key(message_key);
+	const auto active_path = build_payload_path(queue, message_id);
+	if (!queue.empty() && was_moved(active_path, build_archive_path(queue, message_id)))
+	{
+		auto [deleted, delete_error] = delete_rows(message_key);
+		if (!deleted)
+		{
+			db_.rollback();
+			return { false, delete_error };
+		}
+
+		auto commit_result = db_.commit();
+		if (!commit_result)
+		{
+			db_.rollback();
+			return { false, commit_result.error() };
+		}
+
+		log_finished_move("ACK", message_key);
+		return { true, std::nullopt };
 	}
 
 	std::string update_idx_sql = std::format(
@@ -1220,9 +1324,9 @@ auto HybridAdapter::move_to_dlq(const std::string& message_key, const std::strin
 		kv_stmt->step();
 	}
 
-	if (!queue.empty())
+	const auto moved_before = !queue.empty() && was_moved(active_path, build_dlq_path(queue, message_id));
+	if (!queue.empty() && !moved_before)
 	{
-		auto message_id = extract_message_id_from_key(message_key);
 		auto [dlq_ok, dlq_error] = move_payload_to_dlq(queue, message_id);
 		if (!dlq_ok)
 		{
@@ -1236,6 +1340,11 @@ auto HybridAdapter::move_to_dlq(const std::string& message_key, const std::strin
 	{
 		db_.rollback();
 		return { false, commit_result.error() };
+	}
+
+	if (moved_before)
+	{
+		log_finished_move("move to the DLQ", message_key);
 	}
 
 	return { true, std::nullopt };
@@ -1488,7 +1597,8 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	auto message_id = extract_message_id_from_key(message_key);
 	auto dlq_path = build_dlq_path(queue, message_id);
 	auto active_path = build_payload_path(queue, message_id);
-	auto [message, read_error] = read_message(queue, message_key, dlq_path);
+	const auto moved_before = was_moved(dlq_path, active_path);
+	auto [message, read_error] = read_message(queue, message_key, moved_before ? active_path : dlq_path);
 	if (!message)
 	{
 		db_.rollback();
@@ -1541,28 +1651,39 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	}
 
 	std::error_code ec;
-	if (std::filesystem::exists(active_path, ec) || ec)
+	if (!moved_before)
 	{
-		db_.rollback();
-		return { false, ec ? ec.message() : "active payload already exists" };
-	}
-	std::filesystem::rename(dlq_path, active_path, ec);
-	if (ec)
-	{
-		db_.rollback();
-		return { false, ec.message() };
+		if (std::filesystem::exists(active_path, ec) || ec)
+		{
+			db_.rollback();
+			return { false, ec ? ec.message() : "active payload already exists" };
+		}
+		std::filesystem::rename(dlq_path, active_path, ec);
+		if (ec)
+		{
+			db_.rollback();
+			return { false, ec.message() };
+		}
 	}
 
 	auto commit_result = db_.commit();
 	if (!commit_result)
 	{
-		std::filesystem::rename(active_path, dlq_path, ec);
+		if (!moved_before)
+		{
+			std::filesystem::rename(active_path, dlq_path, ec);
+		}
 		db_.rollback();
 		if (ec)
 		{
 			return { false, std::format("{}; restoring DLQ payload failed: {}", commit_result.error(), ec.message()) };
 		}
 		return { false, commit_result.error() };
+	}
+
+	if (moved_before)
+	{
+		log_finished_move("reprocess", message_key);
 	}
 
 	return { true, std::nullopt };

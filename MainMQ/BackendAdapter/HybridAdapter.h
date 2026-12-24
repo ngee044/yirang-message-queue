@@ -52,6 +52,16 @@ public:
 		-> std::tuple<int32_t, std::optional<std::string>> override;
 
 private:
+	// The functions below expect db_mutex_ to be held.
+
+	// Also returns the key of a message that could not be read.
+	auto lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
+		-> std::tuple<LeaseResult, std::optional<std::string>>;
+	// Finishes an ACK instead if the payload is in archive/ already.
+	auto move_message_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>;
+	// Needs an open transaction.
+	auto delete_rows(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
+
 	// Database operations
 	auto apply_pragmas(void) -> std::tuple<bool, std::optional<std::string>>;
 	auto ensure_schema(void) -> std::tuple<bool, std::optional<std::string>>;

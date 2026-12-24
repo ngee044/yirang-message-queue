@@ -205,6 +205,50 @@ protected:
 		auto [enqueued, enqueue_error] = adapter_->enqueue(make_envelope("other"));
 		EXPECT_TRUE(enqueued) << enqueue_error.value_or("");
 	}
+
+	auto database(void) -> DataBase::SQLite&
+	{
+		if (!database_.is_open())
+		{
+			EXPECT_TRUE(database_.open(make_hybrid_config(temp_dir_->path()).sqlite.db_path));
+		}
+		return database_;
+	}
+
+	auto count(const std::string& from) -> std::string
+	{
+		const auto result = database().query(std::format("SELECT COUNT(*) FROM {};", from));
+		return result ? result->rows.at(0).at(0) : result.error();
+	}
+
+	// The constraint is checked by COMMIT, so the payload has already moved when the change of the row fails.
+	auto fail_commits(const std::string& change) -> void
+	{
+		ASSERT_TRUE(database().execute(std::format(
+			"CREATE TABLE IF NOT EXISTS guard (key TEXT REFERENCES kv(key) DEFERRABLE INITIALLY DEFERRED);"
+			"CREATE TRIGGER fail_commit AFTER {} BEGIN INSERT INTO guard VALUES ('missing'); END;", change)));
+	}
+
+	auto allow_commits(void) -> void
+	{
+		ASSERT_TRUE(database().execute("DROP TRIGGER fail_commit;"));
+	}
+
+	auto enqueue_and_lease(const std::string& queue) -> LeaseToken
+	{
+		EXPECT_TRUE(std::get<0>(adapter_->enqueue(make_envelope(queue))));
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		return result.lease.value_or(LeaseToken{});
+	}
+
+	static auto payload_file(const std::string& folder, const std::string& message_key) -> fs::path
+	{
+		return fs::path(folder) / (message_key.substr(message_key.rfind(':') + 1) + ".json");
+	}
+
+private:
+	DataBase::SQLite database_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1144,4 +1188,219 @@ TEST_F(HybridAdapterTest, RedriveRequiresPayloadMove)
 	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
 	EXPECT_EQ(recovered.message->attempt, 1);
 	EXPECT_TRUE(std::get<0>(adapter_->ack(*recovered.lease)));
+}
+
+// TC-HYB-23: the payload has moved, but the commit failed. The same request sent again must succeed.
+TEST_F(HybridAdapterTest, RepeatedSettleFinishesInterruptedMove)
+{
+	const std::string queue = "interrupted";
+	const auto settle_twice = [&](const std::string& folder, const std::function<std::tuple<bool, std::optional<std::string>>(void)>& settle)
+	{
+		EXPECT_FALSE(std::get<0>(settle()));
+		EXPECT_EQ(std::distance(fs::directory_iterator(active_dir(queue)), fs::directory_iterator()), 0);
+		EXPECT_FALSE(fs::is_empty(folder));
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+
+		allow_commits();
+		auto [ok, error] = settle();
+		EXPECT_TRUE(ok) << error.value_or("");
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 0u);
+	};
+
+	const auto acked = enqueue_and_lease(queue);
+	fail_commits("DELETE ON msg_index");
+	settle_twice(archive_dir(queue), [&]() { return adapter_->ack(acked); });
+	EXPECT_EQ(count("msg_index"), "0");
+	EXPECT_EQ(count("kv"), "0");
+	EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), acked.message_key)));
+
+	const auto rejected = enqueue_and_lease(queue);
+	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
+	settle_twice(dlq_dir(queue), [&]() { return adapter_->nack(rejected, "rejected", false); });
+
+	const auto limited = enqueue_and_lease(queue);
+	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
+	settle_twice(dlq_dir(queue), [&]() { return adapter_->nack(limited, "limited", true, 1); });
+
+	const auto swept = enqueue_and_lease(queue);
+	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
+	settle_twice(dlq_dir(queue), [&]() { return adapter_->move_to_dlq(swept.message_key, "swept"); });
+
+	for (const auto& [lease, reason] : { std::pair{ rejected, "rejected" }, std::pair{ limited, "limited" }, std::pair{ swept, "swept" } })
+	{
+		EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}' AND state = 'dlq' AND dlq_reason = '{}'", lease.message_key, reason)), "1");
+		EXPECT_TRUE(fs::exists(payload_file(dlq_dir(queue), lease.message_key)));
+	}
+}
+
+// TC-HYB-24
+TEST_F(HybridAdapterTest, LeaseFinishesInterruptedMoves)
+{
+	const std::string queue = "interrupted";
+	const auto acked = enqueue_and_lease(queue);
+	fail_commits("DELETE ON msg_index");
+	EXPECT_FALSE(std::get<0>(adapter_->ack(acked)));
+	allow_commits();
+	const auto dead = enqueue_and_lease(queue);
+	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
+	EXPECT_FALSE(std::get<0>(adapter_->nack(dead, "failed", false)));
+	allow_commits();
+	ASSERT_TRUE(database().execute("UPDATE msg_index SET state = 'ready', lease_until = NULL, available_at = 1;"));
+	const auto last = make_envelope(queue, R"({"data":"last"})");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(last)));
+
+	const auto before = hybrid_now_ms();
+	const auto result = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->key, last.key);
+	EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
+
+	EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}'", acked.message_key)), "0");
+	EXPECT_EQ(count(std::format("kv WHERE key = '{}'", acked.message_key)), "0");
+	EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), acked.message_key)));
+
+	const auto [dlq, dlq_error] = adapter_->list_dlq_messages(queue, 10);
+	EXPECT_FALSE(dlq_error.has_value()) << dlq_error.value_or("");
+	ASSERT_EQ(dlq.size(), 1u);
+	EXPECT_EQ(dlq.front().message_key, dead.message_key);
+	EXPECT_FALSE(dlq.front().reason.empty());
+	EXPECT_GE(dlq.front().dlq_at_ms, before);
+	EXPECT_EQ(count(std::format("kv WHERE key = '{}' AND json_extract(value, '$.dlqReason') <> '' AND json_extract(value, '$.dlqAt') >= {}",
+		dead.message_key, before)), "1");
+
+	ASSERT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+	auto [reprocessed, reprocess_error] = adapter_->reprocess_dlq_message(dead.message_key);
+	EXPECT_TRUE(reprocessed) << reprocess_error.value_or("");
+	EXPECT_TRUE(adapter_->lease_next(queue, "worker", 30).leased);
+}
+
+// TC-HYB-25
+TEST_F(HybridAdapterTest, LeaseReportsMoveThatCannotBeFinished)
+{
+	const std::string queue = "interrupted";
+	const auto expect_failed = [&](const std::string& change)
+	{
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		EXPECT_FALSE(result.leased) << change;
+		EXPECT_TRUE(result.error.has_value()) << change;
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 1u) << change;
+	};
+
+	for (const auto& [folder, change] : { std::pair{ archive_dir(queue), "DELETE ON msg_index" },
+			 std::pair{ dlq_dir(queue), "UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'" } })
+	{
+		const auto envelope = make_envelope(queue);
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		fs::rename(payload_file(active_dir(queue), envelope.key), payload_file(folder, envelope.key));
+
+		fail_commits(change);
+		expect_failed(change);
+		allow_commits();
+
+		// The statement succeeds without changing the row, which would otherwise be picked again and again.
+		ASSERT_TRUE(database().execute(std::format("CREATE TRIGGER fail_commit BEFORE {} BEGIN SELECT RAISE(IGNORE); END;", change)));
+		expect_failed(change);
+		allow_commits();
+
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		EXPECT_FALSE(result.leased);
+		EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 0u);
+	}
+}
+
+// TC-HYB-26: a payload that cannot be read is not a payload that has moved, even if a file of the same name is in another folder.
+TEST_F(HybridAdapterTest, UnreadablePayloadIsNotTakenForAnInterruptedMove)
+{
+	const std::string queue = "unreadable";
+	const auto active = fs::path(active_dir(queue));
+	for (const auto& folder : { archive_dir(queue), dlq_dir(queue) })
+	{
+		const auto envelope = make_envelope(queue);
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		const auto payload = payload_file(active.string(), envelope.key);
+		const auto other = payload_file(folder, envelope.key);
+		fs::copy_file(payload, other);
+
+		// First the payload and then its folder is replaced by a link to itself.
+		for (const auto& path : { payload, active })
+		{
+			const auto backup = path.string() + ".backup";
+			fs::rename(path, backup);
+			fs::create_symlink(path.filename(), path);
+
+			const auto result = adapter_->lease_next(queue, "worker", 30);
+			EXPECT_FALSE(result.leased) << path;
+			EXPECT_TRUE(result.error.has_value()) << path;
+			EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 1u) << path;
+			EXPECT_EQ(count(std::format("kv WHERE key = '{}'", envelope.key)), "1") << path;
+
+			if (path == active)
+			{
+				EXPECT_FALSE(std::get<0>(adapter_->move_to_dlq(envelope.key, "swept")));
+				EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 1u);
+			}
+
+			fs::remove(path);
+			fs::rename(backup, path);
+		}
+
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.message->attempt, 1);
+
+		fs::rename(active, active.string() + ".backup");
+		fs::create_symlink(active.filename(), active);
+		EXPECT_FALSE(std::get<0>(adapter_->ack(*result.lease)));
+		EXPECT_FALSE(std::get<0>(adapter_->nack(*result.lease, "failed", false)));
+		fs::remove(active);
+		fs::rename(active.string() + ".backup", active);
+
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+	}
+}
+
+// TC-HYB-27: the sweep would fail at every interval for a message at its retry limit whose ACK was cut short.
+TEST_F(HybridAdapterTest, MoveToDlqFinishesInterruptedAck)
+{
+	const std::string queue = "interrupted";
+	const auto acked = enqueue_and_lease(queue);
+	fail_commits("DELETE ON msg_index");
+	EXPECT_FALSE(std::get<0>(adapter_->ack(acked)));
+	EXPECT_FALSE(std::get<0>(adapter_->move_to_dlq(acked.message_key, "swept")));
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+	allow_commits();
+
+	auto [ok, error] = adapter_->move_to_dlq(acked.message_key, "swept");
+	EXPECT_TRUE(ok) << error.value_or("");
+	EXPECT_EQ(count("msg_index"), "0");
+	EXPECT_EQ(count("kv"), "0");
+	EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), acked.message_key)));
+	EXPECT_TRUE(fs::is_empty(dlq_dir(queue)));
+}
+
+// TC-HYB-28
+TEST_F(HybridAdapterTest, ReprocessFinishesInterruptedMove)
+{
+	const std::string queue = "interrupted";
+	const auto dead = enqueue_and_lease(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->nack(dead, "failed", false)));
+	ASSERT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(dead.message_key)));
+	ASSERT_TRUE(database().execute("UPDATE msg_index SET state = 'dlq', dlq_reason = 'failed', dlq_at = 1;"));
+
+	// The payload was not moved this time, so a failed commit must not move it either.
+	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'ready'");
+	EXPECT_FALSE(std::get<0>(adapter_->reprocess_dlq_message(dead.message_key)));
+	EXPECT_TRUE(fs::exists(payload_file(active_dir(queue), dead.message_key)));
+	EXPECT_TRUE(fs::is_empty(dlq_dir(queue)));
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 1u);
+	allow_commits();
+
+	auto [ok, error] = adapter_->reprocess_dlq_message(dead.message_key);
+	EXPECT_TRUE(ok) << error.value_or("");
+	const auto result = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->key, dead.message_key);
+	EXPECT_EQ(result.message->attempt, 1);
 }

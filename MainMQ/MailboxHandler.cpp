@@ -483,6 +483,12 @@ auto MailboxHandler::read_request_file(const std::string& file_path)
 		return { std::nullopt, "request file is a link" };
 	}
 
+	// Opening a FIFO waits for someone to write to it, which would stop the request worker.
+	if (!std::filesystem::is_regular_file(file_path, ec))
+	{
+		return { std::nullopt, "request file is not a regular file" };
+	}
+
 	std::ifstream file(file_path);
 	if (!file.is_open())
 	{
@@ -614,14 +620,12 @@ auto MailboxHandler::move_to_dead(const std::string& processing_file, const std:
 	reason_json["reason"] = reason;
 	reason_json["movedAt"] = current_time_ms();
 
-	// write_file_durable refuses a link, so one left at this name would block the reason.
-	std::filesystem::remove(reason_path, ec);
-	auto write_result = write_file_durable(reason_path, reason_json.dump(2, ' ', false, json::error_handler_t::replace));
-	if (!write_result)
+	auto [write_ok, write_error] = atomic_write(reason_path, reason_json.dump(2, ' ', false, json::error_handler_t::replace));
+	if (!write_ok)
 	{
 		Logger::handle().write(
 			LogTypes::Error,
-			std::format("Failed to write the reason for {}: {}", dest_path, write_result.error())
+			std::format("Failed to write the reason for {}: {}", dest_path, write_error.value_or("unknown"))
 		);
 	}
 
@@ -1284,7 +1288,7 @@ auto MailboxHandler::cleanup_stale_dead(void) -> void
 	for (std::filesystem::directory_iterator entry(dead_dir, ec), end; entry != end; entry.increment(ec))
 	{
 		std::error_code file_ec;
-		if (entry->is_symlink(ec))
+		if (entry->is_symlink(ec) || entry->is_other(ec))
 		{
 			// last_write_time() follows links, but the target may be gone or have any age.
 			struct stat info;

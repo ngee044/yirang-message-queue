@@ -6,6 +6,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <csignal>
 #include <ctime>
 #include <deque>
 #include <filesystem>
@@ -15,7 +16,9 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -1546,6 +1549,78 @@ TEST_F(MailboxHandlerTest, LinkedRequestGoesToDeadUnread)
 	}
 }
 
+// TC-MBX-34: every client can write to requests/, and can put a FIFO in the place of a request that is listed already.
+TEST_F(MailboxHandlerTest, RequestSwappedForFifoGoesToDeadUnread)
+{
+	const auto fifo = temp_dir_->path() + "/swap.fifo";
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	handler_->register_custom_validator("swap", [&](const std::string&)
+	{
+		fs::rename(fifo, config_.root + "/requests/req-swap-2.json");
+		return true;
+	});
+	ValidationRule rule;
+	rule.field = "id";
+	rule.type = ValidationRuleType::Custom;
+	rule.custom_validator_name = "swap";
+	MessageSchema schema;
+	schema.name = "swap-schema";
+	schema.rules = { rule };
+	handler_->register_schema("test", schema);
+
+	// The first scan lists both requests, and handling the first one swaps the second.
+	write_request(make_request_json("req-swap-1", "client-1", "publish", { { "queue", "test" }, { "message", R"({"id":"1"})" } }));
+	write_request(make_request_json("req-swap-2", "client-1", "health"));
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+	ASSERT_TRUE(wait_for_response("client-1", "req-swap-1").has_value());
+
+	write_request(make_request_json("req-swap-3", "client-1", "health"));
+	const auto answered = wait_for_response("client-1", "req-swap-3").has_value();
+	EXPECT_TRUE(answered);
+	if (!answered)
+	{
+		// Releases a worker that waits for someone to write to the FIFO. stop() would wait for it forever.
+		::close(::open((config_.root + "/processing/req-swap-2.json").c_str(), O_WRONLY | O_NONBLOCK));
+		return;
+	}
+
+	EXPECT_FALSE(fs::exists(config_.root + "/responses/client-1/req-swap-2.json"));
+	EXPECT_TRUE(fs::is_fifo(config_.root + "/dead/req-swap-2.json"));
+	std::ifstream reason_file(config_.root + "/dead/req-swap-2.json.reason");
+	ASSERT_TRUE(reason_file.is_open());
+	EXPECT_EQ(json::parse(reason_file)["reason"], "request file is not a regular file");
+}
+
+// TC-MBX-35
+TEST_F(MailboxHandlerTest, ReasonFileIsNotLeftCutShort)
+{
+	fs::create_directories(config_.root + "/requests");
+	std::ofstream(config_.root + "/requests/bad.json") << "{";
+
+	// Like a full disk, this lets a write begin and then fail.
+	rlimit limit{};
+	ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &limit), 0);
+	const rlimit small{ 20, limit.rlim_max };
+	const auto old_signal_handler = std::signal(SIGXFSZ, SIG_IGN);
+	ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &small), 0);
+
+	const auto started = std::get<0>(handler_->start());
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!fs::exists(config_.root + "/dead/bad.json") && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	// Stopping waits for the request, so its reason has been written or given up.
+	handler_->stop();
+	::setrlimit(RLIMIT_FSIZE, &limit);
+	std::signal(SIGXFSZ, old_signal_handler);
+
+	ASSERT_TRUE(started);
+	EXPECT_TRUE(fs::exists(config_.root + "/dead/bad.json"));
+	EXPECT_EQ(std::distance(fs::directory_iterator(config_.root + "/dead"), fs::directory_iterator()), 1);
+}
+
 TEST_F(MailboxHandlerTest, LinkedReasonFileIsReplacedNotFollowed)
 {
 	const auto outside = temp_dir_->path() + "/outside.txt";
@@ -1583,12 +1658,14 @@ TEST_F(MailboxHandlerTest, DeadLinksExpireByTheirOwnAge)
 	fs::last_write_time(old_target, fs::file_time_type::clock::now() - std::chrono::hours(48));
 
 	const auto dead_dir = config_.root + "/dead/";
-	fs::create_directories(dead_dir);
+	fs::create_directories(dead_dir + "old-folder.json");
+	ASSERT_EQ(::mkfifo((dead_dir + "old-fifo.json").c_str(), 0600), 0);
+	ASSERT_EQ(::mkfifo((dead_dir + "new-fifo.json").c_str(), 0600), 0);
 	fs::create_symlink(old_target, dead_dir + "new-link.json");
 	fs::create_symlink(new_target, dead_dir + "old-link.json");
 	fs::create_symlink(temp_dir_->path() + "/missing.txt", dead_dir + "old-broken-link.json");
 	std::ofstream(dead_dir + "old-file.json") << "{}";
-	for (const std::string name : { "old-link.json", "old-broken-link.json", "old-file.json" })
+	for (const std::string name : { "old-link.json", "old-broken-link.json", "old-fifo.json", "old-folder.json", "old-file.json" })
 	{
 		const timespec long_ago[2] = { { std::time(nullptr) - 48 * 3600, 0 }, { std::time(nullptr) - 48 * 3600, 0 } };
 		ASSERT_EQ(utimensat(AT_FDCWD, (dead_dir + name).c_str(), long_ago, AT_SYMLINK_NOFOLLOW), 0) << name;
@@ -1602,9 +1679,12 @@ TEST_F(MailboxHandlerTest, DeadLinksExpireByTheirOwnAge)
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(20));
 	}
-	// Folders are read in no particular order. Stopping waits for the running pass, so the links have been visited too.
+	// Folders are read in no particular order. Stopping waits for the running pass, so the others have been visited too.
 	handler_->stop();
 	EXPECT_FALSE(fs::exists(dead_dir + "old-file.json"));
+	EXPECT_FALSE(fs::exists(dead_dir + "old-fifo.json"));
+	EXPECT_TRUE(fs::exists(dead_dir + "new-fifo.json"));
+	EXPECT_TRUE(fs::exists(dead_dir + "old-folder.json"));
 	EXPECT_FALSE(fs::is_symlink(dead_dir + "old-link.json"));
 	EXPECT_FALSE(fs::is_symlink(dead_dir + "old-broken-link.json"));
 	EXPECT_TRUE(fs::is_symlink(dead_dir + "new-link.json"));

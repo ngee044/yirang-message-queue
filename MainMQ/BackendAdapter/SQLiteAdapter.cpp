@@ -85,6 +85,24 @@ namespace
 		if (state == "archived") return MessageState::Archived;
 		return MessageState::Ready;
 	}
+
+	// Throws json::exception if the envelope cannot be delivered.
+	auto read_envelope(const json& envelope, const std::string& queue) -> MessageEnvelope
+	{
+		MessageEnvelope message;
+		message.message_id = envelope.value("messageId", "");
+		message.queue = envelope.value("queue", queue);
+		message.payload_json = envelope.at("payload").get<std::string>();
+		message.attributes_json = envelope.value("attributes", "");
+		message.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
+		return message;
+	}
+
+	// The text of the exception quotes the stored value, and with it the payload.
+	auto parse_error(const std::string& what, const json::exception& exception) -> std::string
+	{
+		return std::format("failed to parse {}: json error {}", what, exception.id);
+	}
 } // namespace
 
 SQLiteAdapter::SQLiteAdapter(const std::string& schema_path)
@@ -380,17 +398,10 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	// Parse message envelope
 	try
 	{
-		json envelope = json::parse(value_json);
-
-		MessageEnvelope msg;
+		MessageEnvelope msg = read_envelope(json::parse(value_json), queue);
 		msg.key = message_key;
-		msg.message_id = envelope.value("messageId", "");
-		msg.queue = envelope.value("queue", queue);
-		msg.payload_json = envelope.at("payload").get<std::string>();
-		msg.attributes_json = envelope.value("attributes", "");
 		msg.priority = priority;
 		msg.attempt = attempt + 1;
-		msg.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
 
 		auto commit_result = db_.commit();
 		if (!commit_result)
@@ -413,7 +424,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	catch (const json::exception& e)
 	{
 		db_.rollback();
-		result.error = std::format("failed to parse message: {}", e.what());
+		result.error = parse_error("message", e);
 	}
 
 	return result;
@@ -814,7 +825,7 @@ auto SQLiteAdapter::load_policy(const std::string& queue) -> std::tuple<std::opt
 	}
 	catch (const json::exception& e)
 	{
-		return { std::nullopt, std::format("failed to parse policy: {}", e.what()) };
+		return { std::nullopt, parse_error("policy", e) };
 	}
 }
 
@@ -1452,41 +1463,59 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 	);
 
 	auto kv_select_stmt_result = db_.prepare(kv_select_sql);
-	auto kv_select_stmt = kv_select_stmt_result.value_or(nullptr);
-	if (kv_select_stmt)
+	if (!kv_select_stmt_result)
 	{
-		kv_select_stmt->bind_text(1, message_key);
+		db_.rollback();
+		return { false, kv_select_stmt_result.error() };
+	}
 
-		if (kv_select_stmt->step() == SQLITE_ROW)
+	auto kv_select_stmt = *kv_select_stmt_result;
+	kv_select_stmt->bind_text(1, message_key);
+
+	int step_result = kv_select_stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_result == SQLITE_DONE ? "message not found in kv table" : step_error(step_result) };
+	}
+
+	std::string value_json = kv_select_stmt->column_text(0);
+	try
+	{
+		// A broken message at the head of the ready queue would block later deliveries.
+		json envelope = json::parse(value_json);
+		read_envelope(envelope, "");
+
+		envelope.erase("dlqReason");
+		envelope.erase("dlqAt");
+		envelope["attempt"] = 0;
+
+		std::string kv_update_sql = std::format(
+			"UPDATE {} SET value = ?, updated_at = ? WHERE key = ?;",
+			sqlite_config_.kv_table
+		);
+
+		auto kv_update_stmt_result = db_.prepare(kv_update_sql);
+		if (!kv_update_stmt_result)
 		{
-			std::string value_json = kv_select_stmt->column_text(0);
-			try
-			{
-				json envelope = json::parse(value_json);
-				envelope.erase("dlqReason");
-				envelope.erase("dlqAt");
-				envelope["attempt"] = 0;
-
-				std::string kv_update_sql = std::format(
-					"UPDATE {} SET value = ?, updated_at = ? WHERE key = ?;",
-					sqlite_config_.kv_table
-				);
-
-				auto kv_update_stmt_result = db_.prepare(kv_update_sql);
-				auto kv_update_stmt = kv_update_stmt_result.value_or(nullptr);
-				if (kv_update_stmt)
-				{
-					kv_update_stmt->bind_text(1, envelope.dump());
-					kv_update_stmt->bind_int64(2, now);
-					kv_update_stmt->bind_text(3, message_key);
-					kv_update_stmt->step();
-				}
-			}
-			catch (const json::exception&)
-			{
-				// Continue anyway
-			}
+			db_.rollback();
+			return { false, kv_update_stmt_result.error() };
 		}
+
+		auto kv_update_stmt = *kv_update_stmt_result;
+		kv_update_stmt->bind_text(1, envelope.dump());
+		kv_update_stmt->bind_int64(2, now);
+		kv_update_stmt->bind_text(3, message_key);
+		if (kv_update_stmt->step() != SQLITE_DONE)
+		{
+			db_.rollback();
+			return { false, "failed to update message for reprocess" };
+		}
+	}
+	catch (const json::exception& e)
+	{
+		db_.rollback();
+		return { false, parse_error("message", e) };
 	}
 
 	auto commit_result = db_.commit();

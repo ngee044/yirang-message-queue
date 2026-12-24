@@ -931,6 +931,44 @@ TEST_F(SQLiteAdapterTest, NackDoesNotRequeueWhenTheAttemptsCannotBeRead)
 	EXPECT_EQ(metrics.inflight, 1u);
 }
 
+// TC-SQL-30: a message that cannot be read would fail every lease at the head of the ready queue.
+TEST_F(SQLiteAdapterTest, ReprocessRejectsMessageThatCannotBeDelivered)
+{
+	const auto envelope = make_envelope("damaged");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	ASSERT_TRUE(std::get<0>(adapter_->move_to_dlq(envelope.key, "failed")));
+
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(db.execute("CREATE TEMP TABLE original AS SELECT * FROM kv;"));
+	const auto expect_rejected = [&](const std::string& sql)
+	{
+		ASSERT_TRUE(db.execute(sql)) << sql;
+		auto [ok, error] = adapter_->reprocess_dlq_message(envelope.key);
+		EXPECT_FALSE(ok) << sql;
+		EXPECT_TRUE(error.has_value()) << sql;
+		const auto metrics = std::get<0>(adapter_->metrics(envelope.queue));
+		EXPECT_EQ(metrics.dlq, 1u) << sql;
+		EXPECT_EQ(metrics.ready, 0u) << sql;
+	};
+
+	expect_rejected("UPDATE kv SET value = '{';");
+	expect_rejected("UPDATE kv SET value = '[]';");
+	expect_rejected("UPDATE kv SET value = '{}';");
+	expect_rejected("UPDATE kv SET value = '{\"payload\":1}';");
+	expect_rejected("UPDATE kv SET value = '{\"payload\":\"{}\",\"attributes\":1}';");
+	expect_rejected("DELETE FROM kv;");
+	expect_rejected("INSERT INTO kv SELECT * FROM original;"
+		"CREATE TRIGGER fail_update BEFORE UPDATE ON kv BEGIN SELECT RAISE(ABORT, 'stopped by the test'); END;");
+	ASSERT_TRUE(db.execute("DROP TRIGGER fail_update;"));
+
+	auto [ok, error] = adapter_->reprocess_dlq_message(envelope.key);
+	EXPECT_TRUE(ok) << error.value_or("");
+	const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->payload_json, envelope.payload_json);
+}
+
 // TC-SQL-31
 TEST_F(SQLiteAdapterTest, PurgeLeavesOnlyTheDamagedRow)
 {
@@ -1001,4 +1039,27 @@ TEST_F(SQLiteAdapterTest, PurgeLeavesOnlyTheDamagedRow)
 
 	check("ready", [this]() { return adapter_->purge_expired_messages(); });
 	check("dlq", [this]() { return adapter_->purge_dlq_messages("purge", now_ms()); });
+}
+
+// TC-SQL-32: errors end up in responses and logs.
+TEST_F(SQLiteAdapterTest, ParseErrorsDoNotQuoteTheStoredValue)
+{
+	const auto envelope = make_envelope("damaged", R"({"password":"secret-value"})");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto expect_hidden = [](const std::optional<std::string>& error)
+	{
+		ASSERT_TRUE(error.has_value());
+		EXPECT_EQ(error->find("secret"), std::string::npos) << *error;
+		EXPECT_NE(error->find("101"), std::string::npos) << *error;
+	};
+
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(db.execute("UPDATE kv SET value = substr(value, 1, instr(value, 'secret') + 8);"));
+	expect_hidden(adapter_->lease_next(envelope.queue, "worker", 30).error);
+	ASSERT_TRUE(std::get<0>(adapter_->move_to_dlq(envelope.key, "failed")));
+	expect_hidden(std::get<1>(adapter_->reprocess_dlq_message(envelope.key)));
+
+	ASSERT_TRUE(db.execute("INSERT INTO kv VALUES ('policy:damaged', '{\"retry\":\"secret', 'policy', 1, 1, NULL);"));
+	expect_hidden(std::get<1>(adapter_->load_policy(envelope.queue)));
 }

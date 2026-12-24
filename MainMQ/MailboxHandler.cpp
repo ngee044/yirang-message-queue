@@ -19,6 +19,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include <sys/stat.h>
+
 using json = nlohmann::json;
 
 using namespace Utilities;
@@ -470,6 +472,13 @@ auto MailboxHandler::stale_cleanup_worker(void) -> void
 auto MailboxHandler::read_request_file(const std::string& file_path)
 	-> std::tuple<std::optional<MailboxRequest>, std::optional<std::string>>
 {
+	// A link can lead to a file outside the IPC folder, whose content must not be run or quoted in the reason.
+	std::error_code ec;
+	if (std::filesystem::is_symlink(file_path, ec))
+	{
+		return { std::nullopt, "request file is a link" };
+	}
+
 	std::ifstream file(file_path);
 	if (!file.is_open())
 	{
@@ -601,11 +610,15 @@ auto MailboxHandler::move_to_dead(const std::string& processing_file, const std:
 	reason_json["reason"] = reason;
 	reason_json["movedAt"] = current_time_ms();
 
-	std::ofstream reason_file(reason_path);
-	if (reason_file.is_open())
+	// write_file_durable refuses a link, so one left at this name would block the reason.
+	std::filesystem::remove(reason_path, ec);
+	auto write_result = write_file_durable(reason_path, reason_json.dump(2, ' ', false, json::error_handler_t::replace));
+	if (!write_result)
 	{
-		reason_file << reason_json.dump(2, ' ', false, json::error_handler_t::replace);
-		reason_file.close();
+		Logger::handle().write(
+			LogTypes::Error,
+			std::format("Failed to write the reason for {}: {}", dest_path, write_result.error())
+		);
 	}
 
 	return { true, std::nullopt };
@@ -1266,12 +1279,24 @@ auto MailboxHandler::cleanup_stale_dead(void) -> void
 	std::error_code ec;
 	for (std::filesystem::directory_iterator entry(dead_dir, ec), end; entry != end; entry.increment(ec))
 	{
+		std::error_code file_ec;
+		if (entry->is_symlink(ec))
+		{
+			// last_write_time() follows links, but the target may be gone or have any age.
+			struct stat info;
+			if (::lstat(entry->path().c_str(), &info) == 0
+				&& current_time_ms() - static_cast<int64_t>(info.st_mtime) * 1000 > config_.dead_retention_ms)
+			{
+				std::filesystem::remove(entry->path(), file_ec);
+			}
+			continue;
+		}
+
 		if (!entry->is_regular_file(ec))
 		{
 			continue;
 		}
 
-		std::error_code file_ec;
 		auto last_write = std::filesystem::last_write_time(entry->path(), file_ec);
 		if (file_ec)
 		{

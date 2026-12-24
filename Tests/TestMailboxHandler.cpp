@@ -6,11 +6,16 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
+
+#include <fcntl.h>
+#include <sys/stat.h>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -1498,26 +1503,113 @@ TEST_F(MailboxHandlerTest, CleanupDoesNotFollowLinkedClientFolder)
 	EXPECT_TRUE(fs::exists(outside_file));
 }
 
-TEST_F(MailboxHandlerTest, UnreadableRequestFileGoesToDead)
-{
-	if (!fs::exists(unreadable_file))
-	{
-		GTEST_SKIP() << "This system has no file that fails when it is read";
-	}
+// ---------------------------------------------------------------------------
+// Links in requests/ and dead/ must not lead the daemon to files outside the IPC folder
+// ---------------------------------------------------------------------------
 
+TEST_F(MailboxHandlerTest, LinkedRequestGoesToDeadUnread)
+{
+	// A parser error quotes an unfinished string, so reading the second file would put its text in the reason.
+	const std::map<std::string, std::string> outside_files = {
+		{ "link-1", make_request_json("req-outside", "client-1", "publish", { { "queue", "test" }, { "message", "{}" } }).dump() },
+		{ "link-2", "\"outside-secret" }
+	};
 	fs::create_directories(config_.root + "/requests");
-	fs::create_symlink(unreadable_file, config_.root + "/requests/bad-read.json");
+	for (const auto& [name, content] : outside_files)
+	{
+		const auto outside = temp_dir_->path() + "/" + name + ".txt";
+		std::ofstream(outside) << content;
+		fs::create_symlink(outside, config_.root + "/requests/" + name + ".json");
+	}
 
 	auto [ok, err] = handler_->start();
 	ASSERT_TRUE(ok);
 
-	// Files are taken in name order, so this answer means the worker outlived the unreadable request.
-	write_request(make_request_json("req-after-bad-read", "client-1", "health"));
-	ASSERT_TRUE(wait_for_response("client-1", "req-after-bad-read").has_value());
+	// Files are taken in name order, so this answer means both links are finished.
+	write_request(make_request_json("req-after-links", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-links").has_value());
 
-	std::ifstream reason_file(config_.root + "/dead/bad-read.json.reason");
-	auto reason = json::parse(reason_file)["reason"].get<std::string>();
-	EXPECT_TRUE(reason.starts_with("cannot read file")) << reason;
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+	EXPECT_FALSE(fs::exists(config_.root + "/responses/client-1/req-outside.json"));
+	for (const auto& [name, content] : outside_files)
+	{
+		const auto outside = temp_dir_->path() + "/" + name + ".txt";
+		const auto dead_path = config_.root + "/dead/" + name + ".json";
+		ASSERT_TRUE(fs::is_symlink(dead_path)) << name;
+		EXPECT_EQ(fs::read_symlink(dead_path), outside);
+		std::ifstream reason_file(dead_path + ".reason");
+		EXPECT_EQ(json::parse(reason_file)["reason"], "request file is a link");
+
+		std::string kept;
+		std::getline(std::ifstream(outside), kept);
+		EXPECT_EQ(kept, content);
+	}
+}
+
+TEST_F(MailboxHandlerTest, LinkedReasonFileIsReplacedNotFollowed)
+{
+	const auto outside = temp_dir_->path() + "/outside.txt";
+	std::ofstream(outside) << "keep";
+	const auto reason_path = config_.root + "/dead/bad-link.json.reason";
+	fs::create_directories(config_.root + "/dead");
+	fs::create_symlink(outside, reason_path);
+	fs::create_directories(config_.root + "/requests");
+	std::ofstream(config_.root + "/requests/bad-link.json") << "{";
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	// Files are taken in name order, so this answer means the bad request is finished.
+	write_request(make_request_json("req-after-bad-link", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-bad-link").has_value());
+
+	std::string content;
+	std::getline(std::ifstream(outside), content);
+	EXPECT_EQ(content, "keep");
+	EXPECT_TRUE(fs::exists(config_.root + "/dead/bad-link.json"));
+	ASSERT_FALSE(fs::is_symlink(reason_path));
+	std::ifstream reason_file(reason_path);
+	EXPECT_TRUE(json::parse(reason_file)["reason"].get<std::string>().starts_with("JSON parse error"));
+}
+
+TEST_F(MailboxHandlerTest, DeadLinksExpireByTheirOwnAge)
+{
+	const auto old_target = temp_dir_->path() + "/old-target.txt";
+	const auto new_target = temp_dir_->path() + "/new-target.txt";
+	for (const auto& target : { old_target, new_target })
+	{
+		std::ofstream(target) << "keep";
+	}
+	fs::last_write_time(old_target, fs::file_time_type::clock::now() - std::chrono::hours(48));
+
+	const auto dead_dir = config_.root + "/dead/";
+	fs::create_directories(dead_dir);
+	fs::create_symlink(old_target, dead_dir + "new-link.json");
+	fs::create_symlink(new_target, dead_dir + "old-link.json");
+	fs::create_symlink(temp_dir_->path() + "/missing.txt", dead_dir + "old-broken-link.json");
+	std::ofstream(dead_dir + "old-file.json") << "{}";
+	for (const std::string name : { "old-link.json", "old-broken-link.json", "old-file.json" })
+	{
+		const timespec long_ago[2] = { { std::time(nullptr) - 48 * 3600, 0 }, { std::time(nullptr) - 48 * 3600, 0 } };
+		ASSERT_EQ(utimensat(AT_FDCWD, (dead_dir + name).c_str(), long_ago, AT_SYMLINK_NOFOLLOW), 0) << name;
+	}
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fs::exists(dead_dir + "old-file.json") && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	// Folders are read in no particular order. Stopping waits for the running pass, so the links have been visited too.
+	handler_->stop();
+	EXPECT_FALSE(fs::exists(dead_dir + "old-file.json"));
+	EXPECT_FALSE(fs::is_symlink(dead_dir + "old-link.json"));
+	EXPECT_FALSE(fs::is_symlink(dead_dir + "old-broken-link.json"));
+	EXPECT_TRUE(fs::is_symlink(dead_dir + "new-link.json"));
+	EXPECT_TRUE(fs::exists(old_target));
+	EXPECT_TRUE(fs::exists(new_target));
 }
 
 TEST_F(MailboxHandlerTest, MissingRequestIdGoesToDead)

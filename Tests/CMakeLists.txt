@@ -31,7 +31,12 @@ foreach(TEST_SOURCE IN LISTS TEST_SOURCES)
 		GTest::gtest_main
 	)
 	target_include_directories(${TEST_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-	gtest_discover_tests(${TEST_NAME})
+	set(TEST_PROPERTIES "")
+	if(TEST_NAME STREQUAL "TestConfigurations")
+		# These tests rewrite main_mq_configuration.json beside the executable and read it back.
+		set(TEST_PROPERTIES PROPERTIES RESOURCE_LOCK main_mq_configuration.json)
+	endif()
+	gtest_discover_tests(${TEST_NAME} ${TEST_PROPERTIES})
 endforeach()
 
 if(YIRANG_BUILD_AGENT)

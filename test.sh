@@ -51,7 +51,7 @@ print_usage() {
     echo ""
     echo "PHASES:"
     echo "  -u, --unit          단위 테스트만 (ctest, 기본 18개 스위트, 에이전트를 빼면 12개)"
-    echo "  -i, --integration   통합 시나리오만 (IT-01~13 + graceful shutdown + 에이전트 IT-14~16)"
+    echo "  -i, --integration   통합 시나리오만 (IT-01~13 + graceful shutdown + 복구 IT-17 + 에이전트 IT-14~16)"
     echo "  -m, --demo          시연 장면만 (DS-01~06)"
     echo ""
     echo "OPTIONS:"
@@ -213,7 +213,7 @@ run_docker_engine() {
     fi
 
     if [[ "$RUN_INTEGRATION" == true ]]; then
-        phase "단계 2/3 — 통합 시나리오 (IT-01~13, 에이전트 IT-14~16)"
+        phase "단계 2/3 — 통합 시나리오 (IT-01~13, 복구 IT-17, 에이전트 IT-14~16)"
 
         if docker run --rm "$INTEGRATION_IMAGE" --integration-only; then
             record_pass "통합 시나리오"

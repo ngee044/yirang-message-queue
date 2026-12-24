@@ -1000,8 +1000,10 @@ TEST_F(QueueManagerTest, StopDoesNotWaitForTheNextSweep)
 		mock_backend_ = std::make_shared<MockBackendAdapter>();
 		queue_manager_ = create_manager();
 		ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+		const auto started_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 		while (mock_backend_->get_started_sweeps() < 3)
 		{
+			ASSERT_LT(std::chrono::steady_clock::now(), started_by) << "round " << round;
 			std::this_thread::yield();
 		}
 

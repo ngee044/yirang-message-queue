@@ -2292,6 +2292,10 @@ auto HybridAdapter::purge_messages(const std::vector<PurgeTarget>& targets) -> s
 	}
 
 	auto [purged, row_error] = purge_message_rows(db_, sqlite_config_, message_keys);
+	if (file_error.has_value() && row_error.has_value())
+	{
+		return { purged, std::format("{}; {}", file_error.value(), row_error.value()) };
+	}
 
 	return { purged, file_error.has_value() ? file_error : row_error };
 }

@@ -66,7 +66,8 @@ namespace
 			}
 		}
 
-		// SQLite refuses this once a delete has met a damaged page, but not when an index only lacked an entry.
+		// SQLite refuses this once a delete has met a damaged page, but not when an index only lacked an entry or when only the
+		// last overflow page of a long value is damaged. The row of such a value then stays without its index row.
 		auto commit_result = db.commit();
 		if (!commit_result)
 		{

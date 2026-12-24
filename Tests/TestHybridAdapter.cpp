@@ -1457,6 +1457,15 @@ TEST_F(HybridAdapterTest, PurgeKeepsMessageWhosePayloadCannotBeDeleted)
 		// A payload that is gone already is no error.
 		fs::remove(payload_file(folder, "msg:purge:id-4"));
 
+		// The error of the file must not hide one of the database, for example a full disk.
+		ASSERT_TRUE(database().execute(
+			"CREATE TRIGGER fail_purge BEFORE DELETE ON msg_index BEGIN SELECT RAISE(ABORT, 'stopped by the test'); END;"));
+		auto [none_purged, both_errors] = purge();
+		EXPECT_EQ(none_purged, 0) << state;
+		EXPECT_NE(both_errors.value_or("").find(payload.filename().string()), std::string::npos) << both_errors.value_or("no error");
+		EXPECT_NE(both_errors.value_or("").find("stopped by the test"), std::string::npos) << both_errors.value_or("no error");
+		ASSERT_TRUE(database().execute("DROP TRIGGER fail_purge;"));
+
 		auto [purged, error] = purge();
 		EXPECT_EQ(purged, total - 1) << state;
 		EXPECT_NE(error.value_or("").find(payload.filename().string()), std::string::npos) << error.value_or("no error");

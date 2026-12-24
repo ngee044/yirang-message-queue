@@ -569,30 +569,7 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	}
 
 	auto message_id = extract_message_id_from_key(lease.message_key);
-	const auto moved_before = was_moved(build_payload_path(queue, message_id), build_archive_path(queue, message_id));
-	if (!moved_before)
-	{
-		auto [archive_ok, archive_error] = move_payload_to_archive(queue, message_id);
-		if (!archive_ok)
-		{
-			db_.rollback();
-			return { false, archive_error.value_or("failed to archive payload") };
-		}
-	}
-
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		return { false, commit_result.error() };
-	}
-
-	if (moved_before)
-	{
-		log_finished_move("ACK", lease.message_key);
-	}
-
-	return { true, std::nullopt };
+	return move_payload_and_commit(queue, message_id, build_archive_path(queue, message_id));
 }
 
 auto HybridAdapter::delete_rows(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>
@@ -689,7 +666,8 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		effective_requeue = false;
 	}
 
-	bool moved_before = false;
+	auto message_id = extract_message_id_from_key(lease.message_key);
+	auto target_path = effective_requeue ? build_payload_path(queue, message_id) : build_dlq_path(queue, message_id);
 	if (effective_requeue)
 	{
 		std::string update_sql = std::format(
@@ -752,33 +730,9 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 			kv_stmt->bind_text(4, lease.message_key);
 			kv_stmt->step();
 		}
-
-		auto message_id = extract_message_id_from_key(lease.message_key);
-		moved_before = was_moved(build_payload_path(queue, message_id), build_dlq_path(queue, message_id));
-		if (!moved_before)
-		{
-			auto [dlq_ok, dlq_error] = move_payload_to_dlq(queue, message_id);
-			if (!dlq_ok)
-			{
-				db_.rollback();
-				return { false, dlq_error.value_or("failed to move payload to dlq") };
-			}
-		}
 	}
 
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		return { false, commit_result.error() };
-	}
-
-	if (moved_before)
-	{
-		log_finished_move("move to the DLQ", lease.message_key);
-	}
-
-	return { true, std::nullopt };
+	return move_payload_and_commit(queue, message_id, target_path);
 }
 
 auto HybridAdapter::extend_lease(const LeaseToken& lease, const int32_t& visibility_timeout_sec)
@@ -1325,7 +1279,7 @@ auto HybridAdapter::move_message_to_dlq(const std::string& message_key, const st
 	const auto moved_before = !queue.empty() && was_moved(active_path, build_dlq_path(queue, message_id));
 	if (!queue.empty() && !moved_before)
 	{
-		auto [dlq_ok, dlq_error] = move_payload_to_dlq(queue, message_id);
+		auto [dlq_ok, dlq_error] = move_payload(queue, message_id, build_dlq_path(queue, message_id));
 		if (!dlq_ok)
 		{
 			db_.rollback();
@@ -1411,33 +1365,62 @@ auto HybridAdapter::read_message(const std::string& queue, const std::string& me
 	}
 }
 
-auto HybridAdapter::move_payload_to_archive(const std::string& queue, const std::string& message_id)
+auto HybridAdapter::move_payload(const std::string& queue, const std::string& message_id, const std::string& target_path)
 	-> std::tuple<bool, std::optional<std::string>>
 {
-	auto src = build_payload_path(queue, message_id);
-	auto dest = build_archive_path(queue, message_id);
+	const auto active_path = build_payload_path(queue, message_id);
+	auto source_path = active_path;
+	for (const auto& moved_path : { build_archive_path(queue, message_id), build_dlq_path(queue, message_id) })
+	{
+		if (was_moved(active_path, moved_path))
+		{
+			source_path = moved_path;
+			break;
+		}
+	}
+
+	// Not checked for a payload: a consumer can give back a message whose payload is missing or cannot be read.
+	if (source_path == target_path)
+	{
+		return { true, std::nullopt };
+	}
 
 	std::error_code ec;
-	std::filesystem::rename(src, dest, ec);
+	std::filesystem::rename(source_path, target_path, ec);
 	if (ec)
 	{
 		return { false, ec.message() };
 	}
 
+	// If a power failure undid this move, the message would be taken for one whose ACK or move to the DLQ was cut short.
+	if (target_path == active_path)
+	{
+		fsync_parent_directory(target_path);
+	}
+
 	return { true, std::nullopt };
 }
 
-auto HybridAdapter::move_payload_to_dlq(const std::string& queue, const std::string& message_id)
+auto HybridAdapter::move_payload_and_commit(const std::string& queue, const std::string& message_id, const std::string& target_path)
 	-> std::tuple<bool, std::optional<std::string>>
 {
-	auto src = build_payload_path(queue, message_id);
-	auto dest = build_dlq_path(queue, message_id);
-
-	std::error_code ec;
-	std::filesystem::rename(src, dest, ec);
-	if (ec)
+	auto [moved, move_error] = move_payload(queue, message_id, target_path);
+	if (!moved)
 	{
-		return { false, ec.message() };
+		db_.rollback();
+		return { false, move_error };
+	}
+
+	auto commit_result = db_.commit();
+	if (!commit_result)
+	{
+		auto [restored, restore_error] = move_payload(queue, message_id, build_payload_path(queue, message_id));
+		db_.rollback();
+		if (!restored)
+		{
+			return { false, std::format("{}; restoring the payload failed: {}", commit_result.error(), restore_error.value_or("unknown")) };
+		}
+		return { false, commit_result.error() };
 	}
 
 	return { true, std::nullopt };

@@ -75,8 +75,12 @@ private:
 	auto write_payload(const std::string& queue, const std::string& message_id, const std::string& payload) -> std::tuple<bool, std::optional<std::string>>;
 	auto read_message(const std::string& queue, const std::string& message_key, const std::string& payload_path)
 		-> std::tuple<std::optional<MessageEnvelope>, std::optional<std::string>>;
-	auto move_payload_to_archive(const std::string& queue, const std::string& message_id) -> std::tuple<bool, std::optional<std::string>>;
-	auto move_payload_to_dlq(const std::string& queue, const std::string& message_id) -> std::tuple<bool, std::optional<std::string>>;
+	// Finds the payload in archive/ or dlq/ too, where an interrupted request can have left it.
+	auto move_payload(const std::string& queue, const std::string& message_id, const std::string& target_path)
+		-> std::tuple<bool, std::optional<std::string>>;
+	// Ends the open transaction of a consumer's request. If it fails, the payload is back in active/ to be delivered again.
+	auto move_payload_and_commit(const std::string& queue, const std::string& message_id, const std::string& target_path)
+		-> std::tuple<bool, std::optional<std::string>>;
 
 	struct PurgeTarget
 	{

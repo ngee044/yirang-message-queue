@@ -242,6 +242,14 @@ protected:
 		return result.lease.value_or(LeaseToken{});
 	}
 
+	// The state after the daemon ended between the move of the payload and the commit.
+	auto lease_and_move_payload(const std::string& queue, const std::string& folder) -> LeaseToken
+	{
+		const auto lease = enqueue_and_lease(queue);
+		fs::rename(payload_file(active_dir(queue), lease.message_key), payload_file(folder, lease.message_key));
+		return lease;
+	}
+
 	static auto payload_file(const std::string& folder, const std::string& message_key) -> fs::path
 	{
 		return fs::path(folder) / (message_key.substr(message_key.rfind(':') + 1) + ".json");
@@ -1190,61 +1198,87 @@ TEST_F(HybridAdapterTest, RedriveRequiresPayloadMove)
 	EXPECT_TRUE(std::get<0>(adapter_->ack(*recovered.lease)));
 }
 
-// TC-HYB-23: the payload has moved, but the commit failed. The same request sent again must succeed.
+// TC-HYB-23: the daemon ended after the payload had moved and before the commit. Any request that settles the message
+// must do what its answer says, wherever the payload is.
 TEST_F(HybridAdapterTest, RepeatedSettleFinishesInterruptedMove)
 {
 	const std::string queue = "interrupted";
-	const auto settle_twice = [&](const std::string& folder, const std::function<std::tuple<bool, std::optional<std::string>>(void)>& settle)
+	const auto expect_refused = [&](const LeaseToken& lease, const std::string& folder)
 	{
-		EXPECT_FALSE(std::get<0>(settle()));
-		EXPECT_EQ(std::distance(fs::directory_iterator(active_dir(queue)), fs::directory_iterator()), 0);
-		EXPECT_FALSE(fs::is_empty(folder));
-		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
-
-		allow_commits();
+		EXPECT_FALSE(std::get<0>(adapter_->ack(lease)));
+		EXPECT_FALSE(std::get<0>(adapter_->nack(lease, "refused", true)));
+		EXPECT_FALSE(std::get<0>(adapter_->nack(lease, "refused", false)));
+		EXPECT_TRUE(fs::exists(payload_file(folder, lease.message_key))) << folder;
+	};
+	const auto expect_settled = [&](const std::string& folder, const std::function<std::tuple<bool, std::optional<std::string>>(void)>& settle)
+	{
+		EXPECT_TRUE(fs::is_empty(active_dir(queue))) << folder;
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u) << folder;
 		auto [ok, error] = settle();
-		EXPECT_TRUE(ok) << error.value_or("");
-		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 0u);
+		EXPECT_TRUE(ok) << folder << ": " << error.value_or("");
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 0u) << folder;
 	};
 
-	const auto acked = enqueue_and_lease(queue);
-	fail_commits("DELETE ON msg_index");
-	settle_twice(archive_dir(queue), [&]() { return adapter_->ack(acked); });
-	EXPECT_EQ(count("msg_index"), "0");
-	EXPECT_EQ(count("kv"), "0");
-	EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), acked.message_key)));
+	for (const auto& folder : { archive_dir(queue), dlq_dir(queue) })
+	{
+		const auto acked = lease_and_move_payload(queue, folder);
+		auto other = acked;
+		other.consumer_id = "other";
+		expect_refused(other, folder);
+		other = acked;
+		other.lease_id = "other";
+		expect_refused(other, folder);
+		ASSERT_TRUE(database().execute("UPDATE msg_index SET lease_until = 1 WHERE state = 'inflight';"));
+		expect_refused(acked, folder);
+		ASSERT_TRUE(database().execute(std::format("UPDATE msg_index SET lease_until = {} WHERE state = 'inflight';", acked.lease_until_ms)));
 
-	const auto rejected = enqueue_and_lease(queue);
-	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
-	settle_twice(dlq_dir(queue), [&]() { return adapter_->nack(rejected, "rejected", false); });
+		expect_settled(folder, [&]() { return adapter_->ack(acked); });
+		EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}'", acked.message_key)), "0") << folder;
+		EXPECT_EQ(count(std::format("kv WHERE key = '{}'", acked.message_key)), "0") << folder;
+		EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), acked.message_key))) << folder;
 
-	const auto limited = enqueue_and_lease(queue);
-	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
-	settle_twice(dlq_dir(queue), [&]() { return adapter_->nack(limited, "limited", true, 1); });
+		const auto requeued = lease_and_move_payload(queue, folder);
+		expect_settled(folder, [&]() { return adapter_->nack(requeued, "requeued", true); });
+		const auto again = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(again.message.has_value()) << folder << ": " << again.error.value_or("no message");
+		EXPECT_EQ(again.message->key, requeued.message_key);
+		EXPECT_EQ(again.message->attempt, 2);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*again.lease)));
 
+		const auto rejected = lease_and_move_payload(queue, folder);
+		expect_settled(folder, [&]() { return adapter_->nack(rejected, "rejected", false); });
+		const auto limited = lease_and_move_payload(queue, folder);
+		expect_settled(folder, [&]() { return adapter_->nack(limited, "limited", true, 1); });
+		for (const auto& [lease, reason] : { std::pair{ rejected, "rejected" }, std::pair{ limited, "limited" } })
+		{
+			EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}' AND state = 'dlq' AND dlq_reason = '{}'", lease.message_key, reason)), "1") << folder;
+			EXPECT_TRUE(fs::exists(payload_file(dlq_dir(queue), lease.message_key))) << folder;
+		}
+	}
+
+	// The lease sweep does not answer anyone, so a failed commit leaves the payload moved for its next run.
 	const auto swept = enqueue_and_lease(queue);
 	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
-	settle_twice(dlq_dir(queue), [&]() { return adapter_->move_to_dlq(swept.message_key, "swept"); });
+	EXPECT_FALSE(std::get<0>(adapter_->move_to_dlq(swept.message_key, "swept")));
+	EXPECT_TRUE(fs::exists(payload_file(dlq_dir(queue), swept.message_key)));
+	allow_commits();
+	expect_settled(dlq_dir(queue), [&]() { return adapter_->move_to_dlq(swept.message_key, "swept"); });
+	EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}' AND state = 'dlq' AND dlq_reason = 'swept'", swept.message_key)), "1");
+	EXPECT_TRUE(fs::exists(payload_file(dlq_dir(queue), swept.message_key)));
 
-	for (const auto& [lease, reason] : { std::pair{ rejected, "rejected" }, std::pair{ limited, "limited" }, std::pair{ swept, "swept" } })
-	{
-		EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}' AND state = 'dlq' AND dlq_reason = '{}'", lease.message_key, reason)), "1");
-		EXPECT_TRUE(fs::exists(payload_file(dlq_dir(queue), lease.message_key)));
-	}
+	// There is nothing to move back for a payload that is gone, but the consumer can still give up its lease.
+	const auto lost = enqueue_and_lease(queue);
+	fs::remove(payload_file(active_dir(queue), lost.message_key));
+	expect_settled("nowhere", [&]() { return adapter_->nack(lost, "lost", true); });
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 1u);
 }
 
 // TC-HYB-24
 TEST_F(HybridAdapterTest, LeaseFinishesInterruptedMoves)
 {
 	const std::string queue = "interrupted";
-	const auto acked = enqueue_and_lease(queue);
-	fail_commits("DELETE ON msg_index");
-	EXPECT_FALSE(std::get<0>(adapter_->ack(acked)));
-	allow_commits();
-	const auto dead = enqueue_and_lease(queue);
-	fail_commits("UPDATE OF state ON msg_index WHEN NEW.state = 'dlq'");
-	EXPECT_FALSE(std::get<0>(adapter_->nack(dead, "failed", false)));
-	allow_commits();
+	const auto acked = lease_and_move_payload(queue, archive_dir(queue));
+	const auto dead = lease_and_move_payload(queue, dlq_dir(queue));
 	ASSERT_TRUE(database().execute("UPDATE msg_index SET state = 'ready', lease_until = NULL, available_at = 1;"));
 	const auto last = make_envelope(queue, R"({"data":"last"})");
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(last)));
@@ -1353,11 +1387,15 @@ TEST_F(HybridAdapterTest, UnreadablePayloadIsNotTakenForAnInterruptedMove)
 		fs::create_symlink(active.filename(), active);
 		EXPECT_FALSE(std::get<0>(adapter_->ack(*result.lease)));
 		EXPECT_FALSE(std::get<0>(adapter_->nack(*result.lease, "failed", false)));
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+		EXPECT_TRUE(std::get<0>(adapter_->nack(*result.lease, "retry", true)));
 		fs::remove(active);
 		fs::rename(active.string() + ".backup", active);
 
-		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
-		EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+		const auto again = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(again.lease.has_value()) << again.error.value_or("no message");
+		EXPECT_EQ(again.message->attempt, 2);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*again.lease)));
 	}
 }
 
@@ -1365,9 +1403,8 @@ TEST_F(HybridAdapterTest, UnreadablePayloadIsNotTakenForAnInterruptedMove)
 TEST_F(HybridAdapterTest, MoveToDlqFinishesInterruptedAck)
 {
 	const std::string queue = "interrupted";
-	const auto acked = enqueue_and_lease(queue);
+	const auto acked = lease_and_move_payload(queue, archive_dir(queue));
 	fail_commits("DELETE ON msg_index");
-	EXPECT_FALSE(std::get<0>(adapter_->ack(acked)));
 	EXPECT_FALSE(std::get<0>(adapter_->move_to_dlq(acked.message_key, "swept")));
 	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
 	allow_commits();
@@ -1436,4 +1473,57 @@ TEST_F(HybridAdapterTest, PurgeKeepsMessageWhosePayloadCannotBeDeleted)
 
 	check("ready", active_dir("purge"), [this]() { return adapter_->purge_expired_messages(); });
 	check("dlq", dlq_dir("purge"), [this]() { return adapter_->purge_dlq_messages("purge", hybrid_now_ms()); });
+}
+
+// TC-HYB-30: a message whose ACK or NACK was answered with an error must stay and be delivered again.
+TEST_F(HybridAdapterTest, FailedSettleKeepsMessage)
+{
+	using settle_callback = std::function<std::tuple<bool, std::optional<std::string>>(const LeaseToken&)>;
+	const std::string queue = "failed";
+	const std::vector<std::tuple<std::string, std::string, settle_callback>> settles = {
+		{ "ack", "DELETE ON msg_index", [this](const LeaseToken& lease) { return adapter_->ack(lease); } },
+		{ "nack", "UPDATE OF state ON msg_index", [this](const LeaseToken& lease) { return adapter_->nack(lease, "failed", false); } },
+		{ "nack requeue", "UPDATE OF state ON msg_index", [this](const LeaseToken& lease) { return adapter_->nack(lease, "failed", true); } }
+	};
+	const std::vector<settle_callback> returns = {
+		[this](const LeaseToken& lease) { return adapter_->nack(lease, "retry", true); },
+		// The sweep does this once the lease has expired.
+		[this](const LeaseToken& lease) { return adapter_->delay_message(lease.message_key, 0); }
+	};
+
+	for (const auto& [name, change, settle] : settles)
+	{
+		// An earlier request can have been cut short with the payload in any of these folders.
+		for (const auto& folder : { active_dir(queue), archive_dir(queue), dlq_dir(queue) })
+		{
+			for (const auto& give_back : returns)
+			{
+				const auto lease = lease_and_move_payload(queue, folder);
+				fail_commits(change);
+				auto [ok, error] = settle(lease);
+				EXPECT_FALSE(ok) << name << " " << folder;
+				EXPECT_NE(error.value_or("").find("FOREIGN KEY"), std::string::npos) << error.value_or("no error");
+				EXPECT_TRUE(fs::exists(payload_file(active_dir(queue), lease.message_key))) << name << " " << folder;
+				EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u) << name << " " << folder;
+				allow_commits();
+
+				EXPECT_TRUE(std::get<0>(give_back(lease))) << name << " " << folder;
+				const auto again = adapter_->lease_next(queue, "worker", 30);
+				ASSERT_TRUE(again.message.has_value()) << name << " " << folder << ": " << again.error.value_or("no message");
+				EXPECT_EQ(again.message->key, lease.message_key);
+				EXPECT_EQ(again.message->attempt, 2);
+				EXPECT_TRUE(std::get<0>(adapter_->ack(*again.lease)));
+			}
+		}
+	}
+
+	// The answer tells when the payload could not be moved back either.
+	const auto lease = lease_and_move_payload(queue, archive_dir(queue));
+	ASSERT_TRUE(fs::remove(active_dir(queue)));
+	fail_commits("DELETE ON msg_index");
+	const auto error = std::get<1>(adapter_->ack(lease)).value_or("no error");
+	EXPECT_NE(error.find("FOREIGN KEY"), std::string::npos) << error;
+	EXPECT_NE(error.find("restoring the payload failed"), std::string::npos) << error;
+	EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), lease.message_key)));
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
 }

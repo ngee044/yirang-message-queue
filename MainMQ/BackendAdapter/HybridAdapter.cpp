@@ -32,6 +32,9 @@ namespace
 	{
 		return std::format("cannot read database : {}", sqlite3_errstr(step_result));
 	}
+
+	// Messages whose rows are deleted in one transaction. A nearly full disk is more likely to have room for a small one.
+	constexpr size_t purge_batch_size = 100;
 }
 
 HybridAdapter::HybridAdapter(const std::string& schema_path)
@@ -67,6 +70,10 @@ auto HybridAdapter::open(const BackendConfig& config) -> std::tuple<bool, std::o
 
 	std::error_code ec;
 	std::filesystem::create_directories(payload_root_, ec);
+	if (ec)
+	{
+		return { false, std::format("failed to create directory {}: {}", payload_root_, ec.message()) };
+	}
 
 	auto open_result = db_.open(sqlite_config_.db_path);
 	if (!open_result)
@@ -2085,12 +2092,6 @@ auto HybridAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 
 	auto now = current_time_ms();
 
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { 0, tx_result.error() };
-	}
-
 	// Get expired message keys and their queues for payload file cleanup
 	std::string select_sql = std::format(
 		"SELECT message_key, queue FROM {} WHERE expired_at > 0 AND expired_at <= ? AND state IN ('ready', 'delayed')",
@@ -2100,91 +2101,25 @@ auto HybridAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 	auto select_stmt_result = db_.prepare(select_sql);
 	if (!select_stmt_result)
 	{
-		db_.rollback();
 		return { 0, select_stmt_result.error() };
 	}
 	auto select_stmt = *select_stmt_result;
 	select_stmt->bind_int64(1, now);
 
-	struct ExpiredInfo
-	{
-		std::string message_key;
-		std::string queue;
-	};
-
-	std::vector<ExpiredInfo> expired_list;
+	std::vector<PurgeTarget> targets;
 	int step_result = SQLITE_OK;
 	while ((step_result = select_stmt->step()) == SQLITE_ROW)
 	{
-		expired_list.push_back({ select_stmt->column_text(0), select_stmt->column_text(1) });
+		auto message_key = select_stmt->column_text(0);
+		auto payload_path = build_payload_path(select_stmt->column_text(1), extract_message_id_from_key(message_key));
+		targets.push_back({ message_key, payload_path });
 	}
 	if (step_result != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { 0, step_error(step_result) };
 	}
 
-	if (expired_list.empty())
-	{
-		db_.rollback();
-		return { 0, std::nullopt };
-	}
-
-	// Delete from msg_index
-	std::string delete_idx_sql = std::format(
-		"DELETE FROM {} WHERE expired_at > 0 AND expired_at <= ? AND state IN ('ready', 'delayed')",
-		sqlite_config_.message_index_table
-	);
-
-	auto del_idx_stmt_result = db_.prepare(delete_idx_sql);
-	if (!del_idx_stmt_result)
-	{
-		db_.rollback();
-		return { 0, del_idx_stmt_result.error() };
-	}
-	auto del_idx_stmt = *del_idx_stmt_result;
-	del_idx_stmt->bind_int64(1, now);
-
-	if (del_idx_stmt->step() != SQLITE_DONE)
-	{
-		db_.rollback();
-		return { 0, "delete expired index entries failed" };
-	}
-
-	// Delete from kv table
-	std::string delete_kv_sql = std::format(
-		"DELETE FROM {} WHERE key = ?",
-		sqlite_config_.kv_table
-	);
-
-	for (const auto& info : expired_list)
-	{
-		auto kv_stmt_result = db_.prepare(delete_kv_sql);
-		auto kv_stmt = kv_stmt_result.value_or(nullptr);
-		if (kv_stmt)
-		{
-			kv_stmt->bind_text(1, info.message_key);
-			kv_stmt->step();
-		}
-	}
-
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		return { 0, commit_result.error() };
-	}
-
-	// Delete payload files (outside transaction)
-	for (const auto& info : expired_list)
-	{
-		auto message_id = extract_message_id_from_key(info.message_key);
-		auto payload_path = build_payload_path(info.queue, message_id);
-		std::error_code ec;
-		std::filesystem::remove(payload_path, ec);
-	}
-
-	return { static_cast<int32_t>(expired_list.size()), std::nullopt };
+	return purge_messages(targets);
 }
 
 auto HybridAdapter::purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>>
@@ -2196,12 +2131,6 @@ auto HybridAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 		return { 0, "adapter not open" };
 	}
 
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { 0, tx_result.error() };
-	}
-
 	// DLQ entries with a recorded dlq_at at or before the cutoff are past retention. (D-07)
 	std::string select_sql = std::format(
 		"SELECT message_key FROM {} WHERE queue = ? AND state = 'dlq' AND dlq_at > 0 AND dlq_at <= ?",
@@ -2211,78 +2140,144 @@ auto HybridAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 	auto select_stmt_result = db_.prepare(select_sql);
 	if (!select_stmt_result)
 	{
-		db_.rollback();
 		return { 0, select_stmt_result.error() };
 	}
 	auto select_stmt = *select_stmt_result;
 	select_stmt->bind_text(1, queue);
 	select_stmt->bind_int64(2, older_than_ms);
 
-	std::vector<std::string> keys;
+	std::vector<PurgeTarget> targets;
 	int step_result = SQLITE_OK;
 	while ((step_result = select_stmt->step()) == SQLITE_ROW)
 	{
-		keys.push_back(select_stmt->column_text(0));
+		auto message_key = select_stmt->column_text(0);
+		targets.push_back({ message_key, build_dlq_path(queue, extract_message_id_from_key(message_key)) });
 	}
 	if (step_result != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { 0, step_error(step_result) };
 	}
 
-	if (keys.empty())
+	return purge_messages(targets);
+}
+
+auto HybridAdapter::purge_messages(const std::vector<PurgeTarget>& targets) -> std::tuple<int32_t, std::optional<std::string>>
+{
+	// Best-effort removal of the payload files. Only the rows tell where they are, so the rows go last: a purge cut short
+	// by a full disk or a crash is taken up again by the next one. It also frees the space that deleting the rows needs.
+	for (const auto& target : targets)
 	{
-		db_.rollback();
-		return { 0, std::nullopt };
+		std::error_code ec;
+		std::filesystem::remove(target.payload_path, ec);
 	}
 
-	std::string delete_idx_sql = std::format(
-		"DELETE FROM {} WHERE queue = ? AND state = 'dlq' AND dlq_at > 0 AND dlq_at <= ?",
-		sqlite_config_.message_index_table
-	);
-
-	auto del_stmt_result = db_.prepare(delete_idx_sql);
-	if (!del_stmt_result)
+	int32_t purged = 0;
+	std::optional<std::string> first_error;
+	auto batch_size = purge_batch_size;
+	for (size_t begin = 0; begin < targets.size();)
 	{
-		db_.rollback();
-		return { 0, del_stmt_result.error() };
-	}
-	auto del_stmt = *del_stmt_result;
-	del_stmt->bind_text(1, queue);
-	del_stmt->bind_int64(2, older_than_ms);
-
-	if (del_stmt->step() != SQLITE_DONE)
-	{
-		db_.rollback();
-		return { 0, "failed to delete dlq index rows" };
-	}
-
-	for (const auto& key : keys)
-	{
-		std::string delete_kv_sql = std::format("DELETE FROM {} WHERE key = ?", sqlite_config_.kv_table);
-		auto kv_stmt_result = db_.prepare(delete_kv_sql);
-		auto kv_stmt = kv_stmt_result.value_or(nullptr);
-		if (kv_stmt)
+		const auto batch = std::span(targets).subspan(begin, std::min(batch_size, targets.size() - begin));
+		auto [error_code, delete_error] = delete_message_rows(batch);
+		if (!delete_error.has_value())
 		{
-			kv_stmt->bind_text(1, key);
-			kv_stmt->step();
+			purged += static_cast<int32_t>(batch.size());
+		}
+		else
+		{
+			if (!first_error.has_value())
+			{
+				first_error = delete_error;
+			}
+
+			// Any other failure would only repeat, and on a locked database each attempt waits for the busy timeout.
+			if (error_code != SQLITE_CORRUPT)
+			{
+				break;
+			}
+
+			// A damaged row fails its whole transaction, so this batch is deleted row by row.
+			if (batch.size() > 1)
+			{
+				batch_size = 1;
+				continue;
+			}
+		}
+
+		begin += batch.size();
+		if (begin % purge_batch_size == 0)
+		{
+			batch_size = purge_batch_size;
 		}
 	}
 
+	if (first_error.has_value())
+	{
+		// Written back, the write-ahead log can be reused by later transactions instead of growing on a full disk.
+		db_.execute("PRAGMA wal_checkpoint;");
+	}
+
+	return { purged, first_error };
+}
+
+auto HybridAdapter::delete_message_rows(std::span<const PurgeTarget> targets) -> std::tuple<int, std::optional<std::string>>
+{
+	auto tx_result = db_.begin_transaction();
+	if (!tx_result)
+	{
+		return { sqlite3_errcode(db_.handle()), tx_result.error() };
+	}
+
+	// The rollback replaces the error code of the connection.
+	const auto fail = [this](const std::string& error) -> std::tuple<int, std::optional<std::string>>
+	{
+		const auto error_code = sqlite3_errcode(db_.handle());
+		db_.rollback();
+		return { error_code, error };
+	};
+
+	auto idx_stmt_result = db_.prepare(std::format("DELETE FROM {} WHERE message_key = ?", sqlite_config_.message_index_table));
+	if (!idx_stmt_result)
+	{
+		return fail(idx_stmt_result.error());
+	}
+	auto idx_stmt = *idx_stmt_result;
+
+	auto kv_stmt_result = db_.prepare(std::format("DELETE FROM {} WHERE key = ?", sqlite_config_.kv_table));
+	if (!kv_stmt_result)
+	{
+		return fail(kv_stmt_result.error());
+	}
+	auto kv_stmt = *kv_stmt_result;
+
+	for (const auto& target : targets)
+	{
+		idx_stmt->reset();
+		idx_stmt->bind_text(1, target.message_key);
+		if (idx_stmt->step() != SQLITE_DONE)
+		{
+			return fail(std::format("delete index failed: {}", sqlite3_errmsg(db_.handle())));
+		}
+	}
+
+	for (const auto& target : targets)
+	{
+		kv_stmt->reset();
+		kv_stmt->bind_text(1, target.message_key);
+
+		// A row that cannot be deleted is skipped, unless SQLite has ended the transaction, for example on a full disk.
+		// Each further delete would then commit on its own.
+		if (kv_stmt->step() != SQLITE_DONE && sqlite3_get_autocommit(db_.handle()) != 0)
+		{
+			return fail(std::format("delete kv failed: {}", sqlite3_errmsg(db_.handle())));
+		}
+	}
+
+	// SQLite refuses this once a delete has met a damaged page, but not when an index only lacked an entry.
 	auto commit_result = db_.commit();
 	if (!commit_result)
 	{
-		db_.rollback();
-		return { 0, commit_result.error() };
+		return fail(commit_result.error());
 	}
 
-	// Best-effort removal of the DLQ payload files after the DB commit.
-	for (const auto& key : keys)
-	{
-		auto message_id = extract_message_id_from_key(key);
-		std::error_code ec;
-		std::filesystem::remove(build_dlq_path(queue, message_id), ec);
-	}
-
-	return { static_cast<int32_t>(keys.size()), std::nullopt };
+	return { SQLITE_OK, std::nullopt };
 }

@@ -286,7 +286,8 @@ auto QueueManager::process_delayed_messages(void) -> void
 			std::format("Failed to process delayed messages: {}", error.value())
 		);
 	}
-	else if (processed > 0)
+
+	if (processed > 0)
 	{
 		Logger::handle().write(
 			LogTypes::Information,
@@ -305,7 +306,8 @@ auto QueueManager::purge_expired_messages(void) -> void
 			std::format("Failed to purge expired messages: {}", error.value())
 		);
 	}
-	else if (purged > 0)
+
+	if (purged > 0)
 	{
 		Logger::handle().write(
 			LogTypes::Information,
@@ -346,7 +348,8 @@ auto QueueManager::purge_dlq_retentions(void) -> void
 				std::format("Failed to purge DLQ retention for queue {}: {}", queue_name, dlq_error.value())
 			);
 		}
-		else if (dlq_purged > 0)
+
+		if (dlq_purged > 0)
 		{
 			Logger::handle().write(
 				LogTypes::Information,

@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <iterator>
 #include <thread>
 #include <chrono>
 
@@ -123,6 +125,86 @@ protected:
 	{
 		return std::format("{}/{}/dlq", payload_root(), queue);
 	}
+
+	// Stored directly, because enqueue() syncs every payload to the disk.
+	auto store_messages(DataBase::SQLite& db, const std::string& state, const std::string& folder, int total) -> void
+	{
+		fs::create_directories(folder);
+		for (int index = 0; index < total; ++index)
+		{
+			std::ofstream(std::format("{}/id-{}.json", folder, index)) << "{}";
+		}
+		ASSERT_TRUE(db.execute(std::format(
+			"WITH RECURSIVE ids(id) AS (SELECT 0 UNION ALL SELECT id + 1 FROM ids WHERE id < {} - 1) "
+			"INSERT INTO kv SELECT 'msg:purge:id-' || id, '{{}}', 'message', 1, 1, NULL FROM ids;"
+			"INSERT INTO msg_index (queue, state, available_at, message_key, expired_at, dlq_at) "
+			"SELECT 'purge', '{}', 1, key, 1, 1 FROM kv ORDER BY rowid;", total, state)));
+	}
+
+	// Purges more messages than one transaction takes, while a trigger makes deleting one of them fail.
+	auto check_interrupted_purge(const std::string& state, const std::string& folder,
+		const std::function<std::tuple<int32_t, std::optional<std::string>>(void)>& purge) -> void
+	{
+		constexpr int total = 450;
+		const auto db_path = make_hybrid_config(temp_dir_->path()).sqlite.db_path;
+		DataBase::SQLite db;
+		ASSERT_TRUE(db.open(db_path));
+
+		const auto fail_with = [&](const std::string& action, const std::string& table, const std::string& key_column)
+		{
+			ASSERT_TRUE(db.execute(std::format(
+				"CREATE TRIGGER fail_purge BEFORE DELETE ON {} WHEN OLD.{} = 'msg:purge:id-{}' "
+				"BEGIN SELECT RAISE({}, 'stopped by the test'); END;", table, key_column, total / 2, action)));
+		};
+		const auto expect_left = [&](int rows, int index_rows, int files)
+		{
+			EXPECT_EQ(db.query("SELECT COUNT(*) FROM kv;")->rows.at(0).at(0), std::to_string(rows));
+			EXPECT_EQ(db.query("SELECT COUNT(*) FROM msg_index;")->rows.at(0).at(0), std::to_string(index_rows));
+			EXPECT_EQ(std::distance(fs::directory_iterator(folder), fs::directory_iterator()), files);
+		};
+
+		// SQLite ends the transaction, as it does when the disk is full. The rows left behind still lead the next purge
+		// to its messages, while the payload files are gone already.
+		store_messages(db, state, folder, total);
+		fail_with("ROLLBACK", "kv", "key");
+		auto [purged, error] = purge();
+		EXPECT_NE(error.value_or("").find("stopped by the test"), std::string::npos) << error.value_or("no error");
+		EXPECT_GT(purged, 0);
+		EXPECT_LT(purged, total - 1) << "only damaged rows are passed over";
+		expect_left(total - purged, total - purged, 0);
+
+		// The write-ahead log has been written back to the database file.
+		fs::copy_file(db_path, db_path + ".copy");
+		DataBase::SQLite copy;
+		ASSERT_TRUE(copy.open(db_path + ".copy"));
+		const auto written_back = copy.query("SELECT COUNT(*) FROM msg_index;");
+		EXPECT_EQ(written_back ? written_back->rows.at(0).at(0) : written_back.error(), std::to_string(total - purged));
+
+		ASSERT_TRUE(db.execute("DROP TRIGGER fail_purge;"));
+		auto [resumed, resumed_error] = purge();
+		EXPECT_FALSE(resumed_error.has_value()) << resumed_error.value_or("");
+		EXPECT_EQ(resumed, total - purged);
+		expect_left(0, 0, 0);
+
+		// A row that cannot be deleted while the transaction stays open must not hold up the others.
+		store_messages(db, state, folder, total);
+		fail_with("ABORT", "kv", "key");
+		auto [skipped, skipped_error] = purge();
+		EXPECT_FALSE(skipped_error.has_value()) << skipped_error.value_or("");
+		EXPECT_EQ(skipped, total);
+		expect_left(1, 0, 0);
+
+		// An index row that cannot be deleted keeps its batch, and no transaction stays open.
+		ASSERT_TRUE(db.execute("DROP TRIGGER fail_purge; DELETE FROM kv;"));
+		store_messages(db, state, folder, total);
+		fail_with("ABORT", "msg_index", "message_key");
+		auto [stopped, stopped_error] = purge();
+		EXPECT_NE(stopped_error.value_or("").find("stopped by the test"), std::string::npos) << stopped_error.value_or("no error");
+		EXPECT_GT(stopped, 0);
+		expect_left(total - stopped, total - stopped, 0);
+		auto [enqueued, enqueue_error] = adapter_->enqueue(make_envelope("other"));
+		EXPECT_TRUE(enqueued) << enqueue_error.value_or("");
+	}
 };
 
 // ---------------------------------------------------------------------------
@@ -162,6 +244,25 @@ TEST_F(HybridAdapterTest, OpenReportsUnreadableSchema)
 		EXPECT_FALSE(ok) << schema;
 		EXPECT_TRUE(err.has_value()) << schema;
 	}
+}
+
+// TC-HYB-19
+TEST_F(HybridAdapterTest, OpenReportsMissingPayloadFolder)
+{
+	adapter_->close();
+	ASSERT_TRUE(fs::remove(payload_root()));
+	std::ofstream(payload_root()) << "not a folder";
+
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/no_payloads.db";
+	auto [ok, err] = adapter_->open(config);
+	EXPECT_FALSE(ok);
+	EXPECT_NE(err.value_or("").find(payload_root()), std::string::npos) << err.value_or("no error");
+	EXPECT_FALSE(fs::exists(config.sqlite.db_path));
+
+	ASSERT_TRUE(fs::remove(payload_root()));
+	auto [next_ok, next_err] = adapter_->open(config);
+	EXPECT_TRUE(next_ok) << next_err.value_or("");
 }
 
 // ---------------------------------------------------------------------------
@@ -858,6 +959,79 @@ TEST_F(HybridAdapterTest, PurgeDeletesPayloadFiles)
 
 	auto [metrics, m_err] = adapter_->metrics("ttl-hq4");
 	EXPECT_EQ(metrics.ready, 0u) << "Purged message should be gone";
+}
+
+// TC-HYB-20
+TEST_F(HybridAdapterTest, InterruptedExpiryPurgeLeavesNoPayloads)
+{
+	check_interrupted_purge("ready", active_dir("purge"), [this]() { return adapter_->purge_expired_messages(); });
+}
+
+// TC-HYB-21
+TEST_F(HybridAdapterTest, InterruptedRetentionPurgeLeavesNoPayloads)
+{
+	check_interrupted_purge("dlq", dlq_dir("purge"),
+		[this]() { return adapter_->purge_dlq_messages("purge", hybrid_now_ms()); });
+}
+
+// TC-HYB-22
+TEST_F(HybridAdapterTest, PurgeLeavesOnlyTheDamagedRow)
+{
+	constexpr int total = 450;
+	const auto config = make_hybrid_config(temp_dir_->path());
+	const auto& db_path = config.sqlite.db_path;
+	const auto folder = active_dir("purge");
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(db_path));
+	store_messages(db, "ready", folder, total);
+	ASSERT_TRUE(db.execute("UPDATE kv SET value = replace(hex(zeroblob(5000)), '0', 'x') WHERE key = 'msg:purge:id-225';"));
+	const auto page_size = std::stoul(db.query("PRAGMA page_size;")->rows.at(0).at(0));
+
+	// Pages in the cache or in the write-ahead log would hide the damage.
+	db.close();
+	adapter_->close();
+	ASSERT_FALSE(fs::exists(db_path + "-wal"));
+
+	// The value fills two overflow pages. Each starts with the number of the next one, which is zero in the last.
+	std::fstream file(db_path, std::ios::in | std::ios::out | std::ios::binary);
+	const std::string bytes(std::istreambuf_iterator<char>(file), {});
+	std::vector<size_t> first_pages;
+	for (size_t page = 0; page < bytes.size(); page += page_size)
+	{
+		if (bytes.find_first_not_of('x', page + 4) >= page + page_size && bytes.substr(page, 4) != std::string(4, '\0'))
+		{
+			first_pages.push_back(page);
+		}
+	}
+	ASSERT_EQ(first_pages.size(), 1u);
+	file.seekp(static_cast<std::streamoff>(first_pages.front()));
+	file.write("\xff\xff\xff\xff", 4);
+	file.close();
+	ASSERT_TRUE(file.good());
+
+	auto [reopened, open_error] = adapter_->open(config);
+	ASSERT_TRUE(reopened) << open_error.value_or("");
+	auto [purged, error] = adapter_->purge_expired_messages();
+	EXPECT_NE(error.value_or("").find("malformed"), std::string::npos) << error.value_or("no error");
+	EXPECT_EQ(purged, total - 1);
+	EXPECT_TRUE(fs::is_empty(folder));
+
+	// The row is met again by every purge and must not hold up messages that expire later either.
+	for (int index = 0; index < 3; ++index)
+	{
+		auto expired = make_envelope("purge");
+		expired.expired_at_ms = hybrid_now_ms() - 1000;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(expired)));
+	}
+	auto [purged_later, later_error] = adapter_->purge_expired_messages();
+	EXPECT_TRUE(later_error.has_value());
+	EXPECT_EQ(purged_later, 3);
+	EXPECT_TRUE(fs::is_empty(folder));
+
+	ASSERT_TRUE(db.open(db_path));
+	const auto left = db.query("SELECT message_key FROM msg_index;");
+	ASSERT_TRUE(left.has_value()) << left.error();
+	EXPECT_EQ(left->rows, (std::vector<std::vector<std::string>>{ { "msg:purge:id-225" } }));
 }
 
 TEST_F(HybridAdapterTest, AckNonInflightFails)

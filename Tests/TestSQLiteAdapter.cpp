@@ -907,3 +907,24 @@ TEST_F(SQLiteAdapterTest, LeaseMalformedEnvelopeRollsBack)
 	EXPECT_EQ(recovered.message->attempt, 1);
 	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
 }
+
+// TC-SQL-29
+TEST_F(SQLiteAdapterTest, NackDoesNotRequeueWhenTheAttemptsCannotBeRead)
+{
+	const auto envelope = make_envelope("unreadable");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(leased.leased) << leased.error.value_or("");
+
+	// The query for the attempts needs this column, the update that would requeue the message does not.
+	DataBase::SQLite other;
+	ASSERT_TRUE(other.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(other.execute("ALTER TABLE msg_index RENAME COLUMN attempt TO renamed;"));
+	// The first query fails while it runs. The second one is not even prepared, because the new schema is known by then.
+	EXPECT_FALSE(std::get<0>(adapter_->nack(*leased.lease, "failed", true, 1)));
+	EXPECT_FALSE(std::get<0>(adapter_->nack(*leased.lease, "failed", true, 1)));
+
+	auto [metrics, error] = adapter_->metrics(envelope.queue);
+	ASSERT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(metrics.inflight, 1u);
+}

@@ -312,3 +312,22 @@ TEST(LoggerTest, LogsRemovedMeanwhileAreSkipped)
 	}
 	EXPECT_TRUE(std::filesystem::is_empty(temp.path_obj()));
 }
+
+TEST(LoggerTest, EmptyLogRootNeedsNoWorkingFolder)
+{
+	const auto kept = std::filesystem::current_path();
+	{
+		TempDir temp("logger_test_");
+		std::filesystem::current_path(temp.path_obj());
+	}
+	EXPECT_NO_THROW(Logger::handle().log_root(""));
+	std::filesystem::current_path(kept);
+#ifndef _WIN32
+	// Windows keeps the working folder of a process, so there the path is known.
+	EXPECT_EQ(Logger::handle().log_root(), "./");
+#endif
+
+	// Otherwise the logs stay in the folder of this moment, wherever the process goes later.
+	Logger::handle().log_root("");
+	EXPECT_EQ(std::filesystem::path(Logger::handle().log_root()), kept / "");
+}

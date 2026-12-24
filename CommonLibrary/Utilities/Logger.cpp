@@ -26,8 +26,7 @@ namespace Utilities
 		, max_lines_(10000)
 		, file_backup_mode_(false)
 	{
-		locale_mode(std::locale(""));
-		log_root_ = std::format("{}/", std::filesystem::current_path().string());
+		log_root("");
 
 		log_types_ = std::max(file_mode_, console_mode_);
 	}
@@ -61,7 +60,10 @@ namespace Utilities
 
 		if (log_root_.empty())
 		{
-			log_root_ = std::filesystem::current_path().string();
+			// Without ec, current_path() throws if the working folder is gone.
+			std::error_code ec;
+			const auto folder = std::filesystem::current_path(ec);
+			log_root_ = ec ? "." : folder.string();
 		}
 
 		// write_log() concatenates log_root_ with the file name, so a root without a trailing

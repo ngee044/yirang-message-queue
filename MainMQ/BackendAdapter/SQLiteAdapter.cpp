@@ -57,6 +57,11 @@ namespace
 		return -1;
 	}
 
+	auto step_error(int step_result) -> std::string
+	{
+		return std::format("cannot read database : {}", sqlite3_errstr(step_result));
+	}
+
 	auto state_to_string(MessageState state) -> std::string
 	{
 		switch (state)
@@ -305,7 +310,11 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	if (step_result != SQLITE_ROW)
 	{
 		db_.rollback();
-		// No message available - not an error
+		// SQLITE_DONE: no message available, not an error
+		if (step_result != SQLITE_DONE)
+		{
+			result.error = step_error(step_result);
+		}
 		return result;
 	}
 
@@ -510,14 +519,23 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 			sqlite_config_.message_index_table
 		);
 		auto attempt_stmt_result = db_.prepare(attempt_sql);
-		auto attempt_stmt = attempt_stmt_result.value_or(nullptr);
-		if (attempt_stmt)
+		if (!attempt_stmt_result)
 		{
-			attempt_stmt->bind_text(1, lease.message_key);
-			if (attempt_stmt->step() == SQLITE_ROW && attempt_stmt->column_int(0) >= retry_limit)
-			{
-				effective_requeue = false;
-			}
+			return { false, attempt_stmt_result.error() };
+		}
+
+		auto attempt_stmt = *attempt_stmt_result;
+		attempt_stmt->bind_text(1, lease.message_key);
+
+		int step_result = attempt_stmt->step();
+		if (step_result != SQLITE_ROW && step_result != SQLITE_DONE)
+		{
+			return { false, step_error(step_result) };
+		}
+
+		if (step_result == SQLITE_ROW && attempt_stmt->column_int(0) >= retry_limit)
+		{
+			effective_requeue = false;
 		}
 	}
 
@@ -754,9 +772,14 @@ auto SQLiteAdapter::load_policy(const std::string& queue) -> std::tuple<std::opt
 	auto stmt = *stmt_result;
 	stmt->bind_text(1, policy_key);
 
-	if (stmt->step() != SQLITE_ROW)
+	int step_result = stmt->step();
+	if (step_result == SQLITE_DONE)
 	{
 		return { std::nullopt, std::nullopt }; // Not found, not an error
+	}
+	if (step_result != SQLITE_ROW)
+	{
+		return { std::nullopt, step_error(step_result) };
 	}
 
 	std::string value_json = stmt->column_text(0);
@@ -871,7 +894,8 @@ auto SQLiteAdapter::metrics(const std::string& queue) -> std::tuple<QueueMetrics
 	auto stmt = *stmt_result;
 	stmt->bind_text(1, queue);
 
-	while (stmt->step() == SQLITE_ROW)
+	int step_result = SQLITE_OK;
+	while ((step_result = stmt->step()) == SQLITE_ROW)
 	{
 		std::string state = stmt->column_text(0);
 		uint64_t count = static_cast<uint64_t>(stmt->column_int64(1));
@@ -892,6 +916,10 @@ auto SQLiteAdapter::metrics(const std::string& queue) -> std::tuple<QueueMetrics
 		{
 			metrics.dlq = count;
 		}
+	}
+	if (step_result != SQLITE_DONE)
+	{
+		return { QueueMetrics{}, step_error(step_result) };
 	}
 
 	return { metrics, std::nullopt };
@@ -1052,13 +1080,18 @@ auto SQLiteAdapter::get_expired_inflight_messages(void) -> std::tuple<std::vecto
 	auto stmt = *stmt_result;
 	stmt->bind_int64(1, now);
 
-	while (stmt->step() == SQLITE_ROW)
+	int step_result = SQLITE_OK;
+	while ((step_result = stmt->step()) == SQLITE_ROW)
 	{
 		ExpiredLeaseInfo info;
 		info.message_key = stmt->column_text(0);
 		info.queue = stmt->column_text(1);
 		info.attempt = stmt->column_int(2);
 		expired_list.push_back(info);
+	}
+	if (step_result != SQLITE_DONE)
+	{
+		return { std::vector<ExpiredLeaseInfo>{}, step_error(step_result) };
 	}
 
 	return { expired_list, std::nullopt };
@@ -1344,7 +1377,8 @@ auto SQLiteAdapter::list_dlq_messages(const std::string& queue, int32_t limit)
 	stmt->bind_text(1, queue);
 	stmt->bind_int(2, limit);
 
-	while (stmt->step() == SQLITE_ROW)
+	int step_result = SQLITE_OK;
+	while ((step_result = stmt->step()) == SQLITE_ROW)
 	{
 		DlqMessageInfo info;
 		info.message_key = stmt->column_text(0);
@@ -1353,6 +1387,10 @@ auto SQLiteAdapter::list_dlq_messages(const std::string& queue, int32_t limit)
 		info.dlq_at_ms = stmt->column_int64(3);
 		info.attempt = stmt->column_int(4);
 		dlq_list.push_back(info);
+	}
+	if (step_result != SQLITE_DONE)
+	{
+		return { std::vector<DlqMessageInfo>{}, step_error(step_result) };
 	}
 
 	return { dlq_list, std::nullopt };
@@ -1494,9 +1532,15 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 	select_stmt->bind_int64(1, now);
 
 	std::vector<std::string> expired_keys;
-	while (select_stmt->step() == SQLITE_ROW)
+	int step_result = SQLITE_OK;
+	while ((step_result = select_stmt->step()) == SQLITE_ROW)
 	{
 		expired_keys.push_back(select_stmt->column_text(0));
+	}
+	if (step_result != SQLITE_DONE)
+	{
+		db_.rollback();
+		return { 0, step_error(step_result) };
 	}
 
 	if (expired_keys.empty())
@@ -1587,9 +1631,15 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 	select_stmt->bind_int64(2, older_than_ms);
 
 	std::vector<std::string> keys;
-	while (select_stmt->step() == SQLITE_ROW)
+	int step_result = SQLITE_OK;
+	while ((step_result = select_stmt->step()) == SQLITE_ROW)
 	{
 		keys.push_back(select_stmt->column_text(0));
+	}
+	if (step_result != SQLITE_DONE)
+	{
+		db_.rollback();
+		return { 0, step_error(step_result) };
 	}
 
 	if (keys.empty())

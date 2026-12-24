@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <ios>
@@ -108,6 +109,20 @@ TEST_F(FileTest, ReadErrorIsReported)
 	ASSERT_TRUE(in.open(unreadable_file.string(), std::ios::in | std::ios::binary).has_value());
 	EXPECT_FALSE(in.read_bytes().has_value());
 }
+
+#ifndef _WIN32
+TEST_F(FileTest, OpenDoesNotNeedTheLocaleOfTheEnvironment)
+{
+	const char* value = std::getenv("LC_ALL");
+	const std::string kept = value == nullptr ? "" : value; // An empty value counts as unset.
+	ASSERT_EQ(setenv("LC_ALL", "not-installed", 1), 0);
+
+	File out;
+	EXPECT_NO_THROW(EXPECT_TRUE(out.open(path_for("file"), std::ios::out).has_value()));
+
+	setenv("LC_ALL", kept.c_str(), 1);
+}
+#endif
 
 // Defect D-02: write_file_durable must write exact content and, crucially, report a
 // failure instead of silently leaving a partial file (the class of bug where a full-disk

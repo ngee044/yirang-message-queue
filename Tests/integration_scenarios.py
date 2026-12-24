@@ -37,6 +37,13 @@ def eventually(probe, description, timeout=8):
     raise AssertionError(f"timeout: {description}")
 
 
+def gone(root):
+    """Options that start a program in a folder that is removed just before the program begins."""
+    folder = root / "gone"
+    folder.mkdir()
+    return {"cwd": folder, "preexec_fn": folder.rmdir}
+
+
 class Daemon:
     def __init__(self, binary_dir, root, backend, mode, extra_queues=()):
         self.root = root
@@ -197,10 +204,10 @@ class Daemon:
         check(self.state(queue), f"messages remain in {queue}")
         check(self.consume(queue)["message"] is None, f"unexpected delivery in {queue}")
 
-    def cli(self, binary, *args, success=True):
+    def cli(self, binary, *args, success=True, **options):
         result = subprocess.run(
             [str(self.root / binary), *args, "--ipc-root", str(self.root / "ipc"),
-             "--timeout", "1000"], cwd=self.root, capture_output=True, text=True, timeout=3,
+             "--timeout", "1000"], **{"cwd": self.root, **options}, capture_output=True, text=True, timeout=3,
         )
         check(result.returncode == (0 if success else 1),
               f"CLI {args} exit {result.returncode}: {result.stdout} {result.stderr}")
@@ -208,7 +215,7 @@ class Daemon:
 
 
 def health_cli(mq):
-    mq.cli("yirangmq-cli-publisher", "health")
+    mq.cli("yirangmq-cli-publisher", "health", **gone(mq.root))
     mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli",
            "--message", '{"deviceId":"cli-marker","note":"a{b}c"}')
     result = mq.consume("cli")
@@ -431,6 +438,10 @@ def client_timeout(mq):
     response = answered.result()
     check("timeout" not in output, f"client did not notice the unreadable response: {output}")
     check(not response.exists(), "client left the unreadable response behind")
+    # The paths of this daemon are relative, so it needs its working folder.
+    done = subprocess.run([str(mq.root / "MainMQ")], **gone(mq.root), capture_output=True, text=True, timeout=5)
+    check(done.returncode == 1 and "Failed to initialize backend" in done.stdout,
+          f"daemon without a working folder ended with {done.returncode}: {done.stdout}{done.stderr}")
     # A configuration that cannot be read leaves the daemon with its defaults.
     config = mq.root / "main_mq_configuration.json"
     kept = config.rename(config.with_suffix(".kept"))
@@ -627,8 +638,8 @@ def watch_no_llm(binary_dir, mq):
     daemon_config.write_text(json.dumps(config))
     write_agent_config(root, {"daemonConfigPath": str(daemon_config)})
     bounded = root / "bounded"
-    done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(bounded)],
-                          cwd=root, capture_output=True, text=True, timeout=10)
+    done = subprocess.run([agent, "watch", "--no-llm", "--max-cycles", "1", "--report-dir", str(bounded),
+                           "--ipc-root", str(root / "ipc")], **gone(root), capture_output=True, text=True, timeout=10)
     check(done.returncode == 0, f"bounded watch failed: {done.stdout}{done.stderr}")
     rows = read_rows(bounded, "report")
     check(len(rows) == 1 and not rows[0]["daemonReachable"], "bad bounded baseline")
@@ -900,6 +911,8 @@ def main():
     binary_dir = args.bin_dir.resolve()
     backends = ["sqlite", "filesystem", "hybrid"] if args.backend == "all" else [args.backend]
     modes = ["poll", "event"] if args.mode == "all" else [args.mode]
+    # The programs must not depend on the locale that their environment names.
+    os.environ["LC_ALL"] = "not-installed"
     check_demo_failures(binary_dir)
     passed = 0
     failed = 0

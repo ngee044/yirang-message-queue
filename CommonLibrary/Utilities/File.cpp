@@ -150,7 +150,8 @@ namespace Utilities
 
 	auto File::open(const std::string& path, const std::ios_base::openmode& mode) -> std::expected<void, std::string>
 	{
-		return open(path, mode, std::locale(""));
+		// Files hold plain bytes. std::locale("") throws if the locale of the environment is not installed.
+		return open(path, mode, std::locale());
 	}
 
 	auto File::open(const std::string& path, const std::ios_base::openmode& mode, const std::locale& locale) -> std::expected<void, std::string>

@@ -7,7 +7,9 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <string>
 
 namespace
 {
@@ -514,9 +516,50 @@ TEST_P(BackendContractTest, RejectExpiredLeaseBeforeSweep)
 	EXPECT_EQ(expired.front().attempt, 1);
 }
 
+// The FileSystem backend has no database.
+using DatabaseContractTest = BackendContractTest;
+
+// TC-CONTRACT-19: A database that cannot be read must not look like an empty queue
+TEST_P(DatabaseContractTest, DamagedDatabaseIsReported)
+{
+	const auto envelope = make_envelope("contract-q");
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+	backend_->close();
+
+	// The first page of 4096 bytes holds the schema. It stays, so the database still opens.
+	std::fstream database(config_.sqlite.db_path, std::ios::in | std::ios::out | std::ios::binary);
+	database.seekp(4096);
+	database << std::string(std::filesystem::file_size(config_.sqlite.db_path) - 4096, 'x');
+	database.close();
+	auto [ok, error] = backend_->open(config_);
+	ASSERT_TRUE(ok) << error.value_or("");
+
+	EXPECT_TRUE(std::get<1>(backend_->metrics(envelope.queue)).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->list_dlq_messages(envelope.queue, 10)).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->get_expired_inflight_messages()).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->recover_expired_leases()).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->process_delayed_messages()).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->purge_expired_messages()).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->purge_dlq_messages(envelope.queue, envelope.created_at_ms)).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->load_policy(envelope.queue)).has_value());
+	// A transaction that a failed purge left open would fail this one with another error.
+	EXPECT_EQ(backend_->lease_next(envelope.queue, "worker", 30).error, "cannot read database : database disk image is malformed");
+}
+
 // ============================================================
-// Instantiate tests for all 3 backends
+// Instantiate tests for the backends
 // ============================================================
+static auto backend_name(const ::testing::TestParamInfo<TestBackendType>& info) -> std::string
+{
+	switch (info.param)
+	{
+	case TestBackendType::SQLite: return "SQLite";
+	case TestBackendType::FileSystem: return "FileSystem";
+	case TestBackendType::Hybrid: return "Hybrid";
+	default: return "Unknown";
+	}
+}
+
 INSTANTIATE_TEST_SUITE_P(
 	AllBackends,
 	BackendContractTest,
@@ -525,14 +568,15 @@ INSTANTIATE_TEST_SUITE_P(
 		TestBackendType::FileSystem,
 		TestBackendType::Hybrid
 	),
-	[](const ::testing::TestParamInfo<TestBackendType>& info) -> std::string
-	{
-		switch (info.param)
-		{
-		case TestBackendType::SQLite: return "SQLite";
-		case TestBackendType::FileSystem: return "FileSystem";
-		case TestBackendType::Hybrid: return "Hybrid";
-		default: return "Unknown";
-		}
-	}
+	backend_name
+);
+
+INSTANTIATE_TEST_SUITE_P(
+	Databases,
+	DatabaseContractTest,
+	::testing::Values(
+		TestBackendType::SQLite,
+		TestBackendType::Hybrid
+	),
+	backend_name
 );

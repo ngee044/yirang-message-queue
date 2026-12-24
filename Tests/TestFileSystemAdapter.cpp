@@ -959,52 +959,42 @@ TEST_F(FileSystemAdapterTest, LeaseIsKeptWhenMessageCannotBeMoved)
 	}
 }
 
-// TC-FS-27: a second daemon that starts meanwhile requeues a message in processing without a lease, so the lease goes first.
-TEST_F(FileSystemAdapterTest, LeaseIsWrittenBeforeTheMessageIsMoved)
+// TC-FS-27: of two daemons on the same store, the one that cannot move a message must leave the lease of the other alone.
+TEST_F(FileSystemAdapterTest, FailedMoveKeepsTheLeaseOfAnotherDaemon)
 {
-	const auto envelope = make_envelope("ordered");
+	const auto envelope = make_envelope("shared");
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
-	const auto queue_dir = temp_dir_->path_obj() / "fs/ordered";
-	const auto leases = temp_dir_->path_obj() / "fs/meta/leases";
-	const auto message = queue_dir / "inbox" / (envelope.message_id + ".json");
+	const auto queue_dir = temp_dir_->path_obj() / "fs/shared";
+	const auto filename = envelope.message_id + ".json";
 	const auto expect_not_leased = [&]()
 	{
-		const auto result = adapter_->lease_next("ordered", "worker", 30);
+		const auto result = adapter_->lease_next("shared", "loser", 30);
 		EXPECT_FALSE(result.leased);
 		EXPECT_TRUE(result.error.has_value());
-		EXPECT_TRUE(fs::exists(message));
+		EXPECT_TRUE(fs::exists(queue_dir / "inbox" / filename));
+	};
+	const auto stored_lease = [&]()
+	{
+		std::ifstream file(lease_path(envelope));
+		return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 	};
 
-	// Moving the message away and back would change the time of its folder.
-	const auto long_ago = fs::file_time_type::clock::now() - std::chrono::hours(1);
-	fs::last_write_time(queue_dir / "inbox", long_ago);
-	const auto unchanged = fs::last_write_time(queue_dir / "inbox");
-	std::ofstream(leases) << "not a folder";
-	expect_not_leased();
-	EXPECT_EQ(fs::last_write_time(queue_dir / "inbox"), unchanged);
-	fs::remove(leases);
+	ASSERT_TRUE(adapter_->lease_next("shared", "winner", 30).leased);
+	const auto lease = stored_lease();
+	ASSERT_NE(lease.find("winner"), std::string::npos);
+	fs::rename(queue_dir / "processing" / filename, queue_dir / "inbox" / filename);
 
 	block_folder(queue_dir / "processing");
 	expect_not_leased();
-	EXPECT_FALSE(fs::exists(lease_path(envelope)));
+	EXPECT_EQ(stored_lease(), lease);
 	restore_folder(queue_dir / "processing");
 
-	// The daemon stopped after it had written the lease and before it moved the message.
-	fs::copy_file(message, message.string() + ".backup");
-	ASSERT_TRUE(adapter_->lease_next("ordered", "worker", 30).leased);
-	fs::remove(queue_dir / "processing" / message.filename());
-	fs::rename(message.string() + ".backup", message);
-	ASSERT_TRUE(fs::exists(lease_path(envelope)));
-	reopen();
-
-	const auto result = adapter_->lease_next("ordered", "worker", 30);
-	ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
-	EXPECT_EQ(result.message->attempt, 1);
-	EXPECT_FALSE(adapter_->lease_next("ordered", "worker", 30).leased);
-	auto [acked, ack_error] = adapter_->ack(*result.lease);
-	EXPECT_TRUE(acked) << ack_error.value_or("");
-	EXPECT_FALSE(fs::exists(lease_path(envelope)));
-	EXPECT_FALSE(adapter_->lease_next("ordered", "worker", 30).leased);
+	// Without a lease, the message must not stay in processing.
+	const auto leases = temp_dir_->path_obj() / "fs/meta/leases";
+	block_folder(leases);
+	expect_not_leased();
+	EXPECT_TRUE(fs::is_empty(queue_dir / "processing"));
+	restore_folder(leases);
 }
 
 TEST_F(FileSystemAdapterTest, MessagesWithoutLeaseAreRequeuedOnOpen)

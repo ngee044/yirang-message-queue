@@ -293,6 +293,18 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 
 	auto& envelope = matched_envelope.value();
 
+	// Move to processing before the lease is touched: of two daemons on one store, the move decides which gets the message.
+	std::filesystem::path src_path(matched_file_path);
+	auto filename = src_path.filename().string();
+	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
+
+	auto [moved, move_error] = move_file(matched_file_path, processing_path);
+	if (!moved)
+	{
+		result.error = move_error;
+		return result;
+	}
+
 	// Create lease token
 	auto lease_id = generate_uuid();
 	auto now = current_time_ms();
@@ -304,7 +316,7 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	lease.consumer_id = consumer_id;
 	lease.lease_until_ms = lease_until;
 
-	// Write lease meta before the move: a second daemon that starts meanwhile requeues a message in processing without one.
+	// Write lease meta
 	LeaseMeta meta;
 	meta.consumer_id = consumer_id;
 	meta.lease_id = lease_id;
@@ -315,20 +327,9 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	auto [meta_ok, meta_error] = write_lease_meta(envelope.key, meta);
 	if (!meta_ok)
 	{
+		// Rollback: move back to inbox
+		move_file(processing_path, matched_file_path);
 		result.error = meta_error;
-		return result;
-	}
-
-	// Move to processing
-	std::filesystem::path src_path(matched_file_path);
-	auto filename = src_path.filename().string();
-	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
-
-	auto [moved, move_error] = move_file(matched_file_path, processing_path);
-	if (!moved)
-	{
-		delete_lease_meta(envelope.key);
-		result.error = move_error;
 		return result;
 	}
 

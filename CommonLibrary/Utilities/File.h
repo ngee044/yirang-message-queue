@@ -50,6 +50,6 @@ namespace Utilities
 	// Durably write content to path, failing (rather than silently truncating) if any
 	// step cannot complete — e.g. ENOSPC on a full disk. On POSIX this writes through a
 	// single fd and checks write()/fsync()/close(), so a short write surfaces as an error
-	// instead of leaving a partial file behind.
+	// instead of leaving a partial file behind. Where O_NOFOLLOW exists, a link at path is an error.
 	auto write_file_durable(const std::string& path, const std::string& content) -> std::expected<void, std::string>;
 }

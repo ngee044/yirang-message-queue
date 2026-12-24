@@ -14,6 +14,10 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <unistd.h>
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
 #endif
 
 namespace Utilities
@@ -60,7 +64,7 @@ namespace Utilities
 	auto write_file_durable(const std::string& path, const std::string& content) -> std::expected<void, std::string>
 	{
 #if defined(__unix__) || defined(__APPLE__)
-		int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
 		if (fd < 0)
 		{
 			return std::unexpected(std::format("open failed for '{}': {}", path, std::strerror(errno)));

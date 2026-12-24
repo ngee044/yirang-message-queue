@@ -152,6 +152,26 @@ TEST_F(FileTest, WriteFileDurableReportsFailureInsteadOfSilentSuccess)
 	EXPECT_FALSE(write_result.has_value()) << "a write that cannot complete must not report success";
 }
 
+TEST_F(FileTest, WriteFileDurableDoesNotFollowALink)
+{
+	const auto target = path_for("target");
+	ASSERT_TRUE(write_file_durable(target, "old").has_value());
+	// A file left by a killed process must not block the next write.
+	ASSERT_TRUE(write_file_durable(target, "keep").has_value());
+
+	for (const std::string name : { "target", "missing" })
+	{
+		const auto link = path_for("link-to-" + name);
+		std::filesystem::create_symlink(path_for(name), link);
+		EXPECT_FALSE(write_file_durable(link, "changed").has_value()) << name;
+	}
+
+	std::string content;
+	std::getline(std::ifstream(target), content);
+	EXPECT_EQ(content, "keep");
+	EXPECT_FALSE(std::filesystem::exists(path_for("missing")));
+}
+
 TEST_F(FileTest, FsyncFileReturnsFalseForMissingFileTrueForReal)
 {
 	const auto path = path_for("fsync_target.json");

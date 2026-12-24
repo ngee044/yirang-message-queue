@@ -1358,6 +1358,146 @@ TEST_F(MailboxHandlerTest, UnreadableLinksDoNotStopCleanup)
 	EXPECT_EQ(old_files, std::vector<std::string>{});
 }
 
+// ---------------------------------------------------------------------------
+// Links under responses/ must not lead the daemon to files outside the IPC folder
+// ---------------------------------------------------------------------------
+
+// TC-MBX-28: a refusal after the dispatch would run the publish and lose only its answer.
+TEST_F(MailboxHandlerTest, LinkedClientFolderIsRefusedBeforeDispatch)
+{
+	const auto outside = temp_dir_->path() + "/outside";
+	fs::create_directories(outside);
+	fs::create_directories(config_.root + "/responses");
+	fs::create_directory_symlink(outside, config_.root + "/responses/linked");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	write_request(make_request_json("req-linked-1", "linked", "publish", { { "queue", "test" }, { "message", "{}" } }));
+	// Files are taken in name order, so this answer means the linked request is finished.
+	write_request(make_request_json("req-linked-2", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-linked-2").has_value());
+
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+	EXPECT_TRUE(fs::is_empty(outside));
+	ASSERT_TRUE(fs::exists(config_.root + "/dead/req-linked-1.json"));
+	std::ifstream reason_file(config_.root + "/dead/req-linked-1.json.reason");
+	EXPECT_EQ(json::parse(reason_file)["reason"], "response folder of clientId is a link");
+}
+
+// TC-MBX-28: the folder can also become a link while the request is handled.
+TEST_F(MailboxHandlerTest, ClientFolderLinkedDuringDispatchIsNotWritten)
+{
+	const auto outside = temp_dir_->path() + "/outside";
+	fs::create_directories(outside);
+
+	handler_->register_custom_validator("add_link", [&](const std::string&)
+	{
+		fs::create_directory_symlink(outside, config_.root + "/responses/linked");
+		return true;
+	});
+	ValidationRule rule;
+	rule.field = "id";
+	rule.type = ValidationRuleType::Custom;
+	rule.custom_validator_name = "add_link";
+	MessageSchema schema;
+	schema.name = "link-schema";
+	schema.rules = { rule };
+	handler_->register_schema("test", schema);
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	write_request(make_request_json("req-linked-1", "linked", "publish", { { "queue", "test" }, { "message", R"({"id":"1"})" } }));
+	write_request(make_request_json("req-linked-2", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-linked-2").has_value());
+
+	EXPECT_EQ(mock_backend_->get_enqueue_calls().size(), 1u);
+	EXPECT_TRUE(fs::is_symlink(config_.root + "/responses/linked"));
+	EXPECT_TRUE(fs::is_empty(outside));
+}
+
+// TC-MBX-29
+TEST_F(MailboxHandlerTest, LinkedTempFileIsReplacedNotFollowed)
+{
+	const auto outside = temp_dir_->path() + "/outside.txt";
+	std::ofstream(outside) << "keep";
+	const auto response_path = config_.root + "/responses/client-1/req-temp-link.json";
+	fs::create_directories(fs::path(response_path).parent_path());
+	fs::create_symlink(outside, response_path + ".tmp");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	write_request(make_request_json("req-temp-link", "client-1", "health"));
+	auto response = wait_for_response("client-1", "req-temp-link");
+	ASSERT_TRUE(response.has_value());
+	EXPECT_TRUE((*response)["ok"].get<bool>());
+	EXPECT_FALSE(fs::is_symlink(response_path));
+
+	std::string content;
+	std::getline(std::ifstream(outside), content);
+	EXPECT_EQ(content, "keep");
+}
+
+// TC-MBX-30: operators may keep the IPC root or responses/ itself elsewhere, so those links are followed.
+TEST_F(MailboxHandlerTest, LinkedRootAndResponsesFolderStillWork)
+{
+	const auto real_root = temp_dir_->path() + "/real-ipc";
+	const auto real_responses = temp_dir_->path() + "/real-responses";
+	fs::create_directories(real_root);
+	fs::create_directories(real_responses + "/client-1");
+	fs::create_directory_symlink(real_root, config_.root);
+	fs::create_directory_symlink(real_responses, config_.root + "/responses");
+	const auto old_file = real_responses + "/client-1/old.json";
+	std::ofstream(old_file) << "{}";
+	fs::last_write_time(old_file, fs::file_time_type::clock::now() - std::chrono::hours(48));
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	for (const std::string client_id : { "client-1", "client-2" })
+	{
+		write_request(make_request_json("req-" + client_id, client_id, "health"));
+		ASSERT_TRUE(wait_for_response(client_id, "req-" + client_id).has_value()) << client_id;
+		EXPECT_TRUE(fs::exists(std::format("{}/{}/req-{}.json", real_responses, client_id, client_id)));
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fs::exists(old_file) && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	EXPECT_FALSE(fs::exists(old_file));
+}
+
+// TC-MBX-31
+TEST_F(MailboxHandlerTest, CleanupDoesNotFollowLinkedClientFolder)
+{
+	const auto outside_file = temp_dir_->path() + "/outside/old.json";
+	const auto client_file = config_.root + "/responses/client-1/old.json";
+	for (const auto& file_path : { outside_file, client_file })
+	{
+		fs::create_directories(fs::path(file_path).parent_path());
+		std::ofstream(file_path) << "{}";
+		fs::last_write_time(file_path, fs::file_time_type::clock::now() - std::chrono::hours(48));
+	}
+	fs::create_directory_symlink(temp_dir_->path() + "/outside", config_.root + "/responses/linked");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fs::exists(client_file) && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	// Folders are read in no particular order. Stopping waits for the running pass, so the link has been visited too.
+	handler_->stop();
+	EXPECT_FALSE(fs::exists(client_file));
+	EXPECT_TRUE(fs::exists(outside_file));
+}
+
 TEST_F(MailboxHandlerTest, UnreadableRequestFileGoesToDead)
 {
 	if (!fs::exists(unreadable_file))

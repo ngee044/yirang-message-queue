@@ -521,7 +521,16 @@ auto MailboxHandler::write_response_file(const std::string& client_id, const Mai
 	auto target_path = build_response_path(client_id, filename);
 
 	// A parse error quotes the rejected bytes, which may not be valid UTF-8. A throw here would end the request worker.
-	return atomic_write(target_path, response_json.dump(2, ' ', false, json::error_handler_t::replace));
+	const auto content = response_json.dump(2, ' ', false, json::error_handler_t::replace);
+
+	// The folder may have become a link since parse_request looked. A change after this check is not detected.
+	std::error_code ec;
+	if (std::filesystem::is_symlink(build_path(config_.responses_dir, client_id), ec))
+	{
+		return { false, "response folder of clientId is a link" };
+	}
+
+	return atomic_write(target_path, content);
 }
 
 auto MailboxHandler::atomic_write(const std::string& target_path, const std::string& content)
@@ -529,17 +538,19 @@ auto MailboxHandler::atomic_write(const std::string& target_path, const std::str
 {
 	auto temp_path = target_path + ".tmp";
 
+	// write_file_durable refuses a link, so one left at this name would block the response.
+	std::error_code ec;
+	std::filesystem::remove(temp_path, ec);
+
 	// Durable, fail-closed write: abort before rename if the temp cannot be fully written
 	// (e.g. ENOSPC), so a truncated response never replaces a valid one. (Defect D-02)
 	auto write_result = write_file_durable(temp_path, content);
 	if (!write_result)
 	{
-		std::error_code ec;
 		std::filesystem::remove(temp_path, ec);
 		return { false, write_result.error() };
 	}
 
-	std::error_code ec;
 	std::filesystem::rename(temp_path, target_path, ec);
 	if (ec)
 	{
@@ -680,6 +691,13 @@ auto MailboxHandler::parse_request(const std::string& json_content, const std::s
 		if (!is_safe_path_component(request.client_id))
 		{
 			return { std::nullopt, "invalid clientId" };
+		}
+
+		// Refused here, before the command runs: its answer could not be delivered afterwards.
+		std::error_code ec;
+		if (std::filesystem::is_symlink(build_path(config_.responses_dir, request.client_id), ec))
+		{
+			return { std::nullopt, "response folder of clientId is a link" };
 		}
 
 		if (!req_json.contains("command") || !req_json["command"].is_string())
@@ -1206,7 +1224,8 @@ auto MailboxHandler::cleanup_stale_responses(void) -> void
 	std::error_code ec;
 	for (std::filesystem::directory_iterator entry(response_base, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry->is_directory(ec))
+		// is_directory() follows links, and the files behind one are not responses.
+		if (entry->is_symlink(ec) || !entry->is_directory(ec))
 		{
 			continue;
 		}
@@ -1227,8 +1246,9 @@ auto MailboxHandler::cleanup_stale_responses(void) -> void
 				std::filesystem::file_time_type::clock::now() - last_write
 			).count();
 
-			// Remove responses older than 5 minutes
-			if (file_age_ms > 300000)
+			// Remove responses older than 5 minutes. The folder may have become a link since the scan read its type; a
+			// change after this check is not detected.
+			if (file_age_ms > 300000 && !std::filesystem::is_symlink(client_dir, file_ec))
 			{
 				std::filesystem::remove(file_path, file_ec);
 			}

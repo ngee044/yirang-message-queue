@@ -127,6 +127,11 @@ class Daemon:
         self.process = None
         check(code == 0, f"daemon shutdown exit code: {code}")
 
+    def kill(self):
+        self.process.kill()
+        self.process.wait(timeout=5)
+        self.process = None
+
     def cleanup(self):
         if self.process is not None and self.process.poll() is None:
             self.process.kill()
@@ -936,8 +941,113 @@ def agent_scenarios(binary_dir, backends):
     return failed
 
 
+def take(mq, queue, key):
+    """Consume the message, which was published with the name of its queue as the marker, and acknowledge it."""
+    result = mq.lease(queue, key)
+    check(result["message"]["payload"] == {"deviceId": queue}, f"payload changed: {result}")
+    mq.settle("ack", result)
+
+
+def lost_commits(mq):
+    """A power cut can take back the last commits of the database but not the file moves that belong to them."""
+    keys = {queue: mq.publish(queue, queue) for queue in ("acked", "nacked", "reprocessed")}
+    mq.settle("nack", mq.lease("reprocessed", keys["reprocessed"]), requeue=False)
+    leases = {queue: mq.lease(queue, keys[queue], visibility=2) for queue in ("acked", "nacked")}
+    database = {path: path.read_bytes() for path in (mq.root / "data").glob("test.db*")}
+    mq.settle("ack", leases["acked"])
+    mq.settle("nack", leases["nacked"], requeue=False)
+    mq.ok("reprocess", {"messageKey": keys["reprocessed"]})
+    mq.kill()
+    for path, content in database.items():
+        path.write_bytes(content)
+
+    def reprocessed():
+        check(mq.state("reprocessed", dlq=1), "the commit of the reprocess was not lost")
+        mq.ok("reprocess", {"messageKey": keys["reprocessed"]})
+        take(mq, "reprocessed", keys["reprocessed"])
+        mq.empty("reprocessed")
+
+    def acked():
+        eventually(lambda: mq.state("acked", ready=1), "end of the lease whose ACK was lost")
+        take(mq, "acked", mq.publish("acked", "acked"))
+        mq.empty("acked")
+
+    def nacked():
+        eventually(lambda: mq.state("nacked", ready=1), "end of the lease whose NACK was lost")
+        take(mq, "nacked", mq.publish("nacked", "nacked"))
+        check(mq.state("nacked", dlq=1), "message not in the DLQ")
+        mq.ok("reprocess", {"messageKey": keys["nacked"]})
+        take(mq, "nacked", keys["nacked"])
+        mq.empty("nacked")
+
+    return [reprocessed, acked, nacked, mq.stop]
+
+
+def misplaced_leases(mq):
+    """A message is moved before its lease file is written, and again before that file is deleted."""
+    keys = {queue: mq.publish(queue, queue) for queue in ("unleased", "acked")}
+    leases = {queue: mq.lease(queue, key, visibility=2) for queue, key in keys.items()}
+    unwritten, undeleted = (mq.root / "data/fs/meta/leases" / f"{key.replace(':', '_')}.json" for key in keys.values())
+    content = undeleted.read_bytes()
+    mq.settle("ack", leases["acked"])
+    mq.kill()
+    unwritten.unlink()
+    undeleted.write_bytes(content)
+
+    def unleased():
+        eventually(lambda: mq.state("unleased", ready=1), "return of the message without a lease")
+        take(mq, "unleased", keys["unleased"])
+        mq.empty("unleased")
+
+    def acked():
+        eventually(lambda: not undeleted.exists(), "removal of the lease without a message")
+        mq.empty("acked")
+
+    def log():  # The daemon writes the last part of its log when it ends.
+        check("move failed" not in (mq.root / "daemon.log").read_text(errors="replace"), "a move was tried in vain")
+
+    return [unleased, acked, mq.stop, log]
+
+
+def interrupted_moves(mq, interrupt):
+    """Kill the daemon between two writes that belong together and check each message after one restart."""
+    mq.start()
+    steps = interrupt(mq)
+    mq.start()
+    failures = []
+    for step in steps:
+        try:
+            step()
+        except (AssertionError, OSError) as error:  # The other messages are checked all the same.
+            failures.append(f"{step.__name__}: {error}")
+    check(not failures, "; ".join(failures))
+
+
+def recovery_scenarios(binary_dir, backends):
+    passed = failed = 0
+    for backend, interrupt in (("hybrid", lost_commits), ("filesystem", misplaced_leases)):
+        if backend not in backends:
+            continue
+        label = f"{backend}/IT-17/{interrupted_moves.__name__}"
+        with tempfile.TemporaryDirectory(prefix="yirangmq-recovery-") as directory:
+            mq = Daemon(binary_dir, Path(directory), backend, "poll",
+                        extra_queues=("acked", "nacked", "reprocessed", "unleased"))
+            try:
+                interrupted_moves(mq, interrupt)
+                passed += 1
+                print(f"PASS {label}", flush=True)
+            except (AssertionError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                failed += 1
+                print(f"FAIL {label}: {error}", flush=True)
+                print((mq.root / "daemon.log").read_text(errors="replace")[-8000:], flush=True)
+            finally:
+                mq.cleanup()
+    print(f"Recovery scenarios: {passed} passed, {failed} failed", flush=True)
+    return failed
+
+
 def main():
-    check(len(CASES) == 13, "IT-14 and later are reserved for agent scenarios")
+    check(len(CASES) == 13, "IT-14 and later are run separately")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("/app"))
     parser.add_argument("--backend", choices=["all", "sqlite", "filesystem", "hybrid"], default="all")
@@ -980,6 +1090,7 @@ def main():
                 finally:
                     mq.cleanup()
     print(f"Operational scenarios: {passed} passed, {failed} failed", flush=True)
+    failed += recovery_scenarios(binary_dir, backends)
     failed += agent_scenarios(binary_dir, backends)
     return 1 if failed else 0
 

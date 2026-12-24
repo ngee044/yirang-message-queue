@@ -536,7 +536,7 @@ cd build/out
 | 이벤트 | 조건 (기본값) |
 |--------|---------------|
 | `daemon.unreachable` | `health`가 2주기 연속 실패 |
-| `dlq.increased` | 큐의 DLQ 건수가 직전 주기보다 늘어남. 새로 들어온 키를 함께 기록합니다(큐당 한 주기에 50건까지 조회) |
+| `dlq.increased` | 큐의 DLQ 건수가 직전 주기보다 늘어남. 쿨다운으로 미룬 증가가 있으면 그 증가 전의 건수와 비교합니다. 새로 들어온 키를 함께 기록합니다(큐당 한 주기에 50건까지 조회) |
 | `backlog.threshold` | `ready`가 큐별 `backlogThreshold` 이상 |
 | `backlog.stalled` | `ready`가 남아 있는데 줄지 않은 채 6주기 지속 |
 | `retry.storm` | 한 주기의 `nack`이 20건 이상이거나, 큐의 `delayed`가 3주기 연속 증가 |
@@ -547,7 +547,7 @@ cd build/out
 
 알아 둘 한계:
 
-- 같은 종류·같은 큐의 이벤트는 쿨다운(`watch.cooldownSec`, 기본 600초) 동안 다시 내지 않습니다. 그 사이에 DLQ가 더 늘어도 그 증가분은 기록되지 않습니다. `dlq.increased`는 DLQ를 확인하라는 신호로 받고, 실제 건수는 `list-dlq`로 확인하십시오.
+- 같은 종류·같은 큐의 이벤트는 쿨다운(`watch.cooldownSec`, 기본 600초) 동안 다시 내지 않습니다. 그 사이에 DLQ가 더 늘면, 쿨다운이 끝난 뒤에도 늘어난 채로 있을 때 누적 증가분을 `dlq.increased` 한 건으로 알립니다. 쿨다운이 끝나기 전에 늘기 전 건수 이하로 줄거나 에이전트가 끝나면 그 증가분은 기록되지 않습니다. `dlq.increased`는 DLQ를 확인하라는 신호로 받고, 실제 건수는 `list-dlq`로 확인하십시오.
 - `health`는 성공하는데 큐 조회(`status`)만 실패하는 상태(저장소 고장 등)는 알리지 않습니다.
 - 상태를 메모리에만 두므로 다시 시작하면 그 시점을 기준으로 삼습니다. 에이전트가 꺼져 있던 동안의 변화는 이벤트가 되지 않습니다.
 - Docker runtime 이미지에는 포함되지 않습니다.
@@ -837,15 +837,15 @@ while (running)
 | 배달 의미론 | **at-least-once.** 확정 전 소비자 장애 시 재배달됩니다 |
 | 중복 확정 차단 | Lease 토큰 + consumer ID 검증. 만료·재리스된 토큰의 `ack`/`nack`/`extend_lease`는 거부됩니다 |
 | 쓰기 내구성 | 요청·응답·페이로드 모두 `임시파일 → fsync → rename → 부모 디렉터리 fsync`. 디스크가 가득 차면 rename 전에 중단하므로 부분 기록 파일이 승격되지 않습니다 |
-| 크래시 복구 | SQLite WAL + busy timeout. 재기동 후 만료 lease는 스윕이 회수하므로 `inflight`에 영구 고착되지 않습니다 |
-| 오염 입력 격리 | 파싱 불가·필수 필드 누락·기한 초과·부적합 clientId 요청은 `dead/`로 이동하며 사유가 사이드카 파일로 남습니다 |
-| 경로 탈출 차단 | `clientId`·`requestId`를 경로 성분으로 검증합니다. `../`가 섞인 값은 응답 경로를 벗어나지 못하고 격리됩니다 |
+| 크래시 복구 | SQLite WAL + busy timeout. 재기동 후 만료 lease는 스윕이 회수하므로 `inflight`에 영구 고착되지 않습니다. 메시지를 옮기던 중에 데몬이 끝났으면 다음 `consume`이나 스윕이 그 이동을 마무리합니다. FileSystem에서 lease 기록 없이 남은 메시지는 기동할 때 `inbox/`로 돌아갑니다. 다만 `dlq.enabled`가 `false`인 큐에서 재시도 한도에 도달한 메시지는 옮길 곳이 없어 `inflight`에 남습니다 |
+| 오염 입력 격리 | 파싱 불가·필수 필드 누락·기한 초과·부적합 clientId 요청은 `dead/`로 이동하며 사유가 사이드카 파일로 남습니다. `requests/`에 놓인 심볼릭 링크도 따라가 읽지 않고 격리합니다 |
+| 경로 탈출 차단 | `clientId`·`requestId`를 경로 성분으로 검증합니다. `../`가 섞인 값은 응답 경로를 벗어나지 못하고 격리됩니다. `responses/<clientId>`가 심볼릭 링크이면 그 요청을 실행하지 않고 격리합니다 |
 | 무한 재시도 차단 | `nack`이 `requeue=true`여도 큐 정책의 `retry.limit`에 도달하면 DLQ로 강제 라우팅됩니다 |
 | 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
 
 ### 운영·관측
 
-- **상태 조회**: `status`로 큐별 `ready` / `inflight` / `delayed` / `dlq` 카운트와 적용 중인 정책을 확인합니다.
+- **상태 조회**: `status`로 큐별 `ready` / `inflight` / `delayed` / `dlq` 카운트와 적용 중인 정책을 확인합니다. 저장소를 읽지 못하면 0건이 아니라 오류로 응답합니다.
 - **데몬 지표**: `metrics`로 요청 총계·성공·실패, 명령별 호출 수, 오류 분류(parse / validation / timeout / internal), 처리 시간(총합·평균·파싱·백엔드·응답 쓰기), 최대 대기 깊이를 확인합니다.
 - **헬스 체크**: `health`는 백엔드를 건드리지 않으므로 컨테이너 헬스 프로브로 안전합니다. Docker 이미지에 `HEALTHCHECK`로 등록되어 있습니다. 다만 `health`의 성공은 요청 루프가 살아 있다는 뜻일 뿐, 저장소나 설정이 정상이라는 뜻은 아닙니다. 설정 파일이 없거나 JSON이 깨져도 데몬은 오류 로그 한 줄만 남기고 기본값(등록된 큐 0개)으로 기동하므로, 배포 직후 운영 큐의 `status` 응답에 `policy`가 있는지 확인하십시오.
 - **정상 종료**: `SIGINT` / `SIGTERM`을 처리해 워커를 정지한 뒤 종료합니다.
@@ -888,7 +888,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 | `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 357개이며, 기본 빌드에서는 감시 에이전트 시험 40개(실행 파일 6개)를 더해 397개를 실행합니다. macOS에서는 읽기 오류를 만들 수 없어 그 가운데 3개를 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행하며(9건), `-DYIRANG_BUILD_AGENT=OFF` 빌드에서는 건너뜁니다.
+단위·계약 테스트는 391개이며, 기본 빌드에서는 감시 에이전트 시험 46개(실행 파일 6개)를 더해 437개를 실행합니다. macOS에서는 읽기 오류를 만들 수 없어 그 가운데 2개를 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지 확인하고(IT-17, Hybrid와 FileSystem 2건), 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

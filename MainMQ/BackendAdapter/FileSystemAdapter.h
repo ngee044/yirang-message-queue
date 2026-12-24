@@ -54,7 +54,7 @@ private:
 	auto read_file(const std::string& file_path) -> std::tuple<std::optional<std::string>, std::optional<std::string>>;
 	auto move_file(const std::string& src, const std::string& dest) -> std::tuple<bool, std::optional<std::string>>;
 	auto delete_file(const std::string& file_path) -> std::tuple<bool, std::optional<std::string>>;
-	auto list_json_files(const std::string& dir_path) -> std::vector<std::string>;
+	auto list_json_files(const std::string& dir_path) -> std::tuple<std::vector<std::string>, std::optional<std::string>>;
 
 	// Message serialization
 	auto serialize_envelope(const MessageEnvelope& envelope) -> std::string;

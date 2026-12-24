@@ -37,6 +37,30 @@ protected:
 		}
 		temp_dir_.reset();
 	}
+
+	// Puts a file in the place of a folder, which can then not be listed. Unlike missing permissions, this stops root too.
+	auto block_folder(const fs::path& folder) -> void
+	{
+		fs::rename(folder, folder.string() + ".backup");
+		std::ofstream(folder) << "not a folder";
+	}
+
+	auto restore_folder(const fs::path& folder) -> void
+	{
+		fs::remove(folder);
+		fs::rename(folder.string() + ".backup", folder);
+	}
+
+	// Stores a message that is due at once in the given folder of its queue.
+	auto store_message(const std::string& queue, const std::string& folder, int64_t expired_at_ms) -> void
+	{
+		auto envelope = make_envelope(queue);
+		envelope.expired_at_ms = expired_at_ms;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		const auto queue_dir = temp_dir_->path_obj() / "fs" / queue;
+		const auto filename = envelope.message_id + ".json";
+		fs::rename(queue_dir / "inbox" / filename, queue_dir / folder / filename);
+	}
 };
 
 // ---------------------------------------------------------------------------
@@ -684,4 +708,124 @@ TEST_F(FileSystemAdapterTest, UnreadableMessageDoesNotHoldUpOthers)
 	result = adapter_->lease_next("io_error", "worker", 30);
 	EXPECT_FALSE(result.leased);
 	EXPECT_EQ(result.error.has_value(), fs::exists(unreadable_file));
+}
+
+// TC-FS-19
+TEST_F(FileSystemAdapterTest, UnlistableQueueFoldersAreReported)
+{
+	auto [absent, absent_error] = adapter_->metrics("absent");
+	EXPECT_FALSE(absent_error.has_value()) << absent_error.value_or("");
+	EXPECT_EQ(absent.ready + absent.inflight + absent.delayed + absent.dlq, 0u);
+	EXPECT_FALSE(adapter_->lease_next("absent", "worker", 30).error.has_value());
+	EXPECT_FALSE(std::get<1>(adapter_->list_dlq_messages("absent", 10)).has_value());
+
+	// Nothing below a link to itself can be looked up, not even by root. That is not the same as being absent.
+	fs::create_symlink("loop", temp_dir_->path_obj() / "fs/loop");
+	EXPECT_TRUE(std::get<1>(adapter_->metrics("loop")).has_value());
+	EXPECT_TRUE(adapter_->lease_next("loop", "worker", 30).error.has_value());
+	EXPECT_TRUE(std::get<1>(adapter_->list_dlq_messages("loop", 10)).has_value());
+
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("blocked"))));
+	const auto dead = adapter_->lease_next("blocked", "worker", 30);
+	ASSERT_TRUE(dead.lease.has_value());
+	ASSERT_TRUE(std::get<0>(adapter_->nack(*dead.lease, "failed", false)));
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("blocked"))));
+
+	const auto queue_dir = temp_dir_->path_obj() / "fs/blocked";
+	for (const std::string name : { "inbox", "processing", "delayed", "dlq" })
+	{
+		const auto folder = queue_dir / name;
+		const auto names_folder = [&folder](const std::optional<std::string>& error)
+		{
+			return error.value_or("").find(folder.string()) != std::string::npos;
+		};
+		block_folder(folder);
+		auto [metrics, error] = adapter_->metrics("blocked");
+		EXPECT_TRUE(names_folder(error)) << name << ": " << error.value_or("no error");
+		EXPECT_EQ(metrics.ready + metrics.dlq, 0u) << name;
+		if (name == "inbox")
+		{
+			const auto result = adapter_->lease_next("blocked", "worker", 30);
+			EXPECT_FALSE(result.leased);
+			EXPECT_TRUE(names_folder(result.error)) << result.error.value_or("no error");
+		}
+		if (name == "dlq")
+		{
+			EXPECT_TRUE(names_folder(std::get<1>(adapter_->list_dlq_messages("blocked", 10))));
+		}
+		restore_folder(folder);
+	}
+
+	auto [metrics, error] = adapter_->metrics("blocked");
+	EXPECT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(metrics.ready, 1u);
+	EXPECT_EQ(metrics.dlq, 1u);
+	EXPECT_TRUE(adapter_->lease_next("blocked", "worker", 30).leased);
+}
+
+// TC-FS-20
+TEST_F(FileSystemAdapterTest, UnlistableQueueFoldersDoNotStopSweeps)
+{
+	// Queues are read in no particular order, so a sweep that stops at an error misses some of the eight healthy ones.
+	const auto root = temp_dir_->path_obj() / "fs";
+	const auto expired_at = fs_now_ms() - 1000;
+
+	// One kind of folder is blocked at a time, so that its error is not hidden by the other.
+	for (const std::string blocked : { "delayed", "inbox" })
+	{
+		const std::string other = blocked == "inbox" ? "delayed" : "inbox";
+		const auto queue_prefix = std::format("no-{}-", blocked);
+		for (int index = 0; index < 8; ++index)
+		{
+			const auto healthy = std::format("healthy-{}", index);
+			const auto unlistable = std::format("{}{}", queue_prefix, index);
+			store_message(healthy, "delayed", 0);
+			store_message(healthy, "inbox", expired_at);
+			store_message(unlistable, other, expired_at);
+			block_folder(root / unlistable / blocked);
+		}
+
+		auto [processed, process_error] = adapter_->process_delayed_messages();
+		EXPECT_EQ(processed, 8) << blocked;
+		EXPECT_EQ(process_error.value_or("").find(queue_prefix) != std::string::npos, blocked == "delayed")
+			<< process_error.value_or("no error");
+
+		// The other folder of a queue is still purged when one of them cannot be listed.
+		auto [purged, purge_error] = adapter_->purge_expired_messages();
+		EXPECT_EQ(purged, 16) << blocked;
+		EXPECT_NE(purge_error.value_or("").find(queue_prefix), std::string::npos) << purge_error.value_or("no error");
+
+		for (int index = 0; index < 8; ++index)
+		{
+			restore_folder(root / std::format("{}{}", queue_prefix, index) / blocked);
+		}
+	}
+	for (int index = 0; index < 8; ++index)
+	{
+		EXPECT_EQ(std::get<0>(adapter_->metrics(std::format("healthy-{}", index))).ready, 2u);
+	}
+}
+
+// TC-FS-20
+TEST_F(FileSystemAdapterTest, ForeignFolderIsSkippedBySweeps)
+{
+	const auto root = temp_dir_->path_obj() / "fs";
+	const auto expired_at = fs_now_ms() - 1000;
+	store_message("healthy", "delayed", 0);
+	store_message("healthy", "inbox", expired_at);
+	store_message("no-inbox", "delayed", expired_at);
+	fs::remove(root / "no-inbox/inbox");
+
+	// Like the lost+found of a mount point. Root can enter it, but finds no queue folders.
+	const auto foreign = root / "lost+found";
+	fs::create_directory(foreign);
+	fs::permissions(foreign, fs::perms::none);
+	auto [processed, process_error] = adapter_->process_delayed_messages();
+	auto [purged, purge_error] = adapter_->purge_expired_messages();
+	fs::permissions(foreign, fs::perms::owner_all);
+
+	EXPECT_FALSE(process_error.has_value()) << process_error.value_or("");
+	EXPECT_EQ(processed, 1);
+	EXPECT_FALSE(purge_error.has_value()) << purge_error.value_or("");
+	EXPECT_EQ(purged, 2);
 }

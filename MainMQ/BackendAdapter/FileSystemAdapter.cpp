@@ -191,7 +191,12 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	}
 
 	auto inbox_dir = build_queue_path(queue, fs_config_.inbox_dir);
-	auto files = list_json_files(inbox_dir);
+	auto [files, list_error] = list_json_files(inbox_dir);
+	if (list_error.has_value())
+	{
+		result.error = list_error;
+		return result;
+	}
 
 	if (files.empty())
 	{
@@ -625,10 +630,22 @@ auto FileSystemAdapter::metrics(const std::string& queue) -> std::tuple<QueueMet
 		return { m, "adapter not open" };
 	}
 
-	m.ready = list_json_files(build_queue_path(queue, fs_config_.inbox_dir)).size();
-	m.inflight = list_json_files(build_queue_path(queue, fs_config_.processing_dir)).size();
-	m.delayed = list_json_files(build_queue_path(queue, "delayed")).size();
-	m.dlq = list_json_files(build_queue_path(queue, fs_config_.dlq_dir)).size();
+	auto [ready_files, ready_error] = list_json_files(build_queue_path(queue, fs_config_.inbox_dir));
+	auto [inflight_files, inflight_error] = list_json_files(build_queue_path(queue, fs_config_.processing_dir));
+	auto [delayed_files, delayed_error] = list_json_files(build_queue_path(queue, "delayed"));
+	auto [dlq_files, dlq_error] = list_json_files(build_queue_path(queue, fs_config_.dlq_dir));
+	for (const auto& list_error : { ready_error, inflight_error, delayed_error, dlq_error })
+	{
+		if (list_error.has_value())
+		{
+			return { m, list_error };
+		}
+	}
+
+	m.ready = ready_files.size();
+	m.inflight = inflight_files.size();
+	m.delayed = delayed_files.size();
+	m.dlq = dlq_files.size();
 
 	return { m, std::nullopt };
 }
@@ -726,6 +743,7 @@ auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, st
 
 	auto now = current_time_ms();
 	int32_t processed = 0;
+	std::optional<std::string> first_error;
 
 	// Scan all queue directories for delayed messages
 	std::error_code ec;
@@ -748,7 +766,12 @@ auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, st
 			continue;
 		}
 
-		auto files = list_json_files(delayed_dir);
+		auto [files, list_error] = list_json_files(delayed_dir);
+		if (list_error.has_value() && !first_error.has_value())
+		{
+			first_error = list_error;
+		}
+
 		for (const auto& file_path : files)
 		{
 			auto [content, read_error] = read_file(file_path);
@@ -790,7 +813,7 @@ auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, st
 		}
 	}
 
-	return { processed, std::nullopt };
+	return { processed, first_error };
 }
 
 auto FileSystemAdapter::get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>>
@@ -1063,19 +1086,21 @@ auto FileSystemAdapter::delete_file(const std::string& file_path)
 	return { true, std::nullopt };
 }
 
-auto FileSystemAdapter::list_json_files(const std::string& dir_path) -> std::vector<std::string>
+auto FileSystemAdapter::list_json_files(const std::string& dir_path)
+	-> std::tuple<std::vector<std::string>, std::optional<std::string>>
 {
 	std::vector<std::string> files;
 
 	std::error_code ec;
-	if (!std::filesystem::exists(dir_path, ec))
+	if (!std::filesystem::exists(dir_path, ec) && !ec)
 	{
-		return files;
+		return { files, std::nullopt };
 	}
 
+	std::error_code status_ec;
 	for (std::filesystem::directory_iterator entry(dir_path, ec), end; entry != end; entry.increment(ec))
 	{
-		if (entry->is_regular_file(ec))
+		if (entry->is_regular_file(status_ec))
 		{
 			auto path = entry->path();
 			if (path.extension() == ".json")
@@ -1085,10 +1110,15 @@ auto FileSystemAdapter::list_json_files(const std::string& dir_path) -> std::vec
 		}
 	}
 
+	if (ec)
+	{
+		return { files, std::format("cannot list {}: {}", dir_path, ec.message()) };
+	}
+
 	// Sort by filename (oldest first)
 	std::sort(files.begin(), files.end());
 
-	return files;
+	return { files, std::nullopt };
 }
 
 auto FileSystemAdapter::serialize_envelope(const MessageEnvelope& envelope) -> std::string
@@ -1280,7 +1310,11 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 	}
 
 	auto dlq_dir = build_queue_path(queue, fs_config_.dlq_dir);
-	auto files = list_json_files(dlq_dir);
+	auto [files, list_error] = list_json_files(dlq_dir);
+	if (list_error.has_value())
+	{
+		return { dlq_list, list_error };
+	}
 
 	int32_t count = 0;
 	for (const auto& file_path : files)
@@ -1394,6 +1428,7 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 
 	auto now = current_time_ms();
 	int32_t purged = 0;
+	std::optional<std::string> first_error;
 
 	// Scan all queue directories for inbox (ready) and delayed messages
 	std::error_code ec;
@@ -1412,7 +1447,19 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 
 		// Check inbox (ready messages)
 		auto inbox_dir = build_queue_path(queue_name, fs_config_.inbox_dir);
-		auto inbox_files = list_json_files(inbox_dir);
+
+		// The daemon may not be allowed to enter a folder that is not a queue, such as lost+found.
+		if (!std::filesystem::exists(inbox_dir, ec) && ec)
+		{
+			continue;
+		}
+
+		auto [inbox_files, inbox_error] = list_json_files(inbox_dir);
+		if (inbox_error.has_value() && !first_error.has_value())
+		{
+			first_error = inbox_error;
+		}
+
 		for (const auto& file_path : inbox_files)
 		{
 			auto [content, read_error] = read_file(file_path);
@@ -1442,7 +1489,12 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 
 		// Check delayed messages
 		auto delayed_dir = build_queue_path(queue_name, "delayed");
-		auto delayed_files = list_json_files(delayed_dir);
+		auto [delayed_files, delayed_error] = list_json_files(delayed_dir);
+		if (delayed_error.has_value() && !first_error.has_value())
+		{
+			first_error = delayed_error;
+		}
+
 		for (const auto& file_path : delayed_files)
 		{
 			auto [content, read_error] = read_file(file_path);
@@ -1478,7 +1530,7 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 		}
 	}
 
-	return { purged, std::nullopt };
+	return { purged, first_error };
 }
 
 auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>>

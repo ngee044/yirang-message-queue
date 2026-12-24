@@ -1,4 +1,5 @@
 #include "ScriptedProvider.h"
+#include <format>
 #include <fstream>
 
 namespace Agent
@@ -38,7 +39,16 @@ auto load_script(const std::string& path) -> std::expected<std::vector<Json>, st
 	{
 		return std::unexpected("cannot open provider script");
 	}
-	auto script = Json::parse(input, nullptr, false);
+	Json script;
+	try
+	{
+		script = Json::parse(input, nullptr, false);
+	}
+	catch (const std::ios_base::failure& e)
+	{
+		// libstdc++ throws when a read fails, for example with EIO.
+		return std::unexpected(std::format("cannot read provider script: {}", e.what()));
+	}
 	if (!script.is_array())
 	{
 		return std::unexpected("provider script must be a JSON array of Messages API responses");

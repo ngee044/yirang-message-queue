@@ -1,15 +1,20 @@
 #include "Log.h"
 #include "Logger.h"
+#include "TestHelpers.h"
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <vector>
 
@@ -223,4 +228,87 @@ TEST(LoggerTest, InvalidUtf8IsReplacedInJson)
 
 	const auto valid = StringLog(LogTypes::Error, "한글").to_json();
 	EXPECT_NE(valid.find("한글"), std::string::npos) << valid;
+}
+
+// ============================================================
+// Logger::check_life_cycle() beside files it cannot use
+//
+// The writer removes expired logs when it starts and stops. A file system error thrown there, for
+// example on a link to itself or on a log that another program had just removed, ended the process.
+// ============================================================
+
+TEST(LoggerTest, ExpiredLogsAreRemovedBesideUnreadableLinks)
+{
+	TempDir temp("logger_test_");
+	const auto folder = temp.path_obj();
+	const auto expired_log = [&folder](int index) { return folder / std::format("expired-{}.log", index); };
+	const auto month_ago = std::filesystem::file_time_type::clock::now() - std::chrono::days(30);
+	for (int index = 0; index < 8; ++index)
+	{
+		add_unreadable_link(folder, index);
+		std::ofstream(expired_log(index)) << "expired";
+		std::filesystem::last_write_time(expired_log(index), month_ago);
+	}
+	std::ofstream(folder / "recent.log") << "recent";
+	std::ofstream(folder / "far.log") << "far";
+#ifndef _WIN32
+	// libstdc++ reads a file time through its system clock, which ends in 2262, so this time, in 2446,
+	// cannot be read there. Cut to 32 bits it is in 2038, which has not expired either.
+	const timespec far_time[2] = { {}, { static_cast<time_t>(0x3'7FFF'FFFF), 0 } };
+	ASSERT_EQ(utimensat(AT_FDCWD, (folder / "far.log").c_str(), far_time, 0), 0);
+#endif
+
+	auto& log = Logger::handle();
+	log.console_mode(LogTypes::None);
+	log.file_mode(LogTypes::None);
+	// The second folder is a link to itself.
+	for (const auto& root : { folder, folder / "loop-0.json" })
+	{
+		log.log_root(root.string());
+		log.start("life-cycle");
+		log.stop();
+	}
+
+	for (int index = 0; index < 8; ++index)
+	{
+		EXPECT_FALSE(std::filesystem::exists(expired_log(index))) << index;
+	}
+	EXPECT_TRUE(std::filesystem::exists(folder / "recent.log"));
+	EXPECT_TRUE(std::filesystem::exists(folder / "far.log"));
+}
+
+// The daemon and the clients clean up the same folder. The gap between two looks at a file is short,
+// so one round seldom hits it.
+TEST(LoggerTest, LogsRemovedMeanwhileAreSkipped)
+{
+	TempDir temp("logger_test_");
+	const auto month_ago = std::filesystem::file_time_type::clock::now() - std::chrono::days(30);
+
+	auto& log = Logger::handle();
+	log.console_mode(LogTypes::None);
+	log.file_mode(LogTypes::None);
+	log.log_root(temp.path());
+	for (int round = 0; round < 50; ++round)
+	{
+		std::vector<std::filesystem::path> logs;
+		for (int index = 0; index < 40; ++index)
+		{
+			logs.push_back(temp.path_obj() / std::format("{}.log", index));
+			std::ofstream{ logs.back() };
+			std::filesystem::last_write_time(logs.back(), month_ago);
+		}
+
+		const auto other = std::async(std::launch::async,
+			[&logs]()
+			{
+				std::error_code ec;
+				for (std::size_t index = 0; index < logs.size(); index += 2)
+				{
+					std::filesystem::remove(logs[index], ec);
+				}
+			});
+		log.start("life-cycle");
+		log.stop();
+	}
+	EXPECT_TRUE(std::filesystem::is_empty(temp.path_obj()));
 }

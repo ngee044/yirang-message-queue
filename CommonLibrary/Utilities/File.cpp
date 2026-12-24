@@ -158,17 +158,18 @@ namespace Utilities
 		file_path_ = path;
 		openmode_ = mode;
 
+		std::error_code ec;
 		std::filesystem::path target_path(file_path_);
 		if (target_path.parent_path().empty() != true)
 		{
-			std::filesystem::create_directories(target_path.parent_path());
+			std::filesystem::create_directories(target_path.parent_path(), ec);
 		}
 
 		stream_.open(file_path_, mode);
 
 		if (!stream_.is_open())
 		{
-			if (!std::filesystem::exists(file_path_))
+			if (!std::filesystem::exists(file_path_, ec) && !ec)
 			{
 				return std::unexpected(std::format("there is no file : {}", file_path_));
 			}
@@ -312,7 +313,15 @@ namespace Utilities
 
 		stream_.seekg(0, std::ios::beg);
 
-		return std::vector<uint8_t>((std::istreambuf_iterator<char>(stream_)), std::istreambuf_iterator<char>());
+		try
+		{
+			return std::vector<uint8_t>((std::istreambuf_iterator<char>(stream_)), std::istreambuf_iterator<char>());
+		}
+		catch (const std::ios_base::failure& e)
+		{
+			// libstdc++ throws when a read fails, for example with EIO.
+			return std::unexpected(std::format("cannot read file : {}: {}", file_path_, e.what()));
+		}
 	}
 
 	auto File::read_bytes(const size_t& index, const size_t& size) -> std::expected<std::vector<uint8_t>, std::string>

@@ -481,19 +481,21 @@ namespace Utilities
 			return previous_check_flag;
 		}
 
+		// This runs on the writer thread, where an exception ends the process.
+		std::error_code ec;
 		std::filesystem::path targetDir(log_root_);
-		if (std::filesystem::exists(log_root_) != true)
+		if (std::filesystem::exists(log_root_, ec) != true)
 		{
 			return previous_check_flag;
 		}
 
 		std::string extension;
 		std::chrono::system_clock::time_point file_time;
-		std::filesystem::directory_iterator iterator(targetDir), endItr;
+		std::filesystem::directory_iterator iterator(targetDir, ec), endItr;
 
-		for (; iterator != endItr; ++iterator)
+		for (; iterator != endItr; iterator.increment(ec))
 		{
-			if (std::filesystem::is_regular_file(iterator->path()) != true)
+			if (std::filesystem::is_regular_file(iterator->path(), ec) != true)
 			{
 				continue;
 			}
@@ -503,15 +505,20 @@ namespace Utilities
 				continue;
 			}
 
+			const auto last_write = std::filesystem::last_write_time(iterator->path(), ec);
+			if (ec)
+			{
+				continue;
+			}
+
 			// Use the file clock's own now(): mixing system_clock and file_clock epochs (they
 			// differ on libstdc++) made every .log look decades old and be deleted at startup. (D-08)
 			auto hours = std::chrono::duration_cast<std::chrono::hours>(
-				std::filesystem::file_time_type::clock::now()
-				- std::filesystem::last_write_time(iterator->path().string()));
+				std::filesystem::file_time_type::clock::now() - last_write);
 
 			if ((hours.count() / 24) > life_cycle_period_.load())
 			{
-				std::filesystem::remove(iterator->path());
+				std::filesystem::remove(iterator->path(), ec);
 			}
 		}
 

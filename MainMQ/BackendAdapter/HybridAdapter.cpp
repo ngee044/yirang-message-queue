@@ -1,5 +1,6 @@
 #include "HybridAdapter.h"
 
+#include "Converter.h"
 #include "File.h"
 #include "Generator.h"
 #include "Logger.h"
@@ -178,20 +179,21 @@ auto HybridAdapter::ensure_schema(void) -> std::tuple<bool, std::optional<std::s
 
 auto HybridAdapter::load_schema_sql(void) -> std::tuple<std::optional<std::string>, std::optional<std::string>>
 {
-	std::ifstream file(schema_path_);
-	if (!file.is_open())
+	File source;
+	auto open_result = source.open(schema_path_, std::ios::in | std::ios::binary);
+	if (!open_result)
 	{
-		if (!std::filesystem::exists(schema_path_))
-		{
-			return { std::nullopt, std::format("cannot open schema file: there is no file : {}", schema_path_) };
-		}
-		return { std::nullopt, std::format("cannot open schema file: {}", schema_path_) };
+		return { std::nullopt, std::format("cannot open schema file: {}", open_result.error()) };
 	}
 
-	std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-	file.close();
+	auto read_result = source.read_bytes();
+	source.close();
+	if (!read_result)
+	{
+		return { std::nullopt, read_result.error() };
+	}
 
-	return { content, std::nullopt };
+	return { Converter::to_string(read_result.value()), std::nullopt };
 }
 
 auto HybridAdapter::ensure_payload_directories(const std::string& queue) -> std::tuple<bool, std::optional<std::string>>
@@ -333,7 +335,8 @@ auto HybridAdapter::enqueue(const MessageEnvelope& message) -> std::tuple<bool, 
 	if (!commit_result)
 	{
 		db_.rollback();
-		std::filesystem::remove(payload_path);
+		std::error_code ec;
+		std::filesystem::remove(payload_path, ec);
 		return { false, commit_result.error() };
 	}
 

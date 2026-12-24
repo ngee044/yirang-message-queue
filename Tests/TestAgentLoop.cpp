@@ -421,3 +421,10 @@ TEST(AgentLoopTest, TranscriptIsAppendOnlyAndKeepsRawBlocks)
 	EXPECT_EQ(after[1], before[1]);
 	EXPECT_EQ(Json::parse(after[2])["status"], "cancelled");
 }
+
+// TC-AGT-07: a folder cannot be read as a script; on Linux the failed read throws.
+TEST(AgentLoopTest, UnreadableScriptIsReported)
+{
+	TempDir temp;
+	EXPECT_FALSE(load_script(temp.path()).has_value());
+}

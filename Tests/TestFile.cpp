@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <expected>
+#include <filesystem>
 #include <ios>
 #include <fstream>
 #include <iterator>
@@ -80,6 +81,32 @@ TEST_F(FileTest, ReadFromWriteOnlyHandleFails)
 	auto read_result = out.read_bytes();
 	EXPECT_FALSE(read_result.has_value()) << "read from an out-mode handle must be rejected";
 	out.close();
+}
+
+// The standard library throws on the failures below. An uncaught one ended the programs, so File must report them.
+
+TEST_F(FileTest, OpenReportsPathsThatCannotBeUsed)
+{
+	std::filesystem::create_symlink("loop", path_for("loop"));
+	std::ofstream(path_for("file")) << "not a folder";
+
+	for (const std::string name : { "loop", "file/folder/new.log" })
+	{
+		File out;
+		EXPECT_FALSE(out.open(path_for(name), std::ios::out).has_value()) << name;
+	}
+}
+
+TEST_F(FileTest, ReadErrorIsReported)
+{
+	if (!std::filesystem::exists(unreadable_file))
+	{
+		GTEST_SKIP() << "This system has no file that fails when it is read";
+	}
+
+	File in;
+	ASSERT_TRUE(in.open(unreadable_file.string(), std::ios::in | std::ios::binary).has_value());
+	EXPECT_FALSE(in.read_bytes().has_value());
 }
 
 // Defect D-02: write_file_durable must write exact content and, crucially, report a

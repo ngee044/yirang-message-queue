@@ -108,6 +108,25 @@ TEST_F(SQLiteAdapterTest, OpenWithTypeMismatchFails)
 	EXPECT_TRUE(err.has_value());
 }
 
+TEST_F(SQLiteAdapterTest, OpenReportsUnreadableSchema)
+{
+	// Reading a folder fails on Linux. Other systems read it as an empty schema, which must be reported as well.
+	const auto folder = temp_dir_->path_obj() / "folder.sql";
+	const auto link = temp_dir_->path_obj() / "link.sql";
+	fs::create_directory(folder);
+	fs::create_symlink(link.filename(), link);
+
+	auto config = make_sqlite_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/unreadable_schema.db";
+	for (const auto& schema : { folder, link })
+	{
+		SQLiteAdapter adapter(schema.string());
+		auto [ok, err] = adapter.open(config);
+		EXPECT_FALSE(ok) << schema;
+		EXPECT_TRUE(err.has_value()) << schema;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Enqueue and Lease tests
 // ---------------------------------------------------------------------------

@@ -186,7 +186,8 @@ auto QueueWatcher::poll(void) -> Result
 		return std::unexpected(std::format("{} under {}", unsent, config_.ipc.root));
 	}
 	// After a good start a failed write may be transient, so it counts toward daemon.unreachable instead.
-	sample.timeout = health.timeout || !unsent.empty();
+	// So does an answer that cannot be used: no queue was polled in this cycle either.
+	sample.timeout = !health.ok || !unsent.empty();
 	sample.ts = clock_();
 	if (!previous_)
 	{

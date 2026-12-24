@@ -124,8 +124,17 @@ auto send_request(
 			std::ifstream file(response_file);
 			if (file.is_open())
 			{
-				std::string content((std::istreambuf_iterator<char>(file)),
-					std::istreambuf_iterator<char>());
+				std::string content;
+				try
+				{
+					content.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+				}
+				catch (const std::ios_base::failure& e)
+				{
+					// libstdc++ throws when a read fails, for example with EIO.
+					std::filesystem::remove(response_file, ec);
+					return std::unexpected(std::format("cannot read response: {}", e.what()));
+				}
 				file.close();
 
 				// Delete response file after reading

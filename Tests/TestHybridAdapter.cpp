@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <thread>
 #include <chrono>
 
@@ -144,6 +145,25 @@ TEST_F(HybridAdapterTest, OpenClose)
 	EXPECT_TRUE(ok) << "Failed to re-open after close: " << err.value_or("unknown");
 }
 
+TEST_F(HybridAdapterTest, OpenReportsUnreadableSchema)
+{
+	// Reading a folder fails on Linux. Other systems read it as an empty schema, which cannot set up a new database.
+	const auto folder = temp_dir_->path_obj() / "folder.sql";
+	const auto link = temp_dir_->path_obj() / "link.sql";
+	fs::create_directory(folder);
+	fs::create_symlink(link.filename(), link);
+
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/unreadable_schema.db";
+	for (const auto& schema : { folder, link })
+	{
+		HybridAdapter adapter(schema.string());
+		auto [ok, err] = adapter.open(config);
+		EXPECT_FALSE(ok) << schema;
+		EXPECT_TRUE(err.has_value()) << schema;
+	}
+}
+
 // ---------------------------------------------------------------------------
 // TypeMismatch: open with wrong BackendType
 // Note: HybridAdapter does not check config.type, so open succeeds regardless.
@@ -167,6 +187,45 @@ TEST_F(HybridAdapterTest, TypeMismatch)
 	EXPECT_TRUE(ok) << "HybridAdapter does not reject mismatched config.type";
 
 	other_adapter.close();
+}
+
+// ---------------------------------------------------------------------------
+// EnqueueReportsFailedCommit: neither the commit nor the clean-up after it succeeds
+// ---------------------------------------------------------------------------
+TEST_F(HybridAdapterTest, EnqueueReportsFailedCommit)
+{
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/locked.db";
+	config.sqlite.journal_mode = "DELETE";
+	config.sqlite.busy_timeout_ms = 1000;
+	HybridAdapter adapter(schema_path_);
+	ASSERT_TRUE(std::get<0>(adapter.open(config)));
+
+	// The commit waits for this reader until the busy timeout. Meanwhile the payload becomes a folder that is not empty.
+	DataBase::SQLite reader;
+	ASSERT_TRUE(reader.open(config.sqlite.db_path));
+	ASSERT_TRUE(reader.execute("BEGIN; SELECT COUNT(*) FROM kv;"));
+	const auto envelope = make_envelope("locked");
+	const auto payload = fs::path(active_dir(envelope.queue)) / (envelope.message_id + ".json");
+	const auto helper = std::async(std::launch::async, [&payload]()
+	{
+		std::error_code ec;
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!fs::remove(payload, ec) && std::chrono::steady_clock::now() < deadline)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		fs::create_directories(payload / "kept", ec);
+	});
+
+	auto [ok, err] = adapter.enqueue(envelope);
+	helper.wait();
+	EXPECT_FALSE(ok);
+	EXPECT_TRUE(err.has_value());
+
+	ASSERT_TRUE(reader.execute("COMMIT;"));
+	auto [next_ok, next_err] = adapter.enqueue(make_envelope("locked"));
+	EXPECT_TRUE(next_ok) << next_err.value_or("");
 }
 
 // ---------------------------------------------------------------------------

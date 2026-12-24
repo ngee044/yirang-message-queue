@@ -5,6 +5,7 @@
 #include <deque>
 #include <fstream>
 #include <future>
+#include <thread>
 
 using namespace Agent;
 
@@ -212,6 +213,35 @@ TEST(AgentWatcherTest, RequestThatIsNotUtf8CountsAsUnsent)
 	EXPECT_TRUE(std::filesystem::is_empty(temp.path_obj()));
 }
 
+// TC-AGT-17: an answer that cannot be read is damaged, not missing. It ended the program on Linux.
+TEST(AgentWatcherTest, UnreadableResponseIsNotATimeout)
+{
+	TempDir temp;
+	const auto requests = temp.path_obj() / "requests";
+	std::filesystem::create_directory(requests);
+	std::jthread daemon(
+		[&](std::stop_token stop)
+		{
+			while (!stop.stop_requested())
+			{
+				for (const auto& entry : std::filesystem::directory_iterator(requests))
+				{
+					if (entry.path().extension() == ".json")
+					{
+						std::filesystem::create_directory(temp.path_obj() / "responses" / "agent" / entry.path().filename());
+						return;
+					}
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		});
+	MailboxMqClient client({temp.path(), "requests", "responses", 5000}, "agent");
+	const auto reply = client.call("health", Json::object());
+	EXPECT_EQ(reply.error_code, "INVALID_RESPONSE") << reply.error_message;
+	EXPECT_EQ(client.counters()["health"].sent, 1);
+	EXPECT_EQ(client.counters()["health"].timeouts, 0);
+}
+
 // TC-AGT-17: the first cycle fails on any request it cannot write; a later cycle only counts it.
 TEST(AgentWatcherTest, WriteFailureInsideCycle)
 {
@@ -240,20 +270,23 @@ TEST(AgentWatcherTest, WriteFailureInsideCycle)
 	}
 }
 
-// TC-AGT-17: once started, a failed request write counts like a missed reply.
-TEST(AgentWatcherTest, WriteFailureAfterStartKeepsWatching)
+// TC-AGT-17: once started, a failed request write or an answer that cannot be used counts like a missed reply.
+TEST(AgentWatcherTest, FailureAfterStartKeepsWatching)
 {
-	Fixture f;
-	CycleClient client;
-	client.failure = "TRANSPORT";
-	client.cycles = {0, std::nullopt, 1, std::nullopt, std::nullopt};
-	f.config.max_cycles = 5;
-	QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [] { return int64_t{0}; });
-	f.run(watcher);
-	EXPECT_FALSE(watcher.failed());
-	ASSERT_EQ(f.sink.events.size(), 2u);
-	EXPECT_EQ(f.sink.events[0]["kind"], "dlq.increased");
-	EXPECT_EQ(f.sink.events[1]["kind"], "daemon.unreachable");
+	for (const std::string failure : {"TRANSPORT", "INVALID_RESPONSE"})
+	{
+		Fixture f;
+		CycleClient client;
+		client.failure = failure;
+		client.cycles = {0, std::nullopt, 1, std::nullopt, std::nullopt};
+		f.config.max_cycles = 5;
+		QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [] { return int64_t{0}; });
+		f.run(watcher);
+		EXPECT_FALSE(watcher.failed()) << failure;
+		ASSERT_EQ(f.sink.events.size(), 2u) << failure;
+		EXPECT_EQ(f.sink.events[0]["kind"], "dlq.increased");
+		EXPECT_EQ(f.sink.events[1]["kind"], "daemon.unreachable");
+	}
 }
 
 // TC-AGT-18

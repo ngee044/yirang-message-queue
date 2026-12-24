@@ -77,6 +77,17 @@ class Daemon:
             config["queues"].append({"name": name, "policy": queue_policy, "messageSchema": schema})
         (root / "main_mq_configuration.json").write_text(json.dumps(config))
         (root / "ipc/requests").mkdir(parents=True)
+        # No program may end because of a file it cannot read or delete: the CLIs start with their
+        # defaults, and whoever cleans up the logs leaves this expired one alone. In event mode the
+        # CLIs have no configuration file at all, and the folder of the logs cannot even be listed.
+        for name in ("publisher", "consumer") if mode == "poll" else ():
+            (root / f"{name}_configuration.json").symlink_to(f"{name}_configuration.json")
+            (root / f"{name}.json").mkdir()
+        logs = root / "logs"
+        logs.mkdir()
+        (logs / "expired.log").touch()
+        os.utime(logs / "expired.log", (0, 0))
+        logs.chmod(0o555 if mode == "poll" else 0)
 
     def start(self):
         check(self.process is None, "daemon already owned")
@@ -114,6 +125,7 @@ class Daemon:
             self.process.kill()
             self.process.wait(timeout=5)
         self.log.close()
+        (self.root / "logs").chmod(0o755)
 
     def submit(self, content, request_id):
         path = self.root / "ipc/requests" / f"{request_id}.json"
@@ -405,6 +417,31 @@ def client_timeout(mq):
     mq.stop()
     mq.cli("yirangmq-cli-publisher", "health", success=False)
     check(not list((mq.root / "ipc/requests").glob("*.json")), "timed-out client left request behind")
+    # A folder in place of the response: reading it fails on Linux and yields nothing on macOS.
+    def answer():
+        request = eventually(lambda: next((mq.root / "ipc/requests").glob("*.json"), None), "client request", timeout=3)
+        response = mq.root / "ipc/responses" / json.loads(request.read_text())["clientId"] / request.name
+        request.unlink()
+        response.mkdir()
+        return response
+
+    with ThreadPoolExecutor(1) as pool:
+        answered = pool.submit(answer)
+        output = mq.cli("yirangmq-cli-publisher", "health", success=False)
+    response = answered.result()
+    check("timeout" not in output, f"client did not notice the unreadable response: {output}")
+    check(not response.exists(), "client left the unreadable response behind")
+    # A configuration that cannot be read leaves the daemon with its defaults.
+    config = mq.root / "main_mq_configuration.json"
+    kept = config.rename(config.with_suffix(".kept"))
+    for target in (config.name, UNREADABLE):
+        config.symlink_to(target)
+        mq.start()
+        # The daemon may answer just before it handles SIGTERM, so do not stop it at once.
+        mq.cli("yirangmq-cli-publisher", "health")
+        mq.stop()
+        config.unlink()
+    kept.replace(config)
     mq.start()
     mq.cli("yirangmq-cli-publisher", "health")
 

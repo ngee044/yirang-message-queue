@@ -814,8 +814,8 @@ while (running)
 
 ```bash
 ./test.sh                     # 전체 3단계
-./test.sh --unit              # 단위만 (12개 실행 파일, 목록은 --list로 확인)
-./test.sh --integration       # 데몬 + CLI 종단 시나리오만
+./test.sh --unit              # 단위만 (기본 18개 실행 파일, 에이전트를 빼면 12개, 목록은 --list로 확인)
+./test.sh --integration       # 데몬 + CLI 종단 시나리오와 에이전트 시나리오만
 ./test.sh --demo              # 시연 장면만
 ./test.sh --list              # ctest 테스트 이름 열거
 ./test.sh --no-build          # 이미지 재빌드 없이 반복 실행
@@ -841,8 +841,9 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestConfigurations` | 설정 로딩과 검증·폴백 |
 | `TestFile` / `TestLogger` / `TestConverter` | 공용 유틸리티 |
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
+| `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, LLM 실행 루프, 제공자 연동, MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 357개이며, 기본 빌드에서는 감시 에이전트 시험 39개(실행 파일 6개)를 더해 396개를 실행합니다. macOS에서는 읽기 오류를 만들 수 없어 그 가운데 3개를 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다.
+단위·계약 테스트는 357개이며, 기본 빌드에서는 감시 에이전트 시험 40개(실행 파일 6개)를 더해 397개를 실행합니다. macOS에서는 읽기 오류를 만들 수 없어 그 가운데 3개를 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행하며(9건), `-DYIRANG_BUILD_AGENT=OFF` 빌드에서는 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

@@ -83,6 +83,22 @@ TEST(AgentToolsTest, LimitsAndFailures)
 	EXPECT_EQ(tool->execute({{"queue", "q"}})["content"]["retryable"], true);
 }
 
+// A parse error quotes the rejected bytes, so its message can hold part of a character.
+// TC-AGT-19
+TEST(AgentToolsTest, InvalidUtf8InErrorMessageIsReplaced)
+{
+	FakeClient client;
+	ToolRegistry registry;
+	ASSERT_TRUE(register_mq_tools(registry, client, false));
+	client.response = {false, false, nullptr, "INVALID_RESPONSE", "response parse error: \xed"};
+	Json result;
+	ASSERT_NO_THROW(result = registry.find("mq_health")->execute(Json::object()));
+	EXPECT_EQ(result["is_error"], true);
+	EXPECT_EQ(result["content"]["code"], "INVALID_RESPONSE");
+	EXPECT_EQ(result["content"]["message"], "response parse error: \ufffd");
+	EXPECT_NO_THROW(result.dump());
+}
+
 // TC-AGT-06
 TEST(AgentToolsTest, ApprovalPolicy)
 {

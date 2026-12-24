@@ -58,7 +58,9 @@ auto add_queues(RuleSettings& rules, const Json& config, bool registered) -> voi
 	for (const auto& queue : queues)
 	{
 		const auto name = queue.is_object() ? queue.value("name", Json()) : Json();
-		if (!name.is_string() || !valid_name(name.get<std::string>(), 256))
+		// The daemon registers no name with a '.', although requests may carry one.
+		if (!name.is_string() || !valid_name(name.get<std::string>(), 256) ||
+			(registered && name.get<std::string>().contains('.')))
 		{
 			if (registered)
 			{

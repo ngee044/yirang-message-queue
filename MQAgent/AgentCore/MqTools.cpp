@@ -57,7 +57,9 @@ auto limited(Json result) -> Json
 
 auto failure(const std::string& code, const std::string& message, bool retryable = false) -> Json
 {
-	return limited(tool_error(code, message, retryable));
+	// A parse error quotes the rejected bytes, and every later dump() of the result would throw on invalid UTF-8.
+	const auto text = Json(message).dump(-1, ' ', false, Json::error_handler_t::replace);
+	return limited(tool_error(code, Json::parse(text).get<std::string>(), retryable));
 }
 
 constexpr int max_limit = 50;

@@ -186,8 +186,9 @@ auto make_provider(const AgentConfigurations& config) -> std::expected<std::uniq
 		}
 		return std::make_unique<ScriptedProvider>(std::move(*script));
 	}
-	return std::unexpected("anthropic provider needs the HTTP transport build (WP-3); use --no-llm or "
-						   "provider.type=scripted");
+	return std::unexpected(
+		std::format("anthropic provider needs the HTTP transport build; use {}provider.type=scripted",
+					config.command == Command::Watch ? "--no-llm or " : ""));
 }
 
 auto watch(const AgentConfigurations& config) -> Result

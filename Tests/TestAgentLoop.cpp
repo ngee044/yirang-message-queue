@@ -1,12 +1,15 @@
 #include "EventConsumer.h"
+#include "Logger.h"
 #include "MqTools.h"
 #include "ScriptedProvider.h"
 #include "TempDir.h"
 #include <gtest/gtest.h>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 
 using namespace Agent;
+using namespace Utilities;
 
 namespace
 {
@@ -327,16 +330,41 @@ TEST(AgentLoopTest, CancelDuringApprovalIsNotAToolFailure)
 	ToolRegistry tools;
 	ASSERT_TRUE(register_mq_tools(tools, client, true));
 	Transcript transcript;
-	ASSERT_TRUE(transcript.open(temp.path(), "session"));
+	// The logger still holds records of earlier tests; a session of its own tells this run apart.
+	ASSERT_TRUE(transcript.open(temp.path(), "approval"));
 	std::stop_source stop;
 	CancellingApprover approver(stop);
 	ScriptedProvider provider({reply({tool_use("t1", "mq_reprocess_dlq", {{"message_key", "k"}})}, "tool_use")});
-	// A single turn: no later turn re-checks the token, so run_tools itself must report the cancel.
 	AgentLoop loop(provider, tools, approver, transcript, {"system", 1, false});
+	std::mutex mutex;
+	std::string logs;
+	auto& log = Logger::handle();
+	log.console_mode(LogTypes::None);
+	log.file_mode(LogTypes::None);
+	// start() and stop() delete old .log files in the log folder, by default the one the test was started from.
+	log.log_root(temp.path());
+	log.database_mode(true);
+	log.set_notification_for_database(
+		[&](const std::string&, const std::vector<std::string>& messages) -> bool
+		{
+			std::lock_guard lock(mutex);
+			for (const auto& message : messages)
+			{
+				logs += message + "\n";
+			}
+			return true;
+		});
+	log.start("approval");
 	auto outcome = loop.run(Json::array({text("reprocess")}), "ask", stop.get_token());
+	log.stop();
+	log.set_notification_for_database(nullptr);
+	log.database_mode(false);
 	ASSERT_TRUE(outcome);
 	EXPECT_EQ(outcome->status, "cancelled");
 	EXPECT_TRUE(client.commands.empty());
+	// The run ends as cancelled either way; only the log shows whether the call was recorded as a failed one.
+	EXPECT_NE(logs.find("agent.request.end request_id=" + outcome->request_id), std::string::npos);
+	EXPECT_EQ(logs.find("agent.tool.call request_id=" + outcome->request_id), std::string::npos);
 }
 
 // TC-AGT-10

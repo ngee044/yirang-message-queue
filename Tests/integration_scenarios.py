@@ -634,7 +634,7 @@ def watch_no_llm(binary_dir, mq):
     # Like the daemon, the agent leaves out only the broken entries of the daemon configuration.
     daemon_config = root / "main_mq_configuration.json"
     config = json.loads(daemon_config.read_text())
-    config["queues"][:0] = [{"name": "line 1"}, {"name": 7}, {}, "text"]
+    config["queues"][:0] = [{"name": "line 1"}, {"name": "a.b"}, {"name": 7}, {}, "text"]
     daemon_config.write_text(json.dumps(config))
     write_agent_config(root, {"daemonConfigPath": str(daemon_config)})
     bounded = root / "bounded"
@@ -644,7 +644,7 @@ def watch_no_llm(binary_dir, mq):
     rows = read_rows(bounded, "report")
     check(len(rows) == 1 and not rows[0]["daemonReachable"], "bad bounded baseline")
     names = [queue["name"] for queue in rows[0]["queues"]]
-    check("background" in names and "line 1" not in names, f"wrong daemon queues: {names}")
+    check("background" in names and "line 1" not in names and "a.b" not in names, f"wrong daemon queues: {names}")
 
     # A bounded run waits for its last batch, but not for one that cannot be written.
     write_agent_config(root, {"daemonConfigPath": "", "watch": {"pollIntervalMs": 1000, "unreachableCount": 1}})
@@ -674,8 +674,9 @@ def watch_scripted(binary_dir, mq):
     mq.start()
     asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
     check(asked.returncode == 0 and "IT-15 diagnosis" in asked.stdout, f"ask failed: {asked.stdout}{asked.stderr}")
-    row = next(row for row in read_rows(root, "report") if row["type"] == "ask")
-    check(row["status"] == "completed" and row["turns"] == 2, "bad ask row")
+    rows = [row for row in read_rows(root, "report") if row["type"] == "ask"]
+    check(rows, "ask row missing")
+    check(rows[0]["status"] == "completed" and rows[0]["turns"] == 2, "bad ask row")
 
     def scenario(find_row):
         key, event = trigger_dlq(mq, find_row)
@@ -736,6 +737,14 @@ def watch_scripted(binary_dir, mq):
     script.write_text("[]")
     asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
     check(asked.returncode == 1 and "script_exhausted" in asked.stderr, "ask without a diagnosis must fail")
+
+    # The way out of a missing HTTP transport has to be one that the command accepts.
+    write_agent_config(root, {"provider": {"type": "anthropic"}})
+    for args, rules_offered in ((["ask", "q"], False), (["watch"], True)):
+        done = subprocess.run([agent, *args], cwd=root, capture_output=True, text=True, timeout=10)
+        output = done.stdout + done.stderr
+        check(done.returncode == 1 and "provider.type=scripted" in output
+              and ("--no-llm" in output) == rules_offered, f"wrong advice from {args[0]}: {output}")
 
 
 def answer_prompt(root, agent, answer):

@@ -1490,7 +1490,12 @@ TEST_F(FileSystemAdapterTest, BatchReportsProblemsBesideItsLeases)
 	EXPECT_TRUE(move_error.value_or("no error").starts_with("move failed: ")) << move_error.value_or("no error");
 	fs::remove_all(blocker);
 
-	EXPECT_EQ(lease_batch(10), (std::pair{ std::vector{ ids[3], ids[4] }, std::optional<std::string>("invalid stored envelope") }));
+	// It does not matter either if there are just enough, only if a message is lacking.
+	EXPECT_EQ(lease_batch(2), (std::pair{ std::vector{ ids[3], ids[4] }, std::optional<std::string>() }));
+	const auto last = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(last)));
+	EXPECT_EQ(lease_batch(2), (std::pair{ std::vector{ last.message_id }, std::optional<std::string>("invalid stored envelope") }));
+	EXPECT_EQ(lease_batch(1), (std::pair{ std::vector<std::string>(), std::optional<std::string>("invalid stored envelope") }));
 }
 
 // TC-FS-37: a message with the same ID may be in the folder that cannot be reached.

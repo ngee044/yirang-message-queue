@@ -338,6 +338,8 @@ namespace Utilities
 			return;
 		}
 
+		// After a write has failed, as on a full disk, the stream drops everything until its error is cleared.
+		std::cout.clear();
 		for (const auto& msg : messages)
 		{
 			std::cout << msg;

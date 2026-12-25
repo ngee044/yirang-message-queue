@@ -313,6 +313,27 @@ TEST(LoggerTest, LogsRemovedMeanwhileAreSkipped)
 	EXPECT_TRUE(std::filesystem::is_empty(temp.path_obj()));
 }
 
+// The disk of a redirected console may be full for a while.
+TEST(LoggerTest, ConsoleRecoversFromAFailedWrite)
+{
+	TempDir temp("logger_test_");
+	auto& log = Logger::handle();
+	log.log_root(temp.path());
+	log.console_mode(LogTypes::Information);
+	log.file_mode(LogTypes::None);
+
+	testing::internal::CaptureStdout();
+	std::cout.setstate(std::ios::badbit);
+	log.start("console");
+	log.write(LogTypes::Information, "written after the failure");
+	log.stop();
+	std::cout.clear();
+	const auto output = testing::internal::GetCapturedStdout();
+	log.console_mode(LogTypes::None);
+
+	EXPECT_NE(output.find("written after the failure"), std::string::npos) << output;
+}
+
 TEST(LoggerTest, EmptyLogRootNeedsNoWorkingFolder)
 {
 	const auto kept = std::filesystem::current_path();

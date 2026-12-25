@@ -18,8 +18,8 @@ services:
       - yirangmq-logs:/app/logs
       # IPC directory (for inter-container communication)
       - yirangmq-ipc:/app/ipc
-      # The daemon reads no environment variables, only /app/main_mq_configuration.json. To change the settings, mount a
-      # file over it. Keep "useFolderWatcher": false in it as in the image, because volumes do not report file events.
+      # The daemon reads /app/main_mq_configuration.json and its command line, but no environment variables. To change the
+      # file, mount another one over it. Keep "useFolderWatcher": false as in the image: volumes do not report file events.
       # - ./main_mq_configuration.json:/app/main_mq_configuration.json:ro
 
     # Health check

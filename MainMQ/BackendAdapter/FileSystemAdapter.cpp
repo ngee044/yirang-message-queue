@@ -33,7 +33,8 @@ namespace
 			hash = (hash ^ byte) * 0x100000001b3;
 		}
 
-		// Other names start with msg_ or policy_. The end holds the message ID and ".json", which the scans look for.
+		// Other names start with msg_ or policy_. The scans look for ".json" at the end. The 25 bytes before it are "_" and the
+		// message ID of a lease or a delayed message, by which people can find the file.
 		return std::format("long_{:016x}{}", hash, name.substr(name.size() - 30));
 	}
 }

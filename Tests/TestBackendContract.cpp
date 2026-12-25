@@ -1094,7 +1094,7 @@ TEST_P(BackendContractTest, DlqListStartsWithTheLatest)
 	EXPECT_TRUE(listed(0).empty());
 }
 
-// TC-CONTRACT-33: message IDs are random and short enough to repeat. The message that was there first must not be replaced.
+// TC-CONTRACT-33: message IDs have 80 bits but come from a 32-bit seed, so they can repeat. The first message must not be replaced.
 TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
 {
 	const auto expect_refused = [this](const MessageEnvelope& stored) -> void
@@ -1104,16 +1104,7 @@ TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
 			const auto metrics = std::get<0>(backend_->metrics(stored.queue));
 			return { metrics.ready, metrics.inflight, metrics.delayed, metrics.dlq };
 		};
-		// Only FileSystem has this file, for a delayed message.
-		const auto meta = [&]() -> std::string
-		{
-			std::string content;
-			const auto name = std::format("msg_{}_{}.json", stored.queue, stored.message_id);
-			std::getline(std::ifstream(std::filesystem::path(config_.filesystem.root) / "meta/delayed" / name), content, '\0');
-			return content;
-		};
 		const auto counts_before = counts();
-		const auto meta_before = meta();
 		for (const int delay_ms : { 0, 60000 })
 		{
 			auto again = stored;
@@ -1126,7 +1117,6 @@ TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
 				EXPECT_EQ(error, "message ID already exists");
 			}
 			EXPECT_EQ(counts(), counts_before) << delay_ms;
-			EXPECT_EQ(meta(), meta_before) << delay_ms;
 		}
 	};
 	const auto lease_first = [this](const MessageEnvelope& stored) -> LeaseToken

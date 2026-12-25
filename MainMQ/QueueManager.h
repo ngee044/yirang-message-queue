@@ -32,7 +32,7 @@ public:
 
 	auto register_queue(const std::string& queue_name, const QueuePolicy& policy) -> void;
 	auto get_policy(const std::string& queue_name) -> std::optional<QueuePolicy>;
-	// For the messages of a queue that is not registered
+	// Only retry and dlq.enabled apply to a queue that is not registered. Its visibility timeout is that of MailboxConfig.
 	auto default_policy(void) const -> const QueuePolicy&;
 
 protected:

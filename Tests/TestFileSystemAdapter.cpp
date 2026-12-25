@@ -1344,9 +1344,20 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	const auto folder = file.parent_path();
 	fs::rename(folder, folder.string() + ".backup");
 	expect_error("missing folder");
+	const auto other = make_envelope(envelope.queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(other)));
+	ASSERT_TRUE(adapter_->lease_next(other.queue, "worker", 30).leased);
+	ASSERT_TRUE(fs::is_directory(folder));
+	expect_error("folder created again by another lease");
+	fs::remove_all(folder);
 	fs::rename(folder.string() + ".backup", folder);
 
 	fs::rename(file, file.string() + ".backup");
+	expect_error("missing file");
+	const auto processing = temp_dir_->path_obj() / "fs" / envelope.queue / "processing";
+	fs::rename(processing, processing.string() + ".backup");
+	expect_error("missing file and processing folder");
+	fs::rename(processing.string() + ".backup", processing);
 	fs::create_symlink(file.filename(), file);
 	expect_error("link to itself");
 	fs::remove(file);

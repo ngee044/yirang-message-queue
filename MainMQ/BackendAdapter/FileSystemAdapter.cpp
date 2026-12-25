@@ -1365,8 +1365,12 @@ auto FileSystemAdapter::read_held_lease_meta(const LeaseToken& lease)
 	auto [meta, read_error] = read_lease_meta(lease.message_key);
 	if (!meta.has_value())
 	{
-		// The file is deleted when a message is settled. One that cannot be read does not tell who holds the lease.
-		if (is_message_file_missing(build_lease_path(lease.message_key)))
+		// The file is deleted once the message has left processing. If the message is still there, or that cannot be checked,
+		// the record was lost and the lease may be valid. That the lease folder exists proves nothing: the next lease
+		// creates it again.
+		const auto message_id = lease.message_key.substr(lease.message_key.rfind(':') + 1);
+		const auto processing_path = build_queue_path(extract_queue_from_key(lease.message_key), fs_config_.processing_dir, std::format("{}.json", message_id));
+		if (is_message_file_missing(build_lease_path(lease.message_key)) && is_message_file_missing(processing_path))
 		{
 			return { std::nullopt, lease_not_held };
 		}

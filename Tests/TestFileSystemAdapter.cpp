@@ -1539,3 +1539,54 @@ TEST_F(FileSystemAdapterTest, MessageInInboxWaitsUntilItIsDue)
 	std::ofstream(path) << stored.dump();
 	EXPECT_TRUE(adapter_->lease_next(envelope.queue, "worker", 30).leased);
 }
+
+// TC-FS-39: a short list must not read the whole DLQ, but has to be the same as if it had.
+TEST_F(FileSystemAdapterTest, DlqListReadsOnlyTheLatestFiles)
+{
+	const auto dlq_file = [this](const std::string& id) -> fs::path { return temp_dir_->path_obj() / "fs/dead/dlq" / (id + ".json"); };
+	const auto listed = [this](int32_t limit) -> std::string
+	{
+		const auto [messages, error] = adapter_->list_dlq_messages("dead", limit);
+		EXPECT_EQ(error, std::nullopt);
+		std::string ids;
+		for (const auto& message : messages)
+		{
+			ids += message.message_key.substr(message.message_key.rfind(':') + 1);
+		}
+		return ids;
+	};
+
+	// The names are in another order than the times.
+	for (const std::string id : { "b", "d", "a", "c" })
+	{
+		auto envelope = make_envelope("dead");
+		envelope.message_id = id;
+		envelope.key = "msg:dead:" + id;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		ASSERT_TRUE(std::get<0>(adapter_->nack(adapter_->lease_next("dead", "worker", 30).lease.value_or(LeaseToken{}), "failed", false)));
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+
+	// Some file systems cannot tell the times of these files apart.
+	const auto now = fs::file_time_type::clock::now();
+	for (const std::string id : { "a", "b", "c", "d" })
+	{
+		fs::last_write_time(dlq_file(id), now);
+	}
+	EXPECT_EQ(listed(1), "c");
+	EXPECT_EQ(listed(3), "cad");
+
+	// A damaged file does not take the place of a message.
+	std::ofstream(dlq_file("c")) << "{";
+	fs::last_write_time(dlq_file("d"), now - std::chrono::seconds(10));
+	fs::last_write_time(dlq_file("b"), now - std::chrono::seconds(20));
+	EXPECT_EQ(listed(2), "ad");
+
+	// This entry would be the first one if its file, the oldest, were read.
+	auto stored = nlohmann::json::parse(std::ifstream(dlq_file("b")));
+	stored["dlqAt"] = stored.at("dlqAt").get<int64_t>() + 60000;
+	std::ofstream(dlq_file("b")) << stored.dump();
+	fs::last_write_time(dlq_file("b"), now - std::chrono::seconds(20));
+	EXPECT_EQ(listed(2), "ad");
+	EXPECT_EQ(listed(-1), "bad");
+}

@@ -1597,8 +1597,26 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 		return { dlq_list, list_error };
 	}
 
+	// A message is written just before it is moved here, so the files changed last are the latest entries. Reading only as
+	// many as needed keeps a large DLQ from holding up other requests. A time that cannot be read is the earliest possible one.
+	std::vector<std::pair<std::filesystem::file_time_type, std::string>> latest_files;
 	for (const auto& file_path : files)
 	{
+		std::error_code ec;
+		latest_files.emplace_back(std::filesystem::last_write_time(file_path, ec), file_path);
+	}
+	std::sort(latest_files.rbegin(), latest_files.rend());
+
+	for (size_t i = 0; i < latest_files.size(); ++i)
+	{
+		// Some file systems keep the time only to two seconds, so any of the files with the same time can be the latest.
+		const auto& [changed_at, file_path] = latest_files[i];
+		const bool enough = limit >= 0 && dlq_list.size() >= static_cast<size_t>(limit);
+		if (enough && (i == 0 || changed_at != latest_files[i - 1].first))
+		{
+			break;
+		}
+
 		auto [content, read_error] = read_file(file_path);
 		if (!content.has_value())
 		{

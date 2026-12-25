@@ -1035,6 +1035,41 @@ TEST_P(BackendContractTest, RequeuedMessageGoesBehindWaitingOnes)
 	}
 }
 
+// TC-CONTRACT-32: whoever asks for a few entries, such as the agent, wants to see the latest ones.
+TEST_P(BackendContractTest, DlqListStartsWithTheLatest)
+{
+	std::vector<LeaseToken> leases;
+	for (int i = 0; i < 5; ++i)
+	{
+		leases.push_back(enqueue_and_lease(make_envelope("contract-q"), 30));
+	}
+
+	// Another order than that of the message IDs
+	std::vector<std::string> latest_first;
+	for (const int index : { 2, 0, 4, 1, 3 })
+	{
+		ASSERT_TRUE(std::get<0>(backend_->nack(leases[index], "failed", false)));
+		latest_first.insert(latest_first.begin(), leases[index].message_key);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+
+	const auto listed = [this](int32_t limit) -> std::vector<std::string>
+	{
+		const auto [messages, error] = backend_->list_dlq_messages("contract-q", limit);
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		std::vector<std::string> keys;
+		for (const auto& message : messages)
+		{
+			keys.push_back(message.message_key);
+		}
+		return keys;
+	};
+	EXPECT_EQ(listed(2), std::vector(latest_first.begin(), latest_first.begin() + 2));
+	EXPECT_EQ(listed(10), latest_first);
+	EXPECT_EQ(listed(-1), latest_first);
+	EXPECT_TRUE(listed(0).empty());
+}
+
 // The FileSystem backend has no database.
 using DatabaseContractTest = BackendContractTest;
 

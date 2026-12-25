@@ -1556,14 +1556,8 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 		return { dlq_list, list_error };
 	}
 
-	int32_t count = 0;
 	for (const auto& file_path : files)
 	{
-		if (count >= limit)
-		{
-			break;
-		}
-
 		auto [content, read_error] = read_file(file_path);
 		if (!content.has_value())
 		{
@@ -1582,12 +1576,18 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 			info.attempt = j.value("attempt", 0);
 
 			dlq_list.push_back(info);
-			count++;
 		}
 		catch (...)
 		{
 			continue;
 		}
+	}
+
+	// Latest first, and a negative limit means all, as in the other stores
+	std::sort(dlq_list.begin(), dlq_list.end(), [](const DlqMessageInfo& a, const DlqMessageInfo& b) -> bool { return a.dlq_at_ms > b.dlq_at_ms; });
+	if (limit >= 0 && dlq_list.size() > static_cast<size_t>(limit))
+	{
+		dlq_list.resize(limit);
 	}
 
 	return { dlq_list, std::nullopt };

@@ -456,6 +456,21 @@ auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason,
 
 	if (effective_requeue)
 	{
+		// The message goes behind those that are waiting. A failure costs only its place, so it does not stop the requeue.
+		auto [content, read_error] = read_message_file(processing_path);
+		if (content.has_value())
+		{
+			try
+			{
+				json envelope = json::parse(content.value());
+				envelope["availableAt"] = current_time_ms();
+				atomic_write(processing_path, envelope.dump(2));
+			}
+			catch (const json::exception&)
+			{
+			}
+		}
+
 		// Move back to inbox
 		auto inbox_path = build_queue_path(meta.queue, fs_config_.inbox_dir, filename);
 		auto [moved, move_error] = move_file(processing_path, inbox_path);

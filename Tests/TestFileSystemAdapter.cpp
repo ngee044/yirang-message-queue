@@ -217,6 +217,22 @@ TEST_F(FileSystemAdapterTest, NackRequeue)
 	ASSERT_TRUE(result2.leased);
 	ASSERT_TRUE(result2.message.has_value());
 	EXPECT_EQ(result2.message->payload_json, R"({"step":"validate"})");
+
+	// A message whose file cannot be written or read is requeued as well, only without its new place in the queue.
+	const auto queue_dir = temp_dir_->path_obj() / "fs/tasks";
+	const auto filename = env.message_id + ".json";
+	const auto blocker = queue_dir / "processing" / (filename + ".tmp");
+	fs::create_directories(blocker / "in_use");
+	const auto [unwritten, write_error] = adapter_->nack(*result2.lease, "disk full", true);
+	EXPECT_TRUE(unwritten) << write_error.value_or("");
+	fs::remove_all(blocker);
+
+	const auto result3 = adapter_->lease_next("tasks", "w3", 30);
+	ASSERT_TRUE(result3.lease.has_value()) << result3.error.value_or("no message");
+	std::ofstream(queue_dir / "processing" / filename) << "{";
+	const auto [unread, read_error] = adapter_->nack(*result3.lease, "damaged", true);
+	EXPECT_TRUE(unread) << read_error.value_or("");
+	EXPECT_TRUE(fs::exists(queue_dir / "inbox" / filename));
 }
 
 // ---------------------------------------------------------------------------

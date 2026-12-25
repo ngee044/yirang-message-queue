@@ -1008,6 +1008,33 @@ TEST_P(BackendContractTest, MessagesOfLongQueueNamesAreSettled)
 	}
 }
 
+// TC-CONTRACT-31: a consumer that gives a message back at once would otherwise get the same one again and never reach the others.
+TEST_P(BackendContractTest, RequeuedMessageGoesBehindWaitingOnes)
+{
+	std::vector<std::string> keys;
+	for (const int age_ms : { 3000, 2000, 1000 })
+	{
+		auto envelope = make_envelope("contract-q");
+		envelope.available_at_ms -= age_ms;
+		ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		keys.push_back(envelope.key);
+	}
+
+	const auto first = backend_->lease_next("contract-q", "worker", 30);
+	ASSERT_TRUE(first.lease.has_value()) << first.error.value_or("no message");
+	EXPECT_EQ(first.lease->message_key, keys[0]);
+	const auto [ok, error] = backend_->nack(*first.lease, "busy", true);
+	EXPECT_TRUE(ok) << error.value_or("");
+
+	for (const auto& [key, attempt] : { std::pair{ keys[1], 1 }, std::pair{ keys[2], 1 }, std::pair{ keys[0], 2 } })
+	{
+		const auto result = backend_->lease_next("contract-q", "worker", 30);
+		ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.message->key, key);
+		EXPECT_EQ(result.message->attempt, attempt);
+	}
+}
+
 // The FileSystem backend has no database.
 using DatabaseContractTest = BackendContractTest;
 

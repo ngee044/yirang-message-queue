@@ -686,7 +686,7 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	std::string queue = check_stmt->column_text(0);
 	int32_t attempt = check_stmt->column_int(1);
 
-	// Cap explicit requeue: a message that has reached the retry limit goes to DLQ instead of
+	// Cap explicit requeue: a message that has reached the retry limit goes to DLQ (to a file if the DLQ is off) instead of
 	// ready, preventing an infinite nack-requeue loop on a poison message. (Defect D-06)
 	bool effective_requeue = requeue;
 	if (requeue && retry_limit >= 0 && attempt >= retry_limit)

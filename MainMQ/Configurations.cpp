@@ -145,7 +145,8 @@ namespace
 			{
 				return (std::filesystem::path(filesystem_config_.root) / ".lock").string();
 			}
-			return sqlite_config_.db_path + ".lock";
+			// Not "<dbPath>.lock": where files cannot be locked, SQLite itself locks the database with a folder of that name.
+			return sqlite_config_.db_path + ".daemon.lock";
 		}
 
 		auto Configurations::mailbox_lock_path(void) -> std::string

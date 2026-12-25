@@ -288,7 +288,7 @@ TEST_F(ConfigurationsTest, SqliteConfigParsing)
 			{"messageIndexTable", "custom_idx"},
 			{"busyTimeoutMs", 10000},
 			{"journalMode", "DELETE"},
-			{"synchronous", "FULL"}
+			{"synchronous", "NORMAL"}
 		}}
 	};
 
@@ -301,7 +301,7 @@ TEST_F(ConfigurationsTest, SqliteConfigParsing)
 	EXPECT_EQ(sqlite.message_index_table, "custom_idx");
 	EXPECT_EQ(sqlite.busy_timeout_ms, 10000);
 	EXPECT_EQ(sqlite.journal_mode, "DELETE");
-	EXPECT_EQ(sqlite.synchronous, "FULL");
+	EXPECT_EQ(sqlite.synchronous, "NORMAL");
 }
 
 // =============================================================================
@@ -311,8 +311,8 @@ TEST_F(ConfigurationsTest, SqliteConfigParsing)
 TEST_F(ConfigurationsTest, LockPathsFollowTheBackend)
 {
 	for (const auto& [backend, store_lock] : {
-		std::pair{ "sqlite", "/mnt/mq/mq.db.lock" },
-		std::pair{ "hybrid", "/mnt/mq/mq.db.lock" },
+		std::pair{ "sqlite", "/mnt/mq/mq.db.daemon.lock" },
+		std::pair{ "hybrid", "/mnt/mq/mq.db.daemon.lock" },
 		std::pair{ "filesystem", "/mnt/mq/fs/.lock" } })
 	{
 		ConfigFileGuard guard({

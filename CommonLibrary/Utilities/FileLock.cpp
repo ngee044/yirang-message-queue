@@ -61,7 +61,7 @@ namespace Utilities
 		return true;
 #else
 		(void)path;
-		return true;
+		return std::unexpected("file locks are not supported on this system");
 #endif
 	}
 }

@@ -1126,7 +1126,7 @@ def second_daemon(mq):
     mq.start()
     path = mq.root / "main_mq_configuration.json"
     config = json.loads(path.read_text())
-    store_lock = "./data/fs/.lock" if config["backend"] == "filesystem" else "./data/test.db.lock"
+    store_lock = "./data/fs/.lock" if config["backend"] == "filesystem" else "./data/test.db.daemon.lock"
     held = mq.lease("restart", mq.publish("restart"))
 
     def refused(folder, lock):

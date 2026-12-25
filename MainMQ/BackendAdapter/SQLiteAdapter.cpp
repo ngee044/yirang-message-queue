@@ -560,7 +560,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	auto now = current_time_ms();
 
 	// Cap explicit requeue: if the message has already reached the retry limit, route it to
-	// DLQ instead of ready to prevent an infinite nack-requeue loop on a poison message. (D-06)
+	// DLQ (to a file if the DLQ is off) instead of ready to prevent an infinite nack-requeue loop on a poison message. (D-06)
 	bool effective_requeue = requeue;
 	if (requeue && retry_limit >= 0)
 	{

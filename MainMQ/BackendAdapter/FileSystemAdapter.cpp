@@ -457,7 +457,7 @@ auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason,
 
 	auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, filename);
 
-	// Cap explicit requeue: a message that has reached the retry limit goes to DLQ instead of
+	// Cap explicit requeue: a message that has reached the retry limit goes to DLQ (to a file if the DLQ is off) instead of
 	// back to inbox, preventing an infinite nack-requeue loop on a poison message. (Defect D-06)
 	bool effective_requeue = requeue;
 	if (requeue && retry_limit >= 0 && meta.attempt >= retry_limit)

@@ -16,7 +16,9 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 using namespace Utilities;
@@ -176,6 +178,27 @@ TEST_F(FileTest, WriteFileDurableDoesNotFollowALink)
 	EXPECT_EQ(content, "keep");
 	EXPECT_FALSE(std::filesystem::exists(path_for("missing")));
 }
+
+#ifndef _WIN32
+TEST_F(FileTest, WriteFileDurableDoesNotWriteToAFifo)
+{
+	const auto path = path_for("fifo");
+	ASSERT_EQ(::mkfifo(path.c_str(), 0600), 0);
+
+	// With a reader the FIFO can be opened. Without this check first, the second write would wait for one forever.
+	const int reader = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+	ASSERT_GE(reader, 0);
+	const auto with_reader = write_file_durable(path, "content");
+	char byte = 0;
+	const auto received = ::read(reader, &byte, 1);
+	::close(reader);
+	ASSERT_FALSE(with_reader.has_value());
+	ASSERT_EQ(received, 0);
+
+	EXPECT_FALSE(write_file_durable(path, "content").has_value());
+	EXPECT_TRUE(std::filesystem::is_fifo(path));
+}
+#endif
 
 // The daemon keeps a second one from starting with these locks. A lock belongs to an open file, so two objects in one
 // process stand for two daemons.

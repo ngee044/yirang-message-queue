@@ -180,11 +180,7 @@ auto main(int argc, char* argv[]) -> int
 			auto late = mq.call("ack", settle);
 			++settled;
 
-			if (!late.ok && late.error_code == "ERR_INTERNAL_ERROR"
-				&& (late.error->find("ack rejected:") != std::string::npos
-					|| late.error->find("lease expired") != std::string::npos
-					|| late.error->find("lease_id mismatch") != std::string::npos
-					|| late.error->find("lease not found:") != std::string::npos))
+			if (!late.ok && late.error_code == "ERR_LEASE_MISMATCH")
 			{
 				++fenced;
 				Demo::say(consumer_id, std::format("늦은 ack 거부됨 (기대한 결과) — {}", late.error.value_or("unknown")));

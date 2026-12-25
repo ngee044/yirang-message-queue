@@ -83,6 +83,7 @@ private:
 	// Response building
 	auto build_success_response(const std::string& request_id, const std::string& data_json = "{}") -> MailboxResponse;
 	auto build_error_response(const std::string& request_id, const std::string& error_code, const std::string& error_message) -> MailboxResponse;
+	auto build_settle_error_response(const std::string& request_id, const std::string& command, const std::optional<std::string>& error) -> MailboxResponse;
 
 	// Stale request handling
 	auto cleanup_stale_requests(void) -> void;

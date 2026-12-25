@@ -156,6 +156,10 @@ struct ConsistencyReport
 	std::vector<ConsistencyIssue> issues;
 };
 
+// The error of ack(), nack() and extend_lease() if the caller does not hold the lease. The consumer gives the message up then,
+// so a store must be certain. After any other error the consumer may try again.
+constexpr const char* lease_not_held = "lease not held, already expired, or held by another consumer";
+
 class BackendAdapter
 {
 public:

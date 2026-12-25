@@ -81,6 +81,9 @@ public:
 	// Configurable return for extend_lease
 	bool extend_should_succeed = true;
 
+	// Returned by ack, nack and extend_lease if it is set
+	std::optional<std::string> settle_error;
+
 	// Configurable return for reprocess_dlq
 	bool reprocess_should_succeed = true;
 
@@ -166,6 +169,10 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		ack_calls_.push_back({ lease });
+		if (settle_error.has_value())
+		{
+			return { false, settle_error };
+		}
 		if (ack_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -178,6 +185,10 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		nack_calls_.push_back({ lease, reason, requeue, retry_limit, dlq_enabled });
+		if (settle_error.has_value())
+		{
+			return { false, settle_error };
+		}
 		if (nack_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -190,6 +201,10 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		extend_calls_.push_back({ lease, visibility_timeout_sec });
+		if (settle_error.has_value())
+		{
+			return { false, settle_error };
+		}
 		if (extend_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -1009,6 +1024,31 @@ TEST_F(MailboxHandlerTest, VisibilityTimeoutLeftOutComesFromTheConfiguration)
 														: mock_backend_->get_lease_visibilities().back();
 			EXPECT_EQ(used, expected) << name;
 		}
+	}
+}
+
+// TC-MBX-41
+TEST_F(MailboxHandlerTest, RefusedLeaseHasItsOwnErrorCode)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const json payload = { { "messageKey", "msg:test-q:id" }, { "leaseId", "lease" } };
+	for (const std::string command : { "ack", "nack", "extend_lease" })
+	{
+		mock_backend_->settle_error = lease_not_held;
+		write_request(make_request_json(command + "-refused", "client-1", command, payload));
+		auto response = wait_for_response("client-1", command + "-refused");
+		ASSERT_TRUE(response.has_value()) << command;
+		EXPECT_EQ((*response)["error"]["code"], "ERR_LEASE_MISMATCH") << command;
+		EXPECT_EQ((*response)["error"]["message"], command + " rejected: lease not held, already expired, or held by another consumer");
+
+		mock_backend_->settle_error = "database is locked";
+		write_request(make_request_json(command + "-failed", "client-1", command, payload));
+		response = wait_for_response("client-1", command + "-failed");
+		ASSERT_TRUE(response.has_value()) << command;
+		EXPECT_EQ((*response)["error"]["code"], "ERR_INTERNAL_ERROR") << command;
+		EXPECT_EQ((*response)["error"]["message"], "database is locked") << command;
 	}
 }
 

@@ -280,10 +280,10 @@ def ownership(mq):
     result = mq.lease("owner", key)
     for command in ("ack", "nack", "extend_lease"):
         for bad in ({"consumerId": "wrong"}, {"leaseId": "wrong"}):
-            mq.reject(command, {**result["lease"], "requeue": True, **bad}, "ERR_INTERNAL_ERROR")
+            mq.reject(command, {**result["lease"], "requeue": True, **bad}, "ERR_LEASE_MISMATCH")
             check(mq.state("owner", inflight=1), f"{command} rejection changed lease")
     mq.settle("ack", result)
-    mq.reject("ack", result["lease"], "ERR_INTERNAL_ERROR")
+    mq.reject("ack", result["lease"], "ERR_LEASE_MISMATCH")
     mq.empty("owner")
 
 
@@ -362,7 +362,7 @@ def expired_lease(mq):
     check(current["lease"]["leaseId"] != old["lease"]["leaseId"], "lease token reused")
     check(current["message"]["attempt"] == 2, "recovery attempt incorrect")
     for command in ("ack", "nack", "extend_lease"):
-        mq.reject(command, {**old["lease"], "requeue": True}, "ERR_INTERNAL_ERROR")
+        mq.reject(command, {**old["lease"], "requeue": True}, "ERR_LEASE_MISMATCH")
     check(mq.state("expiry", inflight=1), "stale token changed current lease")
     mq.settle("ack", current)
     mq.empty("expiry")
@@ -370,7 +370,7 @@ def expired_lease(mq):
     old = mq.lease("no-dlq", key, visibility=1)
     eventually(lambda: mq.state("no-dlq"), "message at its retry limit leaves the store")
     check("retry limit exceeded" in take_failed_message(mq, "no-dlq", key)["reason"], "wrong reason in the file")
-    mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
+    mq.reject("ack", old["lease"], "ERR_LEASE_MISMATCH")
     mq.empty("no-dlq")
 
 
@@ -531,7 +531,7 @@ def restart(mq):
     eventually(lambda: mq.state("restart", ready=1), "inflight recovery after graceful restart")
     current = mq.lease("restart", key)
     check(current["message"]["payload"]["deviceId"] == "persisted", "payload lost after restart")
-    mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
+    mq.reject("ack", old["lease"], "ERR_LEASE_MISMATCH")
     mq.settle("ack", current)
     mq.empty("restart")
 

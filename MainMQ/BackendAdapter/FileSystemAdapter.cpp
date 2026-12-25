@@ -356,31 +356,13 @@ auto FileSystemAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::op
 		return { false, "adapter not open" };
 	}
 
-	// Read lease meta
-	auto [meta_opt, meta_error] = read_lease_meta(lease.message_key);
+	auto [meta_opt, meta_error] = read_held_lease_meta(lease);
 	if (!meta_opt.has_value())
 	{
-		return { false, std::format("lease not found: {}", meta_error.value_or("unknown")) };
+		return { false, meta_error };
 	}
 
 	auto& meta = meta_opt.value();
-
-	if (!lease.lease_id.empty() && meta.lease_id != lease.lease_id)
-	{
-		return { false, "lease_id mismatch (stale or forged lease token)" };
-	}
-
-	// Verify lease
-	auto now = current_time_ms();
-	if (now >= meta.lease_until_ms)
-	{
-		return { false, "lease expired" };
-	}
-
-	if (meta.consumer_id != lease.consumer_id)
-	{
-		return { false, "consumer_id mismatch" };
-	}
 
 	// Extract filename from message key
 	auto parts = lease.message_key.rfind(':');
@@ -417,34 +399,13 @@ auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason,
 		return { false, "adapter not open" };
 	}
 
-	// Read lease meta
-	auto [meta_opt, meta_error] = read_lease_meta(lease.message_key);
+	auto [meta_opt, meta_error] = read_held_lease_meta(lease);
 	if (!meta_opt.has_value())
 	{
-		return { false, std::format("lease not found: {}", meta_error.value_or("unknown")) };
+		return { false, meta_error };
 	}
 
 	auto& meta = meta_opt.value();
-
-	if (!lease.lease_id.empty() && meta.lease_id != lease.lease_id)
-	{
-		return { false, "lease_id mismatch (stale or forged lease token)" };
-	}
-
-	// Fence a stale holder the same way ack/extend_lease do: reject a nack whose lease has
-	// expired (and may already be re-leased) or whose consumer identity does not match.
-	// Without this, a timed-out holder could requeue/DLQ a message now owned by another
-	// consumer, causing double delivery or wrongful DLQ. (Defect D-03)
-	auto now = current_time_ms();
-	if (now >= meta.lease_until_ms)
-	{
-		return { false, "lease expired" };
-	}
-
-	if (meta.consumer_id != lease.consumer_id)
-	{
-		return { false, "consumer_id mismatch" };
-	}
 
 	// Extract filename from message key
 	auto parts = lease.message_key.rfind(':');
@@ -525,35 +486,16 @@ auto FileSystemAdapter::extend_lease(const LeaseToken& lease, const int32_t& vis
 		return { false, "adapter not open" };
 	}
 
-	// Read lease meta
-	auto [meta_opt, meta_error] = read_lease_meta(lease.message_key);
+	auto [meta_opt, meta_error] = read_held_lease_meta(lease);
 	if (!meta_opt.has_value())
 	{
-		return { false, std::format("lease not found: {}", meta_error.value_or("unknown")) };
+		return { false, meta_error };
 	}
 
 	auto& meta = meta_opt.value();
 
-	if (!lease.lease_id.empty() && meta.lease_id != lease.lease_id)
-	{
-		return { false, "lease_id mismatch (stale or forged lease token)" };
-	}
-
-	// Verify consumer
-	if (meta.consumer_id != lease.consumer_id)
-	{
-		return { false, "consumer_id mismatch" };
-	}
-
-	// Check if lease is still valid
-	auto now = current_time_ms();
-	if (now >= meta.lease_until_ms)
-	{
-		return { false, "lease expired" };
-	}
-
 	// Extend lease
-	meta.lease_until_ms = now + (static_cast<int64_t>(visibility_timeout_sec) * 1000);
+	meta.lease_until_ms = current_time_ms() + (static_cast<int64_t>(visibility_timeout_sec) * 1000);
 
 	return write_lease_meta(lease.message_key, meta);
 }
@@ -1415,6 +1357,32 @@ auto FileSystemAdapter::read_lease_meta(const std::string& message_key)
 	{
 		return { std::nullopt, std::format("lease meta parse error: {}", e.what()) };
 	}
+}
+
+auto FileSystemAdapter::read_held_lease_meta(const LeaseToken& lease)
+	-> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>
+{
+	auto [meta, read_error] = read_lease_meta(lease.message_key);
+	if (!meta.has_value())
+	{
+		// The file is deleted when a message is settled. One that cannot be read does not tell who holds the lease.
+		if (is_message_file_missing(build_lease_path(lease.message_key)))
+		{
+			return { std::nullopt, lease_not_held };
+		}
+		return { std::nullopt, std::format("cannot read lease: {}", read_error.value_or("unknown")) };
+	}
+
+	// Without this fence, a timed-out holder could settle a message now owned by another
+	// consumer, causing double delivery or wrongful DLQ. (Defect D-03)
+	if ((!lease.lease_id.empty() && meta->lease_id != lease.lease_id)
+		|| meta->consumer_id != lease.consumer_id
+		|| current_time_ms() >= meta->lease_until_ms)
+	{
+		return { std::nullopt, lease_not_held };
+	}
+
+	return { meta, std::nullopt };
 }
 
 auto FileSystemAdapter::read_expired_lease_meta(const std::string& message_key)

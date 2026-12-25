@@ -1032,7 +1032,7 @@ auto MailboxHandler::handle_ack(const MailboxRequest& request) -> MailboxRespons
 		auto [ok, error] = backend_->ack(lease);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("ack failed"));
+			return build_settle_error_response(request.request_id, "ack", error);
 		}
 
 		return build_success_response(request.request_id);
@@ -1087,7 +1087,7 @@ auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxRespon
 		auto [ok, error] = backend_->nack(lease, reason, requeue, policy.retry.limit, policy.dlq.enabled);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("nack failed"));
+			return build_settle_error_response(request.request_id, "nack", error);
 		}
 
 		return build_success_response(request.request_id);
@@ -1119,7 +1119,7 @@ auto MailboxHandler::handle_extend_lease(const MailboxRequest& request) -> Mailb
 		auto [ok, error] = backend_->extend_lease(lease, visibility_timeout);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("extend_lease failed"));
+			return build_settle_error_response(request.request_id, "extend_lease", error);
 		}
 
 		return build_success_response(request.request_id);
@@ -1216,6 +1216,16 @@ auto MailboxHandler::build_error_response(const std::string& request_id, const s
 	response.error_code = error_code;
 	response.error_message = error_message;
 	return response;
+}
+
+auto MailboxHandler::build_settle_error_response(const std::string& request_id, const std::string& command, const std::optional<std::string>& error) -> MailboxResponse
+{
+	if (error == lease_not_held)
+	{
+		return build_error_response(request_id, MailboxErrorCode::LEASE_MISMATCH, std::format("{} rejected: {}", command, lease_not_held));
+	}
+
+	return build_error_response(request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or(std::format("{} failed", command)));
 }
 
 auto MailboxHandler::cleanup_stale_requests(void) -> void

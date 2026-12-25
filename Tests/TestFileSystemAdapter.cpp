@@ -1322,3 +1322,38 @@ TEST_F(FileSystemAdapterTest, SweepDoesNotTakeBackMessageThatWasLeasedAgain)
 		EXPECT_TRUE(acked) << ack_error.value_or("");
 	}
 }
+
+// TC-FS-34: the lease may still be valid, so the consumer has to try again instead of giving the message up.
+TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
+{
+	const auto envelope = make_envelope("held");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(leased.lease.has_value()) << leased.error.value_or("no message");
+	const auto expect_error = [&](const std::string& problem)
+	{
+		for (const auto& [ok, error] : { adapter_->ack(*leased.lease), adapter_->extend_lease(*leased.lease, 30),
+				 adapter_->nack(*leased.lease, "failed", true), adapter_->nack(*leased.lease, "failed", false) })
+		{
+			EXPECT_FALSE(ok) << problem;
+			EXPECT_NE(error.value_or(lease_not_held), lease_not_held) << problem;
+		}
+	};
+
+	const auto file = lease_path(envelope);
+	const auto folder = file.parent_path();
+	fs::rename(folder, folder.string() + ".backup");
+	expect_error("missing folder");
+	fs::rename(folder.string() + ".backup", folder);
+
+	fs::rename(file, file.string() + ".backup");
+	fs::create_symlink(file.filename(), file);
+	expect_error("link to itself");
+	fs::remove(file);
+	std::ofstream(file) << "{";
+	expect_error("damaged file");
+	fs::rename(file.string() + ".backup", file);
+
+	const auto [ok, error] = adapter_->ack(*leased.lease);
+	EXPECT_TRUE(ok) << error.value_or("");
+}

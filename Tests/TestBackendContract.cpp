@@ -124,6 +124,31 @@ protected:
 		return result.lease.value_or(LeaseToken{});
 	}
 
+	// The answer to every request that needs the lease. None of them may succeed.
+	auto settle_errors(const LeaseToken& lease) -> std::vector<std::string>
+	{
+		std::vector<std::string> errors;
+		for (const auto& [ok, error] : { backend_->ack(lease), backend_->extend_lease(lease, 30), backend_->nack(lease, "requeue", true),
+				 backend_->nack(lease, "reject", false), backend_->nack(lease, "limit", true, 1, false) })
+		{
+			EXPECT_FALSE(ok);
+			errors.push_back(error.value_or("no error"));
+		}
+		return errors;
+	}
+
+	// The first page of 4096 bytes holds the schema. It stays, so the database still opens.
+	auto damage_database(void) -> void
+	{
+		backend_->close();
+		std::fstream database(config_.sqlite.db_path, std::ios::in | std::ios::out | std::ios::binary);
+		database.seekp(4096);
+		database << std::string(std::filesystem::file_size(config_.sqlite.db_path) - 4096, 'x');
+		database.close();
+		auto [ok, error] = backend_->open(config_);
+		ASSERT_TRUE(ok) << error.value_or("");
+	}
+
 	auto expect_messages(uint64_t ready, uint64_t inflight, uint64_t dlq) -> void
 	{
 		const auto [metrics, error] = backend_->metrics("contract-q");
@@ -884,23 +909,45 @@ TEST_P(BackendContractTest, DamagedMessageAtRetryLimitGoesToDlq)
 	}
 }
 
+// TC-CONTRACT-28: a consumer gives the message up after this error, so it must be the same for every store and reason.
+TEST_P(BackendContractTest, RefusedLeaseIsReportedAsSuch)
+{
+	const std::vector<std::string> refused(5, lease_not_held);
+	const auto lease = enqueue_and_lease(make_envelope("contract-q"), 30);
+	auto foreign = lease;
+	foreign.consumer_id = "other";
+	EXPECT_EQ(settle_errors(foreign), refused);
+	auto forged = lease;
+	forged.lease_id = "forged";
+	EXPECT_EQ(settle_errors(forged), refused);
+	EXPECT_EQ(settle_errors(enqueue_and_lease(make_envelope("contract-q"), 0)), refused);
+	expect_messages(0, 2, 0);
+
+	EXPECT_TRUE(std::get<0>(backend_->ack(lease)));
+	EXPECT_EQ(settle_errors(lease), refused);
+	expect_messages(0, 1, 0);
+}
+
 // The FileSystem backend has no database.
 using DatabaseContractTest = BackendContractTest;
+
+// TC-CONTRACT-29: the lease may still be valid, so the consumer has to try again instead of giving the message up.
+TEST_P(DatabaseContractTest, DamagedDatabaseIsNotARefusedLease)
+{
+	const auto lease = enqueue_and_lease(make_envelope("contract-q"), 30);
+	ASSERT_NO_FATAL_FAILURE(damage_database());
+	for (const auto& error : settle_errors(lease))
+	{
+		EXPECT_NE(error, lease_not_held);
+	}
+}
 
 // TC-CONTRACT-19: A database that cannot be read must not look like an empty queue
 TEST_P(DatabaseContractTest, DamagedDatabaseIsReported)
 {
 	const auto envelope = make_envelope("contract-q");
 	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
-	backend_->close();
-
-	// The first page of 4096 bytes holds the schema. It stays, so the database still opens.
-	std::fstream database(config_.sqlite.db_path, std::ios::in | std::ios::out | std::ios::binary);
-	database.seekp(4096);
-	database << std::string(std::filesystem::file_size(config_.sqlite.db_path) - 4096, 'x');
-	database.close();
-	auto [ok, error] = backend_->open(config_);
-	ASSERT_TRUE(ok) << error.value_or("");
+	ASSERT_NO_FATAL_FAILURE(damage_database());
 
 	EXPECT_TRUE(std::get<1>(backend_->metrics(envelope.queue)).has_value());
 	EXPECT_TRUE(std::get<1>(backend_->list_dlq_messages(envelope.queue, 10)).has_value());

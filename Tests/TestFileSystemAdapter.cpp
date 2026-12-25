@@ -1454,3 +1454,23 @@ TEST_F(FileSystemAdapterTest, FileNamesOfLongQueueNamesAreFixed)
 	ASSERT_TRUE(loaded.has_value());
 	EXPECT_EQ(loaded->visibility_timeout_sec, 45);
 }
+
+// TC-FS-37: a message with the same ID may be in the folder that cannot be reached.
+TEST_F(FileSystemAdapterTest, MessageIsRefusedIfItsIdCannotBeChecked)
+{
+	const auto envelope = make_envelope("away");
+	const auto queue_dir = temp_dir_->path_obj() / "fs/away";
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope(envelope.queue))));
+	for (const std::string folder : { "processing", "delayed", "dlq" })
+	{
+		block_folder(queue_dir / folder);
+		const auto [ok, error] = adapter_->enqueue(envelope);
+		EXPECT_FALSE(ok) << folder;
+		EXPECT_EQ(error, std::format("cannot look for the message ID in {}", folder));
+		EXPECT_FALSE(fs::exists(queue_dir / "inbox" / (envelope.message_id + ".json"))) << folder;
+		restore_folder(queue_dir / folder);
+	}
+
+	const auto [ok, error] = adapter_->enqueue(envelope);
+	EXPECT_TRUE(ok) << error.value_or("");
+}

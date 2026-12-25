@@ -1070,6 +1070,68 @@ TEST_P(BackendContractTest, DlqListStartsWithTheLatest)
 	EXPECT_TRUE(listed(0).empty());
 }
 
+// TC-CONTRACT-33: message IDs are random and short enough to repeat. The message that was there first must not be replaced.
+TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
+{
+	const auto expect_refused = [this](const MessageEnvelope& stored) -> void
+	{
+		const auto counts = [&]() -> std::vector<uint64_t>
+		{
+			const auto metrics = std::get<0>(backend_->metrics(stored.queue));
+			return { metrics.ready, metrics.inflight, metrics.delayed, metrics.dlq };
+		};
+		// Only FileSystem has this file, for a delayed message.
+		const auto meta = [&]() -> std::string
+		{
+			std::string content;
+			const auto name = std::format("msg_{}_{}.json", stored.queue, stored.message_id);
+			std::getline(std::ifstream(std::filesystem::path(config_.filesystem.root) / "meta/delayed" / name), content, '\0');
+			return content;
+		};
+		const auto counts_before = counts();
+		const auto meta_before = meta();
+		for (const int delay_ms : { 0, 60000 })
+		{
+			auto again = stored;
+			again.payload_json = R"({"v":"second"})";
+			again.available_at_ms = make_envelope().created_at_ms + delay_ms;
+			const auto [ok, error] = backend_->enqueue(again);
+			EXPECT_FALSE(ok) << delay_ms;
+			if (GetParam() == TestBackendType::FileSystem)
+			{
+				EXPECT_EQ(error, "message ID already exists");
+			}
+			EXPECT_EQ(counts(), counts_before) << delay_ms;
+			EXPECT_EQ(meta(), meta_before) << delay_ms;
+		}
+	};
+	const auto lease_first = [this](const MessageEnvelope& stored) -> LeaseToken
+	{
+		const auto result = backend_->lease_next(stored.queue, "worker", 30);
+		EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.message.value_or(MessageEnvelope{}).payload_json, stored.payload_json);
+		return result.lease.value_or(LeaseToken{});
+	};
+
+	const auto envelope = make_envelope("contract-q", R"({"v":"first"})");
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+	expect_refused(envelope);
+	const auto lease = lease_first(envelope);
+	expect_refused(envelope);
+	ASSERT_TRUE(std::get<0>(backend_->nack(lease, "failed", false)));
+	expect_refused(envelope);
+	ASSERT_TRUE(std::get<0>(backend_->reprocess_dlq_message(envelope.key)));
+	EXPECT_TRUE(std::get<0>(backend_->ack(lease_first(envelope))));
+
+	auto delayed = make_envelope("contract-q", R"({"v":"first"})");
+	delayed.available_at_ms += 200;
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(delayed)));
+	expect_refused(delayed);
+	std::this_thread::sleep_for(std::chrono::milliseconds(210));
+	EXPECT_EQ(std::get<0>(backend_->process_delayed_messages()), 1);
+	lease_first(delayed);
+}
+
 // The FileSystem backend has no database.
 using DatabaseContractTest = BackendContractTest;
 

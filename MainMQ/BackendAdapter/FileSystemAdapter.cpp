@@ -189,6 +189,19 @@ auto FileSystemAdapter::enqueue(const MessageEnvelope& message) -> std::tuple<bo
 	auto now = current_time_ms();
 	auto filename = std::format("{}.json", message.message_id);
 
+	// IDs can repeat, and atomic_write() or a later move would replace the message that has this one.
+	const std::vector<std::string> dirs = { fs_config_.inbox_dir, fs_config_.processing_dir, "delayed", fs_config_.dlq_dir };
+	for (const auto& dir : dirs)
+	{
+		const auto path = build_queue_path(message.queue, dir, filename);
+		if (!is_message_file_missing(path))
+		{
+			std::error_code ec;
+			const bool exists = std::filesystem::exists(std::filesystem::symlink_status(path, ec));
+			return { false, exists ? "message ID already exists" : std::format("cannot look for the message ID in {}", dir) };
+		}
+	}
+
 	// Determine destination based on available_at
 	std::string target_path;
 	if (message.available_at_ms > now)

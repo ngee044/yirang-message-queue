@@ -219,7 +219,7 @@ sequenceDiagram
 
 재처리한 메시지는 TTL도 다시 시작합니다. 원래 만료 시각을 유지하려면 큐 정책의 `dlq.restartTtlOnReprocess`를 `false`로 두십시오. 이때 TTL이 이미 지난 메시지의 재처리는 `DLQ message has expired`로 거부되고 메시지는 DLQ에 남습니다.
 
-`dlq.enabled`가 `false`인 큐에서는 재시도 한도에 도달한 메시지를 `<paths.dataRoot>/failed/<큐>/<messageId>.json`에 저장하고 큐에서 제거합니다. 본문(`payload`), 속성, 시도 횟수, 사유가 들어 있으므로 다음과 같이 다시 발행할 수 있습니다. 데몬은 이 폴더를 정리하지 않습니다.
+`dlq.enabled`가 `false`인 큐에서는 재시도 한도에 도달한 메시지를 `<paths.dataRoot>/failed/<큐>/<messageId>.json`에 저장하고 큐에서 제거합니다. 본문(`payload`), 속성, 시도 횟수, 사유가 들어 있습니다. 다음과 같이 본문을 다시 발행할 수 있으며, 속성과 우선순위는 옮겨지지 않습니다. 데몬은 이 폴더를 정리하지 않습니다.
 
 ```bash
 ./yirangmq-cli-publisher --queue telemetry \
@@ -271,7 +271,7 @@ cd yirang-message-queue/docker
 
 ### 로컬 빌드
 
-요구사항: CMake 3.21+, C++23 컴파일러(GCC 13+ / Clang 19+, libc++를 쓰면 Clang 17+), vcpkg
+요구사항: CMake 3.21+, C++23 컴파일러(GCC 13+ / Clang 19+, libc++를 쓰면 Clang 20+), vcpkg
 
 ```bash
 ./build.sh
@@ -722,6 +722,8 @@ cd build/out
 
 `hybrid`는 설정 파일로만 선택할 수 있습니다(`--backend` 옵션은 `sqlite`와 `filesystem`만 받습니다).
 
+Hybrid는 본문 파일을 항상 데몬의 작업 폴더 아래 `./data/payloads`에 둡니다. 본문을 둘 볼륨이 붙은 뒤에, 늘 같은 폴더에서 기동하십시오. 그러지 않으면 그동안 발행한 메시지의 본문이 다른 곳에 저장되어 배달되지 않습니다(DB가 같은 파일이면 손상된 메시지로 보고 DLQ로 옮깁니다). SQLite 저장소를 그대로 둔 채 `hybrid`로 바꾸면 메시지가 남은 큐의 발행과 소비가 오류로 끝나거나, 전에 Hybrid를 쓴 폴더이면 남은 메시지가 DLQ로 옮겨집니다. 큐를 비운 뒤에 바꾸십시오.
+
 FileSystem과 Hybrid는 확정(`ack`)한 메시지를 지우지 않고 큐별 `archive/` 폴더로 옮기며, 데몬은 이 폴더를 정리하지 않습니다. 저장 공간이 작은 장비에서는 오래된 파일을 주기적으로 직접 지워야 합니다. SQLite는 확정할 때 행을 삭제합니다.
 
 ### Publisher / Consumer 설정
@@ -904,7 +906,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 | `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 447개이며, 기본 빌드에서는 감시 에이전트 시험 46개(실행 파일 6개)를 더해 493개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
+단위·계약 테스트는 448개이며, 기본 빌드에서는 감시 에이전트 시험 46개(실행 파일 6개)를 더해 494개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

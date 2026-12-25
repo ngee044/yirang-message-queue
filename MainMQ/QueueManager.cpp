@@ -243,6 +243,13 @@ auto QueueManager::recover_expired_leases(void) -> void
 
 	for (const auto& info : expired_list)
 	{
+		// Each message may wait for the disk, so a long list could hold up stop() for longer than docker stop waits.
+		// The rest stays in flight and is handled by the first sweep after the next start.
+		if (!running_.load())
+		{
+			break;
+		}
+
 		QueuePolicy policy = get_policy(info.queue).value_or(default_policy_);
 
 		// Apply retry or DLQ logic based on attempt count
@@ -276,7 +283,7 @@ auto QueueManager::recover_expired_leases(void) -> void
 		Logger::handle().write(
 			LogTypes::Information,
 			std::format("Processed {} expired leases: {} recovered, {} to DLQ, {} to files, {} delayed for retry",
-				expired_list.size(), recovered_count, dlq_count, file_count, delayed_count)
+				recovered_count + dlq_count + file_count + delayed_count, recovered_count, dlq_count, file_count, delayed_count)
 		);
 	}
 }

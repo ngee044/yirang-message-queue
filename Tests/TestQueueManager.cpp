@@ -182,8 +182,11 @@ public:
 	auto delay_message(const std::string& message_key, int64_t delay_ms)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		delay_message_calls_.push_back({ message_key, delay_ms });
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			delay_message_calls_.push_back({ message_key, delay_ms });
+		}
+		std::this_thread::sleep_for(delay_message_duration);
 		return { true, std::nullopt };
 	}
 
@@ -204,6 +207,7 @@ public:
 	}
 
 	bool move_to_file_should_succeed = true;
+	std::chrono::milliseconds delay_message_duration{ 0 };
 
 	auto list_dlq_messages(const std::string& /*queue*/, int32_t /*limit*/)
 		-> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override
@@ -1064,4 +1068,30 @@ TEST_F(QueueManagerTest, StopDoesNotWaitForTheNextSweep)
 		queue_manager_->stop();
 		ASSERT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10)) << "round " << round;
 	}
+}
+
+// TC-QM-15: the whole list takes ten seconds here, which is all that docker stop waits for.
+TEST_F(QueueManagerTest, StopDoesNotWaitForAllExpiredLeases)
+{
+	constexpr size_t total = 500;
+	std::vector<ExpiredLeaseInfo> expired;
+	for (size_t index = 0; index < total; ++index)
+	{
+		expired.push_back({ std::format("msg:q:{}", index), "q", 1 });
+	}
+	mock_backend_->set_expired_inflight_messages(expired);
+	mock_backend_->delay_message_duration = std::chrono::milliseconds(20);
+
+	const auto records = records_of([&]()
+	{
+		queue_manager_ = create_manager();
+		ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+		EXPECT_TRUE(wait_until([&]() { return mock_backend_->get_delay_message_calls().size() >= 3; }));
+		queue_manager_->stop();
+	});
+
+	const auto handled = mock_backend_->get_delay_message_calls().size();
+	EXPECT_LT(handled, total);
+	EXPECT_NE(records.find(std::format("Processed {} expired leases: 0 recovered, 0 to DLQ, 0 to files, {} delayed", handled, handled)), std::string::npos)
+		<< records.substr(0, 2000);
 }

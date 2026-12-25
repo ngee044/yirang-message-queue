@@ -170,7 +170,7 @@ public:
 	virtual auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> = 0;
 	// retry_limit >= 0 caps explicit requeue: when the message's attempt has reached it, the
 	// nack is routed to DLQ instead of ready, preventing a poison-message loop. -1 disables
-	// the cap (legacy behavior). (Defect D-06) Without dlq_enabled such a message is saved as by move_to_file() instead.
+	// the cap, which the daemon never does. (Defect D-06) Without dlq_enabled such a message is saved as by move_to_file() instead.
 	// A nack with requeue = false goes to the DLQ even without dlq_enabled.
 	virtual auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
 		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> = 0;

@@ -914,7 +914,7 @@ TEST_F(MailboxHandlerTest, NackFollowsThePolicyOfTheQueue)
 	policy.dlq.enabled = false;
 	queue_manager_->register_queue("no-dlq", policy);
 
-	for (const auto& [queue, retry_limit, dlq_enabled] : { std::tuple{ "dlq", 3, true }, std::tuple{ "no-dlq", 3, false }, std::tuple{ "other", -1, true } })
+	for (const auto& [queue, retry_limit, dlq_enabled] : { std::tuple{ "dlq", 3, true }, std::tuple{ "no-dlq", 3, false }, std::tuple{ "other", 5, true } })
 	{
 		write_request(make_request_json(queue, "client-1", "nack", { { "messageKey", std::format("msg:{}:id", queue) }, { "requeue", true } }));
 		ASSERT_TRUE(wait_for_response("client-1", queue).has_value()) << queue;

@@ -333,6 +333,16 @@ def nack_dlq(mq):
     mq.ok("reprocess", {"messageKey": key})
     mq.settle("ack", mq.lease("no-dlq", key))
     mq.empty("no-dlq")
+    # A queue that is not in the configuration has a built-in limit.
+    key = mq.publish("unregistered")
+    for attempt in range(1, 6):
+        result = mq.lease("unregistered", key)
+        check(result["message"]["attempt"] == attempt, "wrong attempt in an unregistered queue")
+        mq.settle("nack", result, requeue=True)
+    check(mq.state("unregistered", dlq=1), "message of an unregistered queue not in the DLQ after 5 attempts")
+    mq.ok("reprocess", {"messageKey": key})
+    mq.settle("ack", mq.lease("unregistered", key))
+    mq.empty("unregistered")
 
 
 def take_failed_message(mq, queue, key):

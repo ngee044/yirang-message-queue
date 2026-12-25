@@ -15,8 +15,8 @@ retry a denied tool call. In unattended watch mode they are denied by policy.
 - `mq_metrics` is daemon-wide and counts requests, including this agent's own polling. Do not use it to judge a
   single queue. Use `mq_queue_status` for per-queue `ready`, `inflight`, `delayed` and `dlq` counts.
 - `mq_list_dlq` takes the original queue name, not the `policy.dlq.queue` value.
-- A queue without `policy` in its status is not registered. Its retry and DLQ behaviour comes from built-in
-  defaults, so do not infer policy limits for it (INC-25).
+- A queue without `policy` in its status is not registered. `policyDefaults` does not apply to it. Its messages go to
+  the DLQ after 5 attempts, both when a lease expires and when a consumer returns a message with `nack` and requeue.
 - `policy.visibilityTimeoutSec` is only the default for a request that gives none. A consumer may ask for another
   value, so the lease deadline of a message cannot be derived from it.
 - An explicit `nack` with requeue returns the message to `ready` immediately without backoff, so NACK retry loops

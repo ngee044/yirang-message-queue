@@ -1076,14 +1076,11 @@ auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxRespon
 		std::string reason = payload.value("reason", "");
 		bool requeue = payload.value("requeue", false);
 
-		// Pass the queue's retry limit so the backend caps requeue at it (poison-loop guard).
-		// -1 (no policy) leaves the legacy uncapped behavior. (D-06)
-		const auto policy = find_policy(lease.message_key);
-		const int32_t retry_limit = policy.has_value() ? policy->retry.limit : -1;
+		// Pass the retry limit so the backend caps requeue at it (poison-loop guard). A queue that is not registered
+		// gets the same limit as when a lease expires. (D-06)
+		const auto policy = find_policy(lease.message_key).value_or(queue_manager_->default_policy());
 
-		const bool dlq_enabled = !policy.has_value() || policy->dlq.enabled;
-
-		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit, dlq_enabled);
+		auto [ok, error] = backend_->nack(lease, reason, requeue, policy.retry.limit, policy.dlq.enabled);
 		if (!ok)
 		{
 			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("nack failed"));

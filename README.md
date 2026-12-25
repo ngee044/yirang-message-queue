@@ -250,7 +250,7 @@ stateDiagram-v2
     delayed --> [*] : TTL 만료
 ```
 
-`nack requeue=true`는 백오프 없이 즉시 `ready`가 되고, 백오프는 **lease 만료 경로에만** 적용됩니다. 재시도 간격을 두려면 lease 만료에 맡기거나 애플리케이션에서 대기하십시오.
+`nack requeue=true`는 백오프 없이 즉시 `ready`가 되어 우선순위가 같은 대기 메시지의 뒤에 서고, 백오프는 **lease 만료 경로에만** 적용됩니다. 재시도 간격을 두려면 lease 만료에 맡기거나 애플리케이션에서 대기하십시오.
 
 ---
 
@@ -612,7 +612,7 @@ cd build/out
 | `--reason <text>` | NACK 사유 (DLQ에 기록됨) | 빈 문자열 |
 | `--requeue [true\|false]` | NACK 시 재시도 여부 | **false** |
 | `--visibility <sec>` | 가시성 타임아웃 | 30 |
-| `--limit <n>` | `list-dlq` 조회 개수 | 100 |
+| `--limit <n>` | `list-dlq` 조회 개수. 최근에 이동한 것부터 | 100 |
 | `--ipc-root <path>` | IPC 루트 경로 | `./ipc` |
 | `--timeout <ms>` | 응답 대기 시간 | 30000 |
 
@@ -719,7 +719,7 @@ cd build/out
 | 백엔드 | 특징 | 적합한 환경 |
 |--------|------|------------|
 | **SQLite** | 트랜잭션, WAL, 빠른 상태 조회 | 기본 선택. 안정적인 lease/retry가 필요한 경우 |
-| **FileSystem** | 디렉터리가 곧 상태, SQLite 불필요. 소비 한 번이 대기 중인 파일을 모두 읽으므로 적체가 쌓이면 느려집니다 | 현장 디버깅 중심이고 적체가 수백 건 이하로 유지되는 경우 |
+| **FileSystem** | 디렉터리가 곧 상태, SQLite 불필요. 소비 한 번이 대기 중인 파일을, 5초마다 도는 만료 정리가 대기와 DLQ의 파일을 모두 읽으므로, 적체나 DLQ가 쌓이면 다른 큐의 요청까지 느려집니다 | 현장 디버깅 중심이고 적체와 DLQ가 수백 건 이하로 유지되는 경우 |
 | **Hybrid** | SQLite 인덱스 + 파일 payload | 큰 페이로드와 빠른 조회를 함께 원하는 경우 |
 
 `hybrid`는 설정 파일로만 선택할 수 있습니다(`--backend` 옵션은 `sqlite`와 `filesystem`만 받습니다).
@@ -843,7 +843,7 @@ while (running)
 | lease 거부의 오류 코드 | 다른 소비자, 만료, 중복 확정으로 거부된 `ack` / `nack` / `extend_lease`는 `ERR_LEASE_MISMATCH`로 옵니다. 재시도하지 말고 그 메시지가 다시 배달될 수 있다고 처리하십시오. 저장소 오류는 `ERR_INTERNAL_ERROR`이며, lease가 유효한 동안에는 같은 토큰으로 다시 요청할 수 있습니다 |
 | 등록되지 않은 큐 | 설정에 없는 큐 이름으로도 발행과 소비가 성공합니다. 이때 스키마 검증, TTL, `policyDefaults`가 적용되지 않습니다. 재시도 한도는 5회로 고정되고, 도달하면 DLQ로 이동합니다. 그 DLQ에는 보존 기간이 없습니다. `status` 응답에 `policy` 키가 없으면 등록되지 않은 큐입니다 |
 
-명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. `batch_publish`는 스키마 검증을 통과한 메시지만 저장하고 건너뛴 건수를 `skipped`로 알리며, 모두 탈락하면 `ERR_VALIDATION_FAILED`로 답합니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
+명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. `publish`의 `message`는 JSON을 담은 문자열이지만, `batch_publish`의 `messages[].message`는 JSON 값 그대로입니다. `batch_publish`는 스키마 검증을 통과한 메시지만 저장하고 건너뛴 건수를 `skipped`로 알리며, 모두 탈락하면 `ERR_VALIDATION_FAILED`로 답합니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
 
 ---
 
@@ -861,7 +861,7 @@ while (running)
 | 경로 탈출 차단 | `clientId`·`requestId`를 경로 성분으로 검증합니다. `../`가 섞인 값은 응답 경로를 벗어나지 못하고 격리됩니다. `responses/<clientId>`가 심볼릭 링크이면 그 요청을 실행하지 않고 격리합니다 |
 | 무한 재시도 차단 | `nack`이 `requeue=true`여도 큐 정책의 `retry.limit`(등록되지 않은 큐는 5회)에 도달하면 DLQ로 강제 라우팅됩니다. `dlq.enabled`가 `false`인 큐에서는 파일로 저장하고 큐에서 제거합니다 |
 | 이중 기동 차단 | 데몬은 저장소와 IPC 폴더를 잠급니다. 같은 경로를 쓰는 데몬이 이미 있으면 두 번째 데몬은 종료 코드 1로 끝납니다. 데몬이 강제로 끝나도 잠금은 운영체제가 풉니다 |
-| 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
+| 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. 길이는 UTF-8의 바이트 수로 셉니다(한글 한 글자는 3바이트). Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
 
 ### 운영·관측
 

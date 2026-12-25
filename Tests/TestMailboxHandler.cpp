@@ -81,6 +81,9 @@ public:
 	// Configurable return for extend_lease
 	bool extend_should_succeed = true;
 
+	// Returned by ack, nack and extend_lease if it is set
+	std::optional<std::string> settle_error;
+
 	// Configurable return for reprocess_dlq
 	bool reprocess_should_succeed = true;
 
@@ -116,6 +119,12 @@ public:
 		return extend_calls_;
 	}
 
+	auto get_lease_visibilities(void) -> std::vector<int32_t>
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return lease_visibilities_;
+	}
+
 	auto get_reprocess_calls(void) -> std::vector<ReprocessRecord>
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -142,10 +151,11 @@ public:
 		return { false, "mock enqueue failure" };
 	}
 
-	auto lease_next(const std::string& /*queue*/, const std::string& /*consumer_id*/, const int32_t& /*visibility_timeout_sec*/)
+	auto lease_next(const std::string& /*queue*/, const std::string& /*consumer_id*/, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
+		lease_visibilities_.push_back(visibility_timeout_sec);
 		if (!lease_results.empty())
 		{
 			auto result = lease_results.front();
@@ -159,6 +169,10 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		ack_calls_.push_back({ lease });
+		if (settle_error.has_value())
+		{
+			return { false, settle_error };
+		}
 		if (ack_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -171,6 +185,10 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		nack_calls_.push_back({ lease, reason, requeue, retry_limit, dlq_enabled });
+		if (settle_error.has_value())
+		{
+			return { false, settle_error };
+		}
 		if (nack_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -183,6 +201,10 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		extend_calls_.push_back({ lease, visibility_timeout_sec });
+		if (settle_error.has_value())
+		{
+			return { false, settle_error };
+		}
 		if (extend_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -268,6 +290,7 @@ private:
 	std::vector<AckRecord> ack_calls_;
 	std::vector<NackRecord> nack_calls_;
 	std::vector<ExtendLeaseRecord> extend_calls_;
+	std::vector<int32_t> lease_visibilities_;
 	std::vector<ReprocessRecord> reprocess_calls_;
 };
 
@@ -906,7 +929,7 @@ TEST_F(MailboxHandlerTest, NackFollowsThePolicyOfTheQueue)
 	policy.dlq.enabled = false;
 	queue_manager_->register_queue("no-dlq", policy);
 
-	for (const auto& [queue, retry_limit, dlq_enabled] : { std::tuple{ "dlq", 3, true }, std::tuple{ "no-dlq", 3, false }, std::tuple{ "other", -1, true } })
+	for (const auto& [queue, retry_limit, dlq_enabled] : { std::tuple{ "dlq", 3, true }, std::tuple{ "no-dlq", 3, false }, std::tuple{ "other", 5, true } })
 	{
 		write_request(make_request_json(queue, "client-1", "nack", { { "messageKey", std::format("msg:{}:id", queue) }, { "requeue", true } }));
 		ASSERT_TRUE(wait_for_response("client-1", queue).has_value()) << queue;
@@ -965,6 +988,68 @@ TEST_F(MailboxHandlerTest, ExtendLeaseCommand)
 	EXPECT_EQ(calls[0].visibility_timeout_sec, 120);
 	// Ownership fencing depends on this reaching the backend. (D-55)
 	EXPECT_EQ(calls[0].lease.consumer_id, "worker-01");
+}
+
+// TC-MBX-39
+TEST_F(MailboxHandlerTest, VisibilityTimeoutLeftOutComesFromTheConfiguration)
+{
+	config_.visibility_timeout_sec = 75;
+	handler_ = std::make_unique<MailboxHandler>(mock_backend_, queue_manager_, config_);
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	QueuePolicy policy;
+	policy.visibility_timeout_sec = 45;
+	queue_manager_->register_queue("registered", policy);
+
+	for (const std::string command : { "consume_next", "extend_lease", "batchConsume" })
+	{
+		for (const auto& [queue, requested, expected] : {
+			std::tuple{ "registered", 0, 45 },
+			std::tuple{ "registered", 600, 600 },
+			std::tuple{ "other", 0, 75 },
+			std::tuple{ "other", 600, 600 } })
+		{
+			const auto name = std::format("{}-{}-{}", command, queue, requested);
+			json payload = { { "queue", queue }, { "messageKey", std::format("msg:{}:id", queue) } };
+			if (requested > 0)
+			{
+				payload["visibilityTimeoutSec"] = requested;
+			}
+			write_request(make_request_json(name, "client-1", command, payload));
+			const auto response = wait_for_response("client-1", name);
+			ASSERT_TRUE(response.has_value()) << name;
+			ASSERT_TRUE((*response)["ok"].get<bool>()) << name;
+			const auto used = command == "extend_lease" ? mock_backend_->get_extend_calls().back().visibility_timeout_sec
+														: mock_backend_->get_lease_visibilities().back();
+			EXPECT_EQ(used, expected) << name;
+		}
+	}
+}
+
+// TC-MBX-41
+TEST_F(MailboxHandlerTest, RefusedLeaseHasItsOwnErrorCode)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const json payload = { { "messageKey", "msg:test-q:id" }, { "leaseId", "lease" } };
+	for (const std::string command : { "ack", "nack", "extend_lease" })
+	{
+		mock_backend_->settle_error = lease_not_held;
+		write_request(make_request_json(command + "-refused", "client-1", command, payload));
+		auto response = wait_for_response("client-1", command + "-refused");
+		ASSERT_TRUE(response.has_value()) << command;
+		EXPECT_EQ((*response)["error"]["code"], "ERR_LEASE_MISMATCH") << command;
+		EXPECT_EQ((*response)["error"]["message"], command + " rejected: lease not held, already expired, or held by another consumer");
+
+		mock_backend_->settle_error = "database is locked";
+		write_request(make_request_json(command + "-failed", "client-1", command, payload));
+		response = wait_for_response("client-1", command + "-failed");
+		ASSERT_TRUE(response.has_value()) << command;
+		EXPECT_EQ((*response)["error"]["code"], "ERR_INTERNAL_ERROR") << command;
+		EXPECT_EQ((*response)["error"]["message"], "database is locked") << command;
+	}
 }
 
 TEST_F(MailboxHandlerTest, ExtendLeaseMissingMessageKeyReturnsError)
@@ -1953,6 +2038,42 @@ TEST_F(MailboxHandlerTest, BatchPublishMultipleMessages)
 	auto& data = (*response)["data"];
 	EXPECT_EQ(data["published"].get<int32_t>(), 3);
 	EXPECT_EQ(data["total"].get<int32_t>(), 3);
+}
+
+// TC-MBX-40
+TEST_F(MailboxHandlerTest, BatchPublishFailsOnlyIfNoMessageIsValid)
+{
+	MessageSchema schema;
+	schema.name = "BatchSchema";
+	schema.rules = { MessageValidator::required("deviceId"), MessageValidator::type_string("second") };
+	handler_->register_schema("batch", schema);
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+	const auto publish = [this](const std::string& name, const json& messages) -> json
+	{
+		write_request(make_request_json(name, "client-1", "batch_publish", { { "queue", "batch" }, { "messages", messages } }));
+		return wait_for_response("client-1", name).value_or(json::object());
+	};
+	const json valid = { { "message", { { "deviceId", "one" } } } };
+	const json invalid = { { "message", json::object() } };
+
+	const auto refused = publish("refused", { invalid, { { "message", { { "deviceId", "two" }, { "second", 2 } } } } });
+	ASSERT_FALSE(refused.value("ok", true)) << refused;
+	EXPECT_EQ(refused["error"]["code"], "ERR_VALIDATION_FAILED");
+	const auto text = refused["error"]["message"].get<std::string>();
+	EXPECT_TRUE(text.starts_with("all 2 messages failed validation, the first with: ")) << text;
+	EXPECT_NE(text.find("deviceId"), std::string::npos) << text;
+	EXPECT_EQ(text.find("second"), std::string::npos) << text;
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+
+	const auto partial = publish("partial", { invalid, valid });
+	ASSERT_TRUE(partial.value("ok", false)) << partial;
+	EXPECT_EQ(partial["data"], json({ { "published", 1 }, { "skipped", 1 }, { "total", 2 } }));
+	EXPECT_EQ(mock_backend_->get_enqueue_calls().size(), 1u);
+
+	const auto empty = publish("empty", json::array());
+	ASSERT_TRUE(empty.value("ok", false)) << empty;
+	EXPECT_EQ(empty["data"], json({ { "published", 0 }, { "skipped", 0 }, { "total", 0 } }));
 }
 
 // TC-MBX-15 (Defect D-21): a batch publish whose backend enqueues all fail must be

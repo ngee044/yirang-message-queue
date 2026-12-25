@@ -32,6 +32,8 @@ public:
 
 	auto register_queue(const std::string& queue_name, const QueuePolicy& policy) -> void;
 	auto get_policy(const std::string& queue_name) -> std::optional<QueuePolicy>;
+	// Only retry and dlq.enabled apply to a queue that is not registered. Its visibility timeout is that of MailboxConfig.
+	auto default_policy(void) const -> const QueuePolicy&;
 
 protected:
 	// sweep 잡 본문. 루프문을 두지 않는다 — 한 번 호출되면 한 주기만 수행하고, 다음 주기까지

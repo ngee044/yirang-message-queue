@@ -586,10 +586,11 @@ auto HybridAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	check_stmt->bind_text(4, lease.consumer_id);
 	check_stmt->bind_int64(5, current_time_ms());
 
-	if (check_stmt->step() != SQLITE_ROW)
+	int step_result = check_stmt->step();
+	if (step_result != SQLITE_ROW)
 	{
 		db_.rollback();
-		return { false, "ack rejected: lease not held, already expired, or held by another consumer" };
+		return { false, step_result == SQLITE_DONE ? lease_not_held : step_error(step_result) };
 	}
 
 	std::string queue = check_stmt->column_text(0);
@@ -682,10 +683,11 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	check_stmt->bind_text(4, lease.consumer_id);
 	check_stmt->bind_int64(5, current_time_ms());
 
-	if (check_stmt->step() != SQLITE_ROW)
+	int step_result = check_stmt->step();
+	if (step_result != SQLITE_ROW)
 	{
 		db_.rollback();
-		return { false, "nack rejected: lease not held, already expired, or held by another consumer" };
+		return { false, step_result == SQLITE_DONE ? lease_not_held : step_error(step_result) };
 	}
 
 	std::string queue = check_stmt->column_text(0);
@@ -809,16 +811,9 @@ auto HybridAdapter::extend_lease(const LeaseToken& lease, const int32_t& visibil
 		return { false, "extend lease failed" };
 	}
 
-	auto changes_stmt_result = db_.prepare("SELECT changes();");
-	auto changes_stmt = changes_stmt_result.value_or(nullptr);
-	int32_t changed = 0;
-	if (changes_stmt && changes_stmt->step() == SQLITE_ROW)
+	if (sqlite3_changes(db_.handle()) == 0)
 	{
-		changed = changes_stmt->column_int(0);
-	}
-	if (changed == 0)
-	{
-		return { false, "extend_lease rejected: lease not held, already expired, or held by another consumer" };
+		return { false, lease_not_held };
 	}
 
 	return { true, std::nullopt };

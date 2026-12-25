@@ -319,3 +319,42 @@ TEST(AgentRulesTest, SuppressedDlqIncreaseIsPerQueue)
 	EXPECT_EQ(events.front()["queue"], "other");
 	EXPECT_EQ(events.front()["payload"], dlq_payload(3, 4, {"w"}));
 }
+
+// TC-AGT-22
+TEST(AgentRulesTest, FailuresAreCountedPerQueue)
+{
+	RuleSettings rules;
+	rules.cooldown_ms = 10;
+	RuleState state;
+	const std::string error = "ERR_INTERNAL_ERROR";
+	const auto poll = [&](int64_t ts, const std::set<std::string>& failed, bool timeout = false) -> Json
+	{
+		auto now = sample();
+		now.ts = ts;
+		now.timeout = timeout;
+		now.queues["broken"] = now.queues.at("q");
+		for (const auto& name : failed)
+		{
+			now.queues.erase(name);
+			now.failed[name] = error;
+		}
+		Json reported = Json::object();
+		for (const auto& event : evaluate(std::nullopt, now, state, rules))
+		{
+			EXPECT_EQ(event.at("kind"), "queue.unreachable");
+			reported[event.at("queue").get<std::string>()] = event.at("payload");
+		}
+		return reported;
+	};
+	const auto failures = [&](int count) -> Json { return {{"failures", count}, {"error", error}}; };
+
+	EXPECT_EQ(poll(0, {"broken"}), Json::object());
+	EXPECT_EQ(poll(1, {}), Json::object()) << "an answer starts the count again";
+	EXPECT_EQ(poll(2, {"broken"}), Json::object());
+	EXPECT_EQ(poll(3, {"broken"}, true), Json::object()) << "counts for daemon.unreachable";
+	EXPECT_EQ(poll(4, {"broken"}), Json({{"broken", failures(2)}}));
+	EXPECT_EQ(poll(5, {}, true), Json::object());
+	EXPECT_EQ(poll(6, {"broken", "q"}), Json::object());
+	EXPECT_EQ(poll(7, {"broken", "q"}), Json({{"q", failures(2)}})) << "the cooldown is per queue";
+	EXPECT_EQ(poll(14, {"broken"}), Json({{"broken", failures(5)}})) << "cycle 5 must not start the count again";
+}

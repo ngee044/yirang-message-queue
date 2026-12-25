@@ -280,10 +280,10 @@ def ownership(mq):
     result = mq.lease("owner", key)
     for command in ("ack", "nack", "extend_lease"):
         for bad in ({"consumerId": "wrong"}, {"leaseId": "wrong"}):
-            mq.reject(command, {**result["lease"], "requeue": True, **bad}, "ERR_INTERNAL_ERROR")
+            mq.reject(command, {**result["lease"], "requeue": True, **bad}, "ERR_LEASE_MISMATCH")
             check(mq.state("owner", inflight=1), f"{command} rejection changed lease")
     mq.settle("ack", result)
-    mq.reject("ack", result["lease"], "ERR_INTERNAL_ERROR")
+    mq.reject("ack", result["lease"], "ERR_LEASE_MISMATCH")
     mq.empty("owner")
 
 
@@ -333,6 +333,16 @@ def nack_dlq(mq):
     mq.ok("reprocess", {"messageKey": key})
     mq.settle("ack", mq.lease("no-dlq", key))
     mq.empty("no-dlq")
+    # A queue that is not in the configuration has a built-in limit.
+    key = mq.publish("unregistered")
+    for attempt in range(1, 6):
+        result = mq.lease("unregistered", key)
+        check(result["message"]["attempt"] == attempt, "wrong attempt in an unregistered queue")
+        mq.settle("nack", result, requeue=True)
+    check(mq.state("unregistered", dlq=1), "message of an unregistered queue not in the DLQ after 5 attempts")
+    mq.ok("reprocess", {"messageKey": key})
+    mq.settle("ack", mq.lease("unregistered", key))
+    mq.empty("unregistered")
 
 
 def take_failed_message(mq, queue, key):
@@ -352,7 +362,7 @@ def expired_lease(mq):
     check(current["lease"]["leaseId"] != old["lease"]["leaseId"], "lease token reused")
     check(current["message"]["attempt"] == 2, "recovery attempt incorrect")
     for command in ("ack", "nack", "extend_lease"):
-        mq.reject(command, {**old["lease"], "requeue": True}, "ERR_INTERNAL_ERROR")
+        mq.reject(command, {**old["lease"], "requeue": True}, "ERR_LEASE_MISMATCH")
     check(mq.state("expiry", inflight=1), "stale token changed current lease")
     mq.settle("ack", current)
     mq.empty("expiry")
@@ -360,7 +370,7 @@ def expired_lease(mq):
     old = mq.lease("no-dlq", key, visibility=1)
     eventually(lambda: mq.state("no-dlq"), "message at its retry limit leaves the store")
     check("retry limit exceeded" in take_failed_message(mq, "no-dlq", key)["reason"], "wrong reason in the file")
-    mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
+    mq.reject("ack", old["lease"], "ERR_LEASE_MISMATCH")
     mq.empty("no-dlq")
 
 
@@ -424,6 +434,9 @@ def batch(mq):
     published = mq.ok("batch_publish", {"queue": "batch", "messages": [
         {"message": {"deviceId": "one"}}, {"message": {}}, {"message": {"deviceId": "two"}}]})
     check(published == {"published": 2, "skipped": 1, "total": 3}, f"batch validation: {published}")
+    mq.reject("batch_publish", {"queue": "batch", "messages": [{"message": {}}, {"message": {"deviceId": 7}}]},
+              "ERR_VALIDATION_FAILED")
+    check(mq.state("batch", ready=2), "refused batch changed the queue")
     consumed = mq.ok("batch_consume", {"queue": "batch", "consumerId": "batch-owner", "maxMessages": 10})
     check(consumed["count"] == 2, f"batch count: {consumed}")
     check({item["message"]["payload"]["deviceId"] for item in consumed["messages"]} == {"one", "two"},
@@ -518,7 +531,7 @@ def restart(mq):
     eventually(lambda: mq.state("restart", ready=1), "inflight recovery after graceful restart")
     current = mq.lease("restart", key)
     check(current["message"]["payload"]["deviceId"] == "persisted", "payload lost after restart")
-    mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
+    mq.reject("ack", old["lease"], "ERR_LEASE_MISMATCH")
     mq.settle("ack", current)
     mq.empty("restart")
 
@@ -726,6 +739,17 @@ def trigger_dlq(mq, find_row):
     return key, event
 
 
+def break_store(mq):
+    """Let every status of the queue "agent" fail while the daemon keeps running."""
+    inbox = mq.root / "data/fs/agent/inbox"
+    if inbox.is_dir():
+        inbox.rename(inbox.with_name("inbox.backup"))
+        inbox.touch()
+        return
+    with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+        database.execute("ALTER TABLE msg_index RENAME TO msg_index_backup")
+
+
 def limit_file_size():
     """Room for the baseline and event rows but not for the batch row."""
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -741,6 +765,10 @@ def watch_no_llm(binary_dir, mq):
         _, event = trigger_dlq(mq, find_row)
         batch = eventually(lambda: find_row("report", type="batch", mode="rules"), "rules report", timeout=8)
         check(event in batch["events"] and "dlq.increased agent" in batch["summary"], "missing diagnosis")
+        break_store(mq)
+        event = eventually(lambda: find_row("events", kind="queue.unreachable"), "failing status", timeout=8)
+        check((event["scope"], event["queue"], event["severity"]) == ("queue", "agent", "alert")
+              and event["payload"] == {"failures": 2, "error": "ERR_INTERNAL_ERROR"}, f"wrong event: {event}")
         mq.stop()
         eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
 

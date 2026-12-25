@@ -21,6 +21,8 @@ struct Snapshot
 	int64_t ts = 0;
 	bool reachable = false, timeout = false;
 	std::map<std::string, QueueSample> queues;
+	// The error code for each queue whose status had no usable answer
+	std::map<std::string, std::string> failed;
 	Json daemon;
 	Counters self;
 };
@@ -42,6 +44,7 @@ struct Streak
 struct RuleState
 {
 	int64_t timeouts = 0;
+	std::map<std::string, int64_t> failures;
 	std::map<std::string, Streak> streaks;
 	std::map<std::pair<std::string, std::string>, int64_t> cooldown;
 	// What each queue held before a DLQ increase hidden by the cooldown. Not in Streak, which a missed reply resets.

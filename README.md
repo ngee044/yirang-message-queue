@@ -183,7 +183,7 @@ sequenceDiagram
 
     Note over A: 뒤늦게 되살아나 옛 토큰으로 확정 시도
     A->>MQ: ack { leaseId = L1 }
-    MQ-->>A: ok=false — ack rejected:<br/>lease not held, already expired,<br/>or held by another consumer
+    MQ-->>A: ok=false — ERR_LEASE_MISMATCH<br/>lease not held, already expired,<br/>or held by another consumer
 ```
 
 재배달까지 걸리는 시간은 `가시성 타임아웃 + lease 스윕 주기(≤1초) + 백오프 + retry 스윕 주기(≤1초)`입니다. 위 예시(가시성 2초, 백오프 초기값 1초)에서는 통상 3~5초입니다.
@@ -497,8 +497,8 @@ t+   0.4s  demo-monitor       ready=0 inflight=1 delayed=0 dlq=0
 t+   2.6s  demo-monitor       ready=0 inflight=0 delayed=1 dlq=0
 t+   4.1s  demo-worker-standby 수신 attempt=2 msg:telemetry:41F2-C136-8AF9-D3C8-9A0F
 t+   4.1s  demo-worker-standby 처리 완료 -> ack msg:telemetry:41F2-C136-8AF9-D3C8-9A0F
-t+   6.1s  demo-worker-01     늦은 ack 거부됨 — ack rejected: message is not inflight,
-                              or the lease is held by another consumer
+t+   6.1s  demo-worker-01     늦은 ack 거부됨 — ERR_LEASE_MISMATCH: ack rejected: lease not held,
+                              already expired, or held by another consumer
 ```
 
 Docker에서는 `cd docker && ./docker-compose.sh demo`로 실행합니다.
@@ -548,6 +548,7 @@ cd build/out
 | 이벤트 | 조건 (기본값) |
 |--------|---------------|
 | `daemon.unreachable` | `health`가 2주기 연속 실패 |
+| `queue.unreachable` | `health`는 성공하는데 그 큐의 조회(`status`)가 2주기 연속 실패. 저장소 전체가 고장이면 감시하는 큐마다 한 건씩 나옵니다 |
 | `dlq.increased` | 큐의 DLQ 건수가 직전 주기보다 늘어남. 쿨다운으로 미룬 증가가 있으면 그 증가 전의 건수와 비교합니다. 새로 들어온 키를 함께 기록합니다(큐당 한 주기에 50건까지 조회) |
 | `backlog.threshold` | `ready`가 큐별 `backlogThreshold` 이상 |
 | `backlog.stalled` | `ready`가 남아 있는데 줄지 않은 채 6주기 지속 |
@@ -560,7 +561,7 @@ cd build/out
 알아 둘 한계:
 
 - 같은 종류·같은 큐의 이벤트는 쿨다운(`watch.cooldownSec`, 기본 600초) 동안 다시 내지 않습니다. 그 사이에 DLQ가 더 늘면, 쿨다운이 끝난 뒤에도 늘어난 채로 있을 때 누적 증가분을 `dlq.increased` 한 건으로 알립니다. 쿨다운이 끝나기 전에 늘기 전 건수 이하로 줄거나 에이전트가 끝나면 그 증가분은 기록되지 않습니다. `dlq.increased`는 DLQ를 확인하라는 신호로 받고, 실제 건수는 `list-dlq`로 확인하십시오.
-- `health`는 성공하는데 큐 조회(`status`)만 실패하는 상태(저장소 고장 등)는 알리지 않습니다.
+- FileSystem 저장소에서 큐의 폴더가 없어지면 데몬은 빈 큐로 답하므로 `queue.unreachable`로 알 수 없습니다. 폴더를 읽지 못하는 경우(권한, 디스크 오류)는 알립니다.
 - 상태를 메모리에만 두므로 다시 시작하면 그 시점을 기준으로 삼습니다. 에이전트가 꺼져 있던 동안의 변화는 이벤트가 되지 않습니다.
 - Docker runtime 이미지에는 포함되지 않습니다.
 
@@ -702,6 +703,7 @@ cd build/out
 | `ipc.staleTimeoutMs` | `processing/`에 이 시간 이상 머문 요청을 `dead/`로 격리 |
 | `ipc.deadRetentionMs` | `dead/` 항목 보존 기간 (기본 24시간) |
 | `sqlite.synchronous` | 기본값 `FULL`은 커밋마다 디스크에 동기화합니다. `NORMAL`은 요청이 빨라지지만 전원이 끊기면 이미 성공으로 답한 마지막 커밋이 사라질 수 있습니다. SQLite와 Hybrid에 적용됩니다 |
+| `lease.visibilityTimeoutSec` | 등록되지 않은 큐에서 `visibilityTimeoutSec` 없이 온 소비·연장 요청의 lease 기한. 등록된 큐는 정책의 `visibilityTimeoutSec`을 씁니다 |
 | `lease.sweepIntervalMs` | 만료 lease 회수 주기 |
 | `policyDefaults` | `queues[]` 항목이 생략한 정책 필드에 채워지는 기본값. 등록되지 않은 큐에는 적용되지 않습니다 |
 | `queues[]` | 큐별 정책과 메시지 스키마. **런타임 등록 명령은 없으며, 추가 후 데몬을 재기동해야 합니다** |
@@ -834,14 +836,14 @@ while (running)
 | 소유권 | `consumerId`는 정확히 일치해야 합니다. `leaseId`는 비우면 검사를 생략하고, 넣으면 정확히 일치해야 합니다 |
 | JSON 중첩 | 요청 파일, `message`, `attributes`는 각각 100단계까지 중첩할 수 있습니다. 넘는 요청 파일은 응답 없이 `dead/`로 격리되고, 넘는 `message`나 `attributes`는 `ERR_INVALID_REQUEST`로 거부됩니다 |
 | clientId 문자셋 | `A-Z a-z 0-9 . _ -` 1~128자만 허용됩니다. 위반하면 응답 파일이 생성되지 않고 요청이 `dead/`로 격리됩니다 |
-| 가시성 타임아웃 | `consume_next`는 payload의 `visibilityTimeoutSec`을 사용합니다. 큐 정책 값은 lease 만료 회수 경로에서 쓰입니다 |
+| 가시성 타임아웃 | 소비(`consume_next`, `batch_consume`)와 `extend_lease`는 payload의 `visibilityTimeoutSec`을 사용합니다. 생략하면 큐 정책의 `visibilityTimeoutSec`, 등록되지 않은 큐이면 `lease.visibilityTimeoutSec`이 적용됩니다 |
 | 작업 디렉터리 | IPC 루트는 작업 디렉터리 기준 상대 경로입니다. 데몬과 같은 곳을 가리키게 하십시오 |
 | 재시도 안전성 | `publish`와 `ack`은 멱등하지 않습니다. 타임아웃 후 무조건 재시도하면 중복이 생길 수 있습니다 |
 | 타임아웃의 의미 | 응답 타임아웃은 실패가 아니라 **결과 불명**입니다. 요청이 실행된 뒤 응답만 받지 못했을 수 있습니다. 중복 제거 키가 없으므로 본문에 업무 키를 넣고 소비자가 중복을 걸러야 합니다 |
-| lease 거부의 오류 코드 | 다른 소비자, 만료, 중복 확정으로 거부된 `ack` / `nack` / `extend_lease`는 전용 코드가 아니라 `ERR_INTERNAL_ERROR`로 옵니다. 재시도하지 말고 그 메시지가 다시 배달될 수 있다고 처리하십시오 |
-| 등록되지 않은 큐 | 설정에 없는 큐 이름으로도 발행과 소비가 성공합니다. 이때 스키마 검증과 `retry.limit`가 적용되지 않아 `nack`의 `requeue=true`가 끝없이 반복될 수 있습니다. `status` 응답에 `policy` 키가 없으면 등록되지 않은 큐입니다 |
+| lease 거부의 오류 코드 | 다른 소비자, 만료, 중복 확정으로 거부된 `ack` / `nack` / `extend_lease`는 `ERR_LEASE_MISMATCH`로 옵니다. 재시도하지 말고 그 메시지가 다시 배달될 수 있다고 처리하십시오. 저장소 오류는 `ERR_INTERNAL_ERROR`이며, lease가 유효한 동안에는 같은 토큰으로 다시 요청할 수 있습니다 |
+| 등록되지 않은 큐 | 설정에 없는 큐 이름으로도 발행과 소비가 성공합니다. 이때 스키마 검증, TTL, `policyDefaults`가 적용되지 않습니다. 재시도 한도는 5회로 고정되고, 도달하면 DLQ로 이동합니다. 그 DLQ에는 보존 기간이 없습니다. `status` 응답에 `policy` 키가 없으면 등록되지 않은 큐입니다 |
 
-명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
+명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. `batch_publish`는 스키마 검증을 통과한 메시지만 저장하고 건너뛴 건수를 `skipped`로 알리며, 모두 탈락하면 `ERR_VALIDATION_FAILED`로 답합니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
 
 ---
 
@@ -857,7 +859,7 @@ while (running)
 | 크래시 복구 | SQLite WAL + busy timeout. 재기동 후 만료 lease는 스윕이 회수하므로 `inflight`에 영구 고착되지 않습니다. 메시지를 옮기던 중에 데몬이 끝났으면 다음 `consume`이나 스윕이 그 이동을 마무리합니다. FileSystem에서 lease 기록 없이 남은 메시지는 기동할 때 `inbox/`로 돌아갑니다 |
 | 오염 입력 격리 | 파싱 불가·필수 필드 누락·기한 초과·부적합 clientId 요청은 `dead/`로 이동하며 사유가 사이드카 파일로 남습니다. `requests/`에 놓인 심볼릭 링크도 따라가 읽지 않고 격리합니다 |
 | 경로 탈출 차단 | `clientId`·`requestId`를 경로 성분으로 검증합니다. `../`가 섞인 값은 응답 경로를 벗어나지 못하고 격리됩니다. `responses/<clientId>`가 심볼릭 링크이면 그 요청을 실행하지 않고 격리합니다 |
-| 무한 재시도 차단 | `nack`이 `requeue=true`여도 큐 정책의 `retry.limit`에 도달하면 DLQ로 강제 라우팅됩니다. `dlq.enabled`가 `false`인 큐에서는 파일로 저장하고 큐에서 제거합니다 |
+| 무한 재시도 차단 | `nack`이 `requeue=true`여도 큐 정책의 `retry.limit`(등록되지 않은 큐는 5회)에 도달하면 DLQ로 강제 라우팅됩니다. `dlq.enabled`가 `false`인 큐에서는 파일로 저장하고 큐에서 제거합니다 |
 | 이중 기동 차단 | 데몬은 저장소와 IPC 폴더를 잠급니다. 같은 경로를 쓰는 데몬이 이미 있으면 두 번째 데몬은 종료 코드 1로 끝납니다. 데몬이 강제로 끝나도 잠금은 운영체제가 풉니다 |
 | 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
 
@@ -897,7 +899,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | 스위트 | 대상 |
 |--------|------|
 | `TestSQLiteAdapter` / `TestFileSystemAdapter` / `TestHybridAdapter` | 백엔드별 저장·lease·재시도·DLQ 동작 |
-| `TestBackendContract` | 26개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 1개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
+| `TestBackendContract` | 27개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
 | `TestQueueManager` | lease 회수, 백오프 계산, TTL purge, 종료 |
 | `TestMailboxHandler` | 요청 파싱, 명령 디스패치, 응답 생성, 격리 처리 |
 | `TestMessageValidator` | 스키마 규칙 |
@@ -906,7 +908,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 | `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 448개이며, 기본 빌드에서는 감시 에이전트 시험 46개(실행 파일 6개)를 더해 494개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
+단위·계약 테스트는 459개이며, 기본 빌드에서는 감시 에이전트 시험 48개(실행 파일 6개)를 더해 507개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

@@ -36,6 +36,16 @@ namespace
 		return value.is_structured() && (levels == 0 || std::any_of(value.begin(), value.end(), item_is_deeper));
 	}
 
+	auto join_errors(const std::vector<std::string>& errors) -> std::string
+	{
+		std::string result;
+		for (const auto& error : errors)
+		{
+			result += result.empty() ? error : "; " + error;
+		}
+		return result;
+	}
+
 	auto parse_json(const std::string& text) -> json
 	{
 		auto value = json::parse(text);
@@ -907,13 +917,7 @@ auto MailboxHandler::handle_publish(const MailboxRequest& request) -> MailboxRes
 			auto validation = validator_.validate(envelope);
 			if (!validation.valid)
 			{
-				std::string errors_str;
-				for (const auto& err : validation.errors)
-				{
-					if (!errors_str.empty()) errors_str += "; ";
-					errors_str += err;
-				}
-				return build_error_response(request.request_id, MailboxErrorCode::VALIDATION_FAILED, errors_str);
+				return build_error_response(request.request_id, MailboxErrorCode::VALIDATION_FAILED, join_errors(validation.errors));
 			}
 		}
 
@@ -948,7 +952,8 @@ auto MailboxHandler::handle_consume_next(const MailboxRequest& request) -> Mailb
 
 		std::string queue = payload["queue"].get<std::string>();
 		std::string consumer_id = payload.value("consumerId", request.client_id);
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", 30);
+		const auto policy = queue_manager_ ? queue_manager_->get_policy(queue) : std::nullopt;
+		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(policy));
 
 		auto result = backend_->lease_next(queue, consumer_id, visibility_timeout);
 
@@ -1027,7 +1032,7 @@ auto MailboxHandler::handle_ack(const MailboxRequest& request) -> MailboxRespons
 		auto [ok, error] = backend_->ack(lease);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("ack failed"));
+			return build_settle_error_response(request.request_id, "ack", error);
 		}
 
 		return build_success_response(request.request_id);
@@ -1051,6 +1056,11 @@ auto MailboxHandler::find_policy(const std::string& message_key) -> std::optiona
 	return queue_manager_->get_policy(message_key.substr(first + 1, last - first - 1));
 }
 
+auto MailboxHandler::default_visibility_timeout(const std::optional<QueuePolicy>& policy) -> int32_t
+{
+	return policy.has_value() ? policy->visibility_timeout_sec : config_.visibility_timeout_sec;
+}
+
 auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxResponse
 {
 	try
@@ -1070,17 +1080,14 @@ auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxRespon
 		std::string reason = payload.value("reason", "");
 		bool requeue = payload.value("requeue", false);
 
-		// Pass the queue's retry limit so the backend caps requeue at it (poison-loop guard).
-		// -1 (no policy) leaves the legacy uncapped behavior. (D-06)
-		const auto policy = find_policy(lease.message_key);
-		const int32_t retry_limit = policy.has_value() ? policy->retry.limit : -1;
+		// Pass the retry limit so the backend caps requeue at it (poison-loop guard). A queue that is not registered
+		// gets the same limit as when a lease expires. (D-06)
+		const auto policy = find_policy(lease.message_key).value_or(queue_manager_->default_policy());
 
-		const bool dlq_enabled = !policy.has_value() || policy->dlq.enabled;
-
-		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit, dlq_enabled);
+		auto [ok, error] = backend_->nack(lease, reason, requeue, policy.retry.limit, policy.dlq.enabled);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("nack failed"));
+			return build_settle_error_response(request.request_id, "nack", error);
 		}
 
 		return build_success_response(request.request_id);
@@ -1107,12 +1114,12 @@ auto MailboxHandler::handle_extend_lease(const MailboxRequest& request) -> Mailb
 		lease.message_key = payload["messageKey"].get<std::string>();
 		lease.consumer_id = payload.value("consumerId", request.client_id);
 
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", 30);
+		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(find_policy(lease.message_key)));
 
 		auto [ok, error] = backend_->extend_lease(lease, visibility_timeout);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("extend_lease failed"));
+			return build_settle_error_response(request.request_id, "extend_lease", error);
 		}
 
 		return build_success_response(request.request_id);
@@ -1209,6 +1216,16 @@ auto MailboxHandler::build_error_response(const std::string& request_id, const s
 	response.error_code = error_code;
 	response.error_message = error_message;
 	return response;
+}
+
+auto MailboxHandler::build_settle_error_response(const std::string& request_id, const std::string& command, const std::optional<std::string>& error) -> MailboxResponse
+{
+	if (error == lease_not_held)
+	{
+		return build_error_response(request_id, MailboxErrorCode::LEASE_MISMATCH, std::format("{} rejected: {}", command, lease_not_held));
+	}
+
+	return build_error_response(request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or(std::format("{} failed", command)));
 }
 
 auto MailboxHandler::cleanup_stale_requests(void) -> void
@@ -1608,6 +1625,7 @@ auto MailboxHandler::handle_batch_publish(const MailboxRequest& request) -> Mail
 
 		auto& messages_array = payload["messages"];
 		std::vector<MessageEnvelope> envelopes;
+		std::string first_failure;
 
 		auto now = current_time_ms();
 		int32_t default_priority = payload.value("priority", 0);
@@ -1641,11 +1659,21 @@ auto MailboxHandler::handle_batch_publish(const MailboxRequest& request) -> Mail
 				auto validation = validator_.validate(envelope);
 				if (!validation.valid)
 				{
+					if (first_failure.empty())
+					{
+						first_failure = join_errors(validation.errors);
+					}
 					continue; // Skip invalid messages in batch
 				}
 			}
 
 			envelopes.push_back(envelope);
+		}
+
+		if (envelopes.empty() && !messages_array.empty())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::VALIDATION_FAILED,
+				std::format("all {} messages failed validation, the first with: {}", messages_array.size(), first_failure));
 		}
 
 		auto [success_count, error] = backend_->batch_enqueue(envelopes);
@@ -1689,7 +1717,8 @@ auto MailboxHandler::handle_batch_consume(const MailboxRequest& request) -> Mail
 		// Default to the requesting client's id, matching single consume, so the lease owner
 		// is consistent between consume and batch-consume flows. (Defect D-30)
 		std::string consumer_id = payload.value("consumerId", request.client_id);
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", 30);
+		const auto policy = queue_manager_ ? queue_manager_->get_policy(queue) : std::nullopt;
+		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(policy));
 		int32_t max_messages = payload.value("maxMessages", 10);
 
 		if (max_messages <= 0)

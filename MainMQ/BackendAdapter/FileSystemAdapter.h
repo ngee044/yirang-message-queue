@@ -76,6 +76,8 @@ private:
 
 	auto write_lease_meta(const std::string& message_key, const LeaseMeta& meta) -> std::tuple<bool, std::optional<std::string>>;
 	auto read_lease_meta(const std::string& message_key) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
+	auto read_held_lease_meta(const LeaseToken& lease) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
+	auto read_expired_lease_meta(const std::string& message_key) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
 	auto delete_lease_meta(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 	auto remove_stale_lease(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 

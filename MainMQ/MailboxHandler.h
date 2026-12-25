@@ -83,6 +83,7 @@ private:
 	// Response building
 	auto build_success_response(const std::string& request_id, const std::string& data_json = "{}") -> MailboxResponse;
 	auto build_error_response(const std::string& request_id, const std::string& error_code, const std::string& error_message) -> MailboxResponse;
+	auto build_settle_error_response(const std::string& request_id, const std::string& command, const std::optional<std::string>& error) -> MailboxResponse;
 
 	// Stale request handling
 	auto cleanup_stale_requests(void) -> void;
@@ -94,6 +95,7 @@ private:
 	auto generate_uuid(void) -> std::string;
 	auto list_files(const std::string& dir_path) -> std::vector<std::string>;
 	auto find_policy(const std::string& message_key) -> std::optional<QueuePolicy>;
+	auto default_visibility_timeout(const std::optional<QueuePolicy>& policy) -> int32_t;
 
 	// Metrics helpers
 	auto record_request_start(void) -> int64_t;

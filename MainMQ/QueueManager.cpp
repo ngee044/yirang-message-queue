@@ -120,6 +120,8 @@ auto QueueManager::get_policy(const std::string& queue_name) -> std::optional<Qu
 	return std::nullopt;
 }
 
+auto QueueManager::default_policy(void) const -> const QueuePolicy& { return default_policy_; }
+
 auto QueueManager::queue_manager_lease_job(void) -> std::expected<void, std::string>
 {
 	if (!running_.load())

@@ -86,6 +86,23 @@ auto evaluate(const std::optional<Snapshot>& previous, const Snapshot& current, 
 	{
 		emit("daemon.unreachable", "", "alert", {{"timeouts", state.timeouts}});
 	}
+	// Only an answer of the queue ends its failures. A daemon that keeps restarting because of its broken store
+	// would otherwise never get here.
+	if (!current.timeout)
+	{
+		for (const auto& [name, sample] : current.queues)
+		{
+			state.failures.erase(name);
+		}
+		for (const auto& [name, error] : current.failed)
+		{
+			const auto failures = ++state.failures[name];
+			if (failures >= settings.unreachable)
+			{
+				emit("queue.unreachable", name, "alert", {{"failures", failures}, {"error", error}});
+			}
+		}
+	}
 	Json consume;
 	if (previous && !current.daemon.is_null() && !previous->daemon.is_null() &&
 		!reset_detected(previous->daemon, current.daemon))

@@ -156,6 +156,10 @@ struct ConsistencyReport
 	std::vector<ConsistencyIssue> issues;
 };
 
+// The error of ack(), nack() and extend_lease() if the caller does not hold the lease. The consumer gives the message up then,
+// so a store must be certain. After any other error the consumer may try again.
+constexpr const char* lease_not_held = "lease not held, already expired, or held by another consumer";
+
 class BackendAdapter
 {
 public:
@@ -170,7 +174,7 @@ public:
 	virtual auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> = 0;
 	// retry_limit >= 0 caps explicit requeue: when the message's attempt has reached it, the
 	// nack is routed to DLQ instead of ready, preventing a poison-message loop. -1 disables
-	// the cap (legacy behavior). (Defect D-06) Without dlq_enabled such a message is saved as by move_to_file() instead.
+	// the cap, which the daemon never does. (Defect D-06) Without dlq_enabled such a message is saved as by move_to_file() instead.
 	// A nack with requeue = false goes to the DLQ even without dlq_enabled.
 	virtual auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
 		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> = 0;
@@ -187,6 +191,8 @@ public:
 
 	// Methods for QueueManager retry/DLQ handling
 	virtual auto get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> = 0;
+	// delay_message() and move_to_dlq() are only for messages from get_expired_inflight_messages(). A store may refuse one that
+	// has been leased again since then.
 	virtual auto delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>> = 0;
 	virtual auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> = 0;
 	// Removes an inflight message whose lease has expired, after it has been saved as a file under failed_root. If it cannot be

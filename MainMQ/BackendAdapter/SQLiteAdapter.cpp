@@ -43,22 +43,7 @@ namespace
 		).count();
 	}
 
-	auto affected_rows(DataBase::SQLite& db) -> int32_t
-	{
-		auto stmt_result = db.prepare("SELECT changes();");
-		if (!stmt_result)
-		{
-			return -1;
-		}
-
-		auto stmt = *stmt_result;
-		if (stmt->step() == SQLITE_ROW)
-		{
-			return stmt->column_int(0);
-		}
-
-		return -1;
-	}
+	auto affected_rows(DataBase::SQLite& db) -> int32_t { return sqlite3_changes(db.handle()); }
 
 	auto step_error(int step_result) -> std::string
 	{
@@ -512,7 +497,7 @@ auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	if (affected_rows(db_) <= 0)
 	{
 		db_.rollback();
-		return { false, "ack rejected: lease not held, already expired, or held by another consumer" };
+		return { false, lease_not_held };
 	}
 
 	// Delete from kv table
@@ -627,7 +612,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		if (affected_rows(db_) <= 0)
 		{
 			db_.rollback();
-			return { false, "nack rejected: lease not held, already expired, or held by another consumer" };
+			return { false, lease_not_held };
 		}
 
 		auto commit_result = db_.commit();
@@ -666,8 +651,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		if (step_result != SQLITE_ROW)
 		{
 			db_.rollback();
-			return { false, step_result == SQLITE_DONE
-				? "nack rejected: lease not held, already expired, or held by another consumer" : step_error(step_result) };
+			return { false, step_result == SQLITE_DONE ? lease_not_held : step_error(step_result) };
 		}
 
 		return move_message_to_file(lease.message_key, reason);
@@ -712,7 +696,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 		if (affected_rows(db_) <= 0)
 		{
 			db_.rollback();
-			return { false, "nack rejected: lease not held, already expired, or held by another consumer" };
+			return { false, lease_not_held };
 		}
 
 		// Update kv value with nack reason
@@ -820,7 +804,7 @@ auto SQLiteAdapter::extend_lease(const LeaseToken& lease, const int32_t& visibil
 	if (affected_rows(db_) <= 0)
 	{
 		db_.rollback();
-		return { false, "extend_lease rejected: lease not held, already expired, or held by another consumer" };
+		return { false, lease_not_held };
 	}
 
 	auto commit_result = db_.commit();

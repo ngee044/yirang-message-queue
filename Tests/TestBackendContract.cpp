@@ -923,9 +923,29 @@ TEST_P(BackendContractTest, RefusedLeaseIsReportedAsSuch)
 	EXPECT_EQ(settle_errors(enqueue_and_lease(make_envelope("contract-q"), 0)), refused);
 	expect_messages(0, 2, 0);
 
-	EXPECT_TRUE(std::get<0>(backend_->ack(lease)));
+	// The lease ID may be left out, but the consumer must still match.
+	foreign.lease_id.clear();
+	EXPECT_EQ(settle_errors(foreign), refused);
+	auto unnamed = lease;
+	unnamed.lease_id.clear();
+	EXPECT_TRUE(std::get<0>(backend_->extend_lease(unnamed, 30)));
+	EXPECT_TRUE(std::get<0>(backend_->ack(unnamed)));
 	EXPECT_EQ(settle_errors(lease), refused);
 	expect_messages(0, 1, 0);
+
+	const auto lease_unnamed = [this](const MessageEnvelope& envelope) -> LeaseToken
+	{
+		auto token = enqueue_and_lease(envelope, 30);
+		token.lease_id.clear();
+		return token;
+	};
+	const auto saved = make_envelope("contract-q");
+	EXPECT_TRUE(std::get<0>(backend_->nack(lease_unnamed(saved), "limit", true, 1, false)));
+	expect_saved(saved, 1, "limit");
+	EXPECT_TRUE(std::get<0>(backend_->nack(lease_unnamed(make_envelope("contract-q")), "reject", false)));
+	expect_messages(0, 1, 1);
+	EXPECT_TRUE(std::get<0>(backend_->nack(lease_unnamed(make_envelope("contract-q")), "requeue", true)));
+	expect_messages(1, 1, 1);
 }
 
 // The FileSystem backend has no database.

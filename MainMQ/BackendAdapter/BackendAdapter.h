@@ -191,6 +191,8 @@ public:
 
 	// Methods for QueueManager retry/DLQ handling
 	virtual auto get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> = 0;
+	// delay_message() and move_to_dlq() are only for messages from get_expired_inflight_messages(). A store may refuse one that
+	// has been leased again since then.
 	virtual auto delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>> = 0;
 	virtual auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> = 0;
 	// Removes an inflight message whose lease has expired, after it has been saved as a file under failed_root. If it cannot be

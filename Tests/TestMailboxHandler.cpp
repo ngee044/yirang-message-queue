@@ -2045,7 +2045,7 @@ TEST_F(MailboxHandlerTest, BatchPublishFailsOnlyIfNoMessageIsValid)
 {
 	MessageSchema schema;
 	schema.name = "BatchSchema";
-	schema.rules = { MessageValidator::required("deviceId") };
+	schema.rules = { MessageValidator::required("deviceId"), MessageValidator::type_string("second") };
 	handler_->register_schema("batch", schema);
 	auto [ok, err] = handler_->start();
 	ASSERT_TRUE(ok);
@@ -2057,12 +2057,13 @@ TEST_F(MailboxHandlerTest, BatchPublishFailsOnlyIfNoMessageIsValid)
 	const json valid = { { "message", { { "deviceId", "one" } } } };
 	const json invalid = { { "message", json::object() } };
 
-	const auto refused = publish("refused", { invalid, invalid });
+	const auto refused = publish("refused", { invalid, { { "message", { { "deviceId", "two" }, { "second", 2 } } } } });
 	ASSERT_FALSE(refused.value("ok", true)) << refused;
 	EXPECT_EQ(refused["error"]["code"], "ERR_VALIDATION_FAILED");
 	const auto text = refused["error"]["message"].get<std::string>();
 	EXPECT_TRUE(text.starts_with("all 2 messages failed validation, the first with: ")) << text;
 	EXPECT_NE(text.find("deviceId"), std::string::npos) << text;
+	EXPECT_EQ(text.find("second"), std::string::npos) << text;
 	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
 
 	const auto partial = publish("partial", { invalid, valid });

@@ -888,7 +888,6 @@ auto FileSystemAdapter::delay_message(const std::string& message_key, int64_t de
 	auto message_id = message_key.substr(parts + 1);
 	auto filename = std::format("{}.json", message_id);
 
-	// If the whole folder is missing, someone may have moved the queue away for a while, and the message with it.
 	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
 	if (is_message_file_missing(processing_path))
 	{
@@ -1061,7 +1060,6 @@ auto FileSystemAdapter::move_message_to_dlq(const std::string& message_key, cons
 
 	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
 	auto dlq_path = build_queue_path(queue, fs_config_.dlq_dir, filename);
-	// As in delay_message(), a missing folder says nothing about the message.
 	if (is_message_file_missing(processing_path))
 	{
 		return remove_stale_lease(message_key);

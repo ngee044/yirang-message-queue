@@ -1,8 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 #include <map>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include <optional>
 
@@ -27,6 +30,12 @@ namespace Utilities
 		auto to_uint(const std::string& key) const -> std::optional<uint32_t>;
 		auto to_long(const std::string& key) const -> std::optional<int64_t>;
 		auto to_ulong(const std::string& key) const -> std::optional<uint64_t>;
+
+		// Refuses an unknown option, an option without its value and an argument that belongs to no option. A number must lie between
+		// its two values. A flag may stand alone; its value can only be true, false, 1, 0, yes or no.
+		static auto validate(const std::vector<std::string>& arguments, const std::set<std::string>& texts,
+							 const std::map<std::string, std::pair<int64_t, int64_t>>& numbers, const std::set<std::string>& flags)
+			-> std::expected<void, std::string>;
 
 	protected:
 		auto parse(int32_t argc, char* argv[]) -> std::map<std::string, std::string>;

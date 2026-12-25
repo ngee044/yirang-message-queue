@@ -229,15 +229,57 @@ class Daemon:
 
 def health_cli(mq):
     mq.cli("yirangmq-cli-publisher", "health", **gone(mq.root))
-    mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli",
+    # A negative delay counts as a publish that much earlier: the message does not wait, and may go ahead of others with its priority.
+    # An empty target means any consumer.
+    mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli", "--priority", "-5", "--delay", " -1", "--target", "",
            "--message", '{"deviceId":"cli-marker","note":"a{b}c"}')
-    # Whoever asks for help must not consume or publish anything.
+    # Whoever asks for help must not consume or publish anything, whatever else is wrong.
     for binary, *args in (("consumer", "consume", "--queue", "cli", "--help"), ("consumer", "consume", "-h", "--queue", "cli"),
                           ("publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}', "--help"),
                           ("publisher", "--queue", "cli", "--message", '{"deviceId":"x"}', "--help"),
-                          ("publisher", "publish", "-h", "--queue", "cli", "--message", '{"deviceId":"x"}')):
+                          ("publisher", "publish", "-h", "--queue", "cli", "--message", '{"deviceId":"x"}'),
+                          ("consumer", "consume", "--queue", "cli", "extra", "--limit", "x", "--help"), ("consumer", "help", "extra"),
+                          ("publisher", "publish", "-h", "--prority", "5"), ("publisher", "help", "--queue"), ("publisher", "--prority", "--help")):
         check("Usage: yirangmq-cli-" in mq.cli(f"yirangmq-cli-{binary}", *args), f"{binary} {args} shows no help")
         check(mq.state("cli", ready=1), f"{binary} {args} changed the queue")
+    # Each of these would be a valid request without its wrong argument, which must stop it before it is sent.
+    publish = ("publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}')
+    consume = ("consumer", "consume", "--queue", "cli")
+    before = mq.ok("metrics", {})["requests"]["total"]
+    for error, binary, *args in (
+            ("Unknown option: --prority", *publish, "--prority", "5"), ("Unknown option: --queue=other", *publish, "--queue=other"),
+            ("--target requires a value", *publish, "--target"), ('Unexpected argument: "extra"', *publish, "extra"),
+            ('Unexpected argument: ""', "publisher", *publish[2:], ""), ("Unknown command: bogus", "publisher", "bogus", *publish[2:]),
+            ('--delay must be an integer from -9223372036854775808 to 9223372036854775807: "5s"', *publish, "--delay", "5s"),
+            ('--priority must be an integer from -2147483648 to 2147483647: "2147483648"', *publish, "--priority", "2147483648"),
+            ('--timeout must be an integer from 1 to 2147483647: "0"', *publish, "--timeout", "0"),
+            ("Unknown option: --prority", *consume, "--prority", "5"), ("--consumer-id requires a value", *consume, "--consumer-id"),
+            ('Unexpected argument: "-h"', *consume, "-h"), ("Unknown command: --queue", "consumer", *consume[2:]),
+            ('--visibility must be an integer from 1 to 2147483647: "1m"', *consume, "--visibility", "1m"),
+            ('--visibility must be an integer from 1 to 2147483647: "0"', *consume, "--visibility", "0"),
+            ('--timeout must be an integer from 1 to 2147483647: "2147483648"', *consume, "--timeout", "2147483648"),
+            ('--limit must be an integer from -2147483648 to 2147483647: ""', "consumer", "list-dlq", "--queue", "cli", "--limit", "")):
+        output = mq.cli(f"yirangmq-cli-{binary}", *args, success=False)
+        check(error in output, f"{binary} {args} shows another error: {output}")
+        check(("Usage:" in output) == ("Unknown command" in error), f"{binary} {args} shows the wrong help: {output}")
+    check(mq.ok("metrics", {})["requests"]["total"] == before + 1, "request sent in spite of a wrong argument")
+    check(not list((mq.root / "ipc/requests").iterdir()), "refused request left behind")
+    check(mq.state("cli", ready=1), "wrong argument changed the queue")
+    # The CLIs must pass on a number of their configuration file as it is, so that the daemon can refuse it.
+    folder = mq.root / "configured"
+    folder.mkdir()
+    for binary in ("publisher", "consumer"):
+        shutil.copy2(mq.root / f"yirangmq-cli-{binary}", folder)
+    for name, settings, binary, *args in (
+            ("priority", {"publisher": {"priority": 2**31}}, *publish), ("priority", {"priority": 2**31}, *publish),
+            ("visibilityTimeoutSec", {"consumer": {"visibilityTimeoutSec": 2**32 + 1}}, *consume),
+            ("visibilityTimeoutSec", {"visibilityTimeoutSec": 2**32 + 1}, *consume),
+            ("visibilityTimeoutSec", {"visibilityTimeoutSec": 2**32 + 1}, "consumer", "extend-lease", "--message-key", "msg:cli:x")):
+        (folder / f"{binary}_configuration.json").write_text(json.dumps(settings))
+        output = mq.cli(f"configured/yirangmq-cli-{binary}", *args, success=False)
+        check(f"{name} must be from" in output, f"{args} with {settings} shows another error: {output}")
+        check(mq.state("cli", ready=1), f"{args} with {settings} changed the queue")
+    shutil.rmtree(folder)
     # Here -h is the message, which the daemon refuses.
     mq.cli("yirangmq-cli-publisher", "--message", "-h", "--queue", "cli", success=False)
     result = mq.consume("cli")
@@ -246,11 +288,27 @@ def health_cli(mq):
     lease = result["lease"]
     mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
            "--lease-id", lease["leaseId"], "--consumer-id", "wrong", success=False)
-    check(mq.state("cli", inflight=1), "rejected CLI ACK changed state")
+    output = mq.cli("yirangmq-cli-consumer", "nack", "--message-key", lease["messageKey"],
+                    "--lease-id", lease["leaseId"], "--consumer-id", "worker", "--requeue", "False", success=False)
+    check('--requeue must be true, false, 1, 0, yes or no: "False"' in output, f"unclear error: {output}")
+    check(mq.state("cli", inflight=1), "rejected CLI ACK or NACK changed state")
     mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
            "--lease-id", lease["leaseId"], "--consumer-id", "worker")
     mq.cli("yirangmq-cli-consumer", "consume", "--queue", "cli")
     mq.empty("cli")
+    # Each name of a command of the consumer, in an order that takes one message through every state.
+    key = mq.publish("cli")
+    lease = ("--message-key", key)
+    for command, args, answer, state in (
+            ("consume", ("--queue", "cli"), key, "inflight"), ("extend-lease", lease, "Lease extended", "inflight"),
+            ("extend", lease, "Lease extended", "inflight"), ("extendlease", lease, "Lease extended", "inflight"),
+            ("nack", lease, "Message nacked", "dlq"), ("list-dlq", ("--queue", "cli"), key, "dlq"),
+            ("listdlq", ("--queue", "cli"), key, "dlq"), ("dlq", ("--queue", "cli"), key, "dlq"),
+            ("reprocess", lease, "Message reprocessed", "ready"), ("consume", ("--queue", "cli"), key, "inflight"),
+            ("nack", lease, "Message nacked", "dlq"), ("reprocess-dlq", lease, "Message reprocessed", "ready"),
+            ("consume", ("--queue", "cli"), key, "inflight"), ("ack", lease, "Message acknowledged", None)):
+        output = mq.cli("yirangmq-cli-consumer", command, *args, "--consumer-id", "worker")
+        check(answer in output and mq.state("cli", **({state: 1} if state else {})), f"{command} did something else: {output}")
     # Whoever reads the output may be gone, as in "publish | grep -q".
     reader, writer = os.pipe()
     os.close(reader)
@@ -261,6 +319,22 @@ def health_cli(mq):
            "--lease-id", lease["leaseId"], "--consumer-id", "worker", stdout=writer)
     os.close(writer)
     mq.empty("cli")
+    for value, target in (((), "ready"), (("true",), "ready"), (("1",), "ready"), (("yes",), "ready"),
+                          (("false",), "dlq"), (("0",), "dlq"), (("no",), "dlq")):
+        key = mq.publish("cli")
+        lease = mq.lease("cli", key)["lease"]
+        mq.cli("yirangmq-cli-consumer", "nack", "--message-key", key,
+               "--lease-id", lease["leaseId"], "--consumer-id", "worker", "--requeue", *value)
+        check(mq.state("cli", **{target: 1}), f"--requeue {value} did not move the message to {target}")
+        if target == "dlq":
+            check(key in mq.cli("yirangmq-cli-consumer", "list-dlq", "--queue", "cli", "--limit", "-1"), "--limit -1 shows no message")
+            mq.ok("reprocess", {"messageKey": key})
+        mq.settle("ack", mq.lease("cli", key))
+    mq.empty("cli")
+    # 30 days in milliseconds need more than 32 bits. No command deletes this message, so it stays in a queue of its own.
+    queue = f"later-{uuid.uuid4().hex}"
+    mq.cli("yirangmq-cli-publisher", "--queue", queue, "--message", '{"deviceId":"x"}', "--delay", "2592000000")
+    check(mq.state(queue, delayed=1), "message with a delay of 30 days not delayed")
     metrics = mq.ok("metrics", {})
     check(metrics["requests"]["total"] > 0, "request metrics not recorded")
 

@@ -54,7 +54,7 @@ auto Configurations::timeout_ms() -> int32_t { return mailbox_config_.timeout_ms
 
 auto Configurations::default_queue() -> std::string { return default_queue_; }
 auto Configurations::default_target() -> std::string { return default_target_; }
-auto Configurations::default_priority() -> int32_t { return default_priority_; }
+auto Configurations::default_priority() -> int64_t { return default_priority_; }
 
 auto Configurations::client_id() -> std::string { return client_id_; }
 
@@ -137,7 +137,7 @@ auto Configurations::load() -> void
 			}
 			if (pub.contains("priority") && pub["priority"].is_number())
 			{
-				default_priority_ = pub["priority"].get<int32_t>();
+				default_priority_ = pub["priority"].get<int64_t>();
 			}
 		}
 
@@ -152,7 +152,7 @@ auto Configurations::load() -> void
 		}
 		if (config.contains("priority") && config["priority"].is_number())
 		{
-			default_priority_ = config["priority"].get<int32_t>();
+			default_priority_ = config["priority"].get<int64_t>();
 		}
 
 		// Client ID

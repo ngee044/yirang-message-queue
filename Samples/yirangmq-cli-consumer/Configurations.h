@@ -33,7 +33,7 @@ public:
 	// Consumer defaults
 	auto default_queue() -> std::string;
 	auto consumer_id() -> std::string;
-	auto visibility_timeout_sec() -> int32_t;
+	auto visibility_timeout_sec() -> int64_t;
 
 protected:
 	auto load() -> void;
@@ -54,5 +54,5 @@ private:
 	// Consumer defaults
 	std::string default_queue_;
 	std::string consumer_id_;
-	int32_t visibility_timeout_sec_;
+	int64_t visibility_timeout_sec_;
 };

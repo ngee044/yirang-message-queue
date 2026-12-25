@@ -5,8 +5,11 @@
 #include <nlohmann/json.hpp>
 
 #include <csignal>
+#include <cstdint>
+#include <cstdlib>
 #include <format>
 #include <string>
+#include <vector>
 
 using json = nlohmann::json;
 using namespace Utilities;
@@ -75,7 +78,7 @@ Examples:
 auto cmd_publish(ArgumentParser& args, Configurations& config) -> int
 {
 	auto message = args.to_string("--message");
-	auto delay = args.to_int("--delay");
+	auto delay = args.to_string("--delay");
 
 	std::string queue = config.default_queue();
 	std::string target = config.default_target();
@@ -96,7 +99,8 @@ auto cmd_publish(ArgumentParser& args, Configurations& config) -> int
 	payload["queue"] = queue;
 	payload["message"] = message.value();
 	payload["priority"] = config.default_priority();
-	payload["delayMs"] = delay.value_or(0);
+	// Not to_long(): it is too short for this value where long has 32 bits.
+	payload["delayMs"] = delay.has_value() ? std::atoll(delay->c_str()) : 0;
 	if (!target.empty())
 	{
 		payload["targetConsumerId"] = target;
@@ -297,27 +301,30 @@ auto main(int argc, char* argv[]) -> int
 	// Re-parse args for command
 	ArgumentParser cmd_args(argc, argv);
 
-	// Determine command: check if first arg is a known command or default to "publish"
-	std::string command = "publish";
-	bool help_requested = cmd_args.to_string("--help").has_value();
-	if (argc >= 2)
-	{
-		std::string first_arg = argv[1];
-		if (first_arg == "publish" || first_arg == "status" || first_arg == "health" ||
-		    first_arg == "metrics" || first_arg == "help" || first_arg == "--help" || first_arg == "-h")
-		{
-			command = first_arg;
-			// Only after a command: in "--message -h" it is the message.
-			help_requested = help_requested || (argc >= 3 && std::string(argv[2]) == "-h");
-		}
-		// Otherwise, assume it's an option like --message and default to publish
-	}
-
+	// Get command (default to "publish" if the first argument is an option like --message)
+	const bool has_command = argc >= 2 && !std::string(argv[1]).starts_with("--");
+	const std::string command = has_command ? argv[1] : "publish";
+	const std::vector<std::string> options(argv + (has_command ? 2 : 1), argv + argc);
 	int result = 0;
 
+	// Only after a command: in "--message -h" it is the message.
+	const bool help_requested = cmd_args.to_string("--help").has_value() || (has_command && argc >= 3 && std::string(argv[2]) == "-h");
 	if (help_requested || command == "help" || command == "-h")
 	{
 		print_usage();
+	}
+	else if (command != "publish" && command != "status" && command != "health" && command != "metrics")
+	{
+		Logger::handle().write(LogTypes::Error, std::format("Unknown command: {}", command));
+		print_usage();
+		result = 1;
+	}
+	else if (auto valid = ArgumentParser::validate(options, { "--ipc-root", "--client-id", "--queue", "--message", "--target" },
+				 { { "--timeout", { 1, INT32_MAX } }, { "--priority", { INT32_MIN, INT32_MAX } }, { "--delay", { INT64_MIN, INT64_MAX } } }, {});
+			 !valid)
+	{
+		Logger::handle().write(LogTypes::Error, valid.error());
+		result = 1;
 	}
 	else if (command == "publish")
 	{

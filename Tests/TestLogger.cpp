@@ -349,23 +349,38 @@ TEST(LoggerTest, ClosedConsoleDoesNotReachOtherFiles)
 	log.console_mode(LogTypes::Information);
 	log.file_mode(LogTypes::None);
 
-	const int console = dup(STDOUT_FILENO);
-	ASSERT_GE(console, 0);
-	close(STDOUT_FILENO);
-	log.start("console");
+	// If the standard input is closed too, the logger's /dev/null gets that descriptor and has to move.
+	for (const bool close_input : { false, true })
 	{
-		std::ofstream file(path);
-		file << "{}" << std::flush;
-		log.write(LogTypes::Information, "not for the file");
-		log.stop();
-	}
-	dup2(console, STDOUT_FILENO);
-	close(console);
-	log.console_mode(LogTypes::None);
+		// A plain dup() could take the descriptor of a standard input that is already closed.
+		const int console = fcntl(STDOUT_FILENO, F_DUPFD, 3);
+		ASSERT_GE(console, 0);
+		const int input = close_input ? fcntl(STDIN_FILENO, F_DUPFD, 3) : -1;
+		close(STDOUT_FILENO);
+		if (input >= 0)
+		{
+			close(STDIN_FILENO);
+		}
+		log.start("console");
+		{
+			std::ofstream file(path);
+			file << "{}" << std::flush;
+			log.write(LogTypes::Information, "not for the file");
+			log.stop();
+		}
+		dup2(console, STDOUT_FILENO);
+		close(console);
+		if (input >= 0)
+		{
+			dup2(input, STDIN_FILENO);
+			close(input);
+		}
 
-	std::string content;
-	std::getline(std::ifstream(path), content, '\0');
-	EXPECT_EQ(content, "{}");
+		std::string content;
+		std::getline(std::ifstream(path), content, '\0');
+		EXPECT_EQ(content, "{}") << "standard input closed too: " << close_input;
+	}
+	log.console_mode(LogTypes::None);
 }
 #endif
 

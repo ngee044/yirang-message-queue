@@ -471,8 +471,8 @@ TEST_F(FileSystemAdapterTest, ProcessDelayedMessages)
 	auto env = make_envelope("delay_q", R"({"data":"delayed"})");
 	adapter_->enqueue(env);
 
-	// Must lease first to create lease meta (required by delay_message)
-	auto lease_result = adapter_->lease_next("delay_q", "w1", 30);
+	// Must lease first to create lease meta (required by delay_message), which has to be expired
+	auto lease_result = adapter_->lease_next("delay_q", "w1", 0);
 	ASSERT_TRUE(lease_result.leased);
 
 	// Now delay the message (moves from processing to delayed)
@@ -505,8 +505,8 @@ TEST_F(FileSystemAdapterTest, MoveToDlq)
 	auto msg_key = env.key;
 	adapter_->enqueue(env);
 
-	// Must lease first to create lease meta (required by move_to_dlq)
-	auto lease_result = adapter_->lease_next("dlq_test_q", "w1", 30);
+	// Must lease first to create lease meta (required by move_to_dlq), which has to be expired
+	auto lease_result = adapter_->lease_next("dlq_test_q", "w1", 0);
 	ASSERT_TRUE(lease_result.leased);
 
 	auto [dok, derr] = adapter_->move_to_dlq(msg_key, "poison pill");
@@ -531,7 +531,7 @@ TEST_F(FileSystemAdapterTest, ReprocessDlqMessageMovesBackToReady)
 	adapter_->enqueue(env);
 
 	// Lease then move to DLQ
-	auto lease_result = adapter_->lease_next("reprocess_q", "w1", 30);
+	auto lease_result = adapter_->lease_next("reprocess_q", "w1", 0);
 	ASSERT_TRUE(lease_result.leased);
 
 	auto [move_ok, move_err] = adapter_->move_to_dlq(msg_key, "test failure");
@@ -886,9 +886,10 @@ TEST_F(FileSystemAdapterTest, StaleLeaseOfSettledMessageIsRemoved)
 		const auto leased = adapter_->lease_next("settled", "worker", 30);
 		ASSERT_TRUE(leased.lease.has_value());
 		const auto stale = lease_path(envelope);
-		fs::copy_file(stale, stale.string() + ".backup");
+		auto meta = nlohmann::json::parse(std::ifstream(stale));
+		meta["leaseUntil"] = 1;
 		ASSERT_TRUE(std::get<0>(adapter_->ack(*leased.lease)));
-		fs::rename(stale.string() + ".backup", stale);
+		std::ofstream(stale) << meta;
 
 		const auto records = records_of([&]()
 			{
@@ -909,7 +910,7 @@ TEST_F(FileSystemAdapterTest, LeaseIsKeptWhenMessageCannotBeMoved)
 {
 	const auto envelope = make_envelope("stuck");
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
-	ASSERT_TRUE(adapter_->lease_next("stuck", "worker", 30).leased);
+	ASSERT_TRUE(adapter_->lease_next("stuck", "worker", 0).leased);
 	const auto queue_dir = temp_dir_->path_obj() / "fs/stuck";
 	const auto sweep_into = [&](const std::string& folder)
 	{
@@ -957,7 +958,7 @@ TEST_F(FileSystemAdapterTest, LeaseIsKeptWhenMessageCannotBeMoved)
 		{
 			EXPECT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(envelope.key)));
 		}
-		ASSERT_TRUE(adapter_->lease_next("stuck", "worker", 30).leased) << folder;
+		ASSERT_TRUE(adapter_->lease_next("stuck", "worker", 0).leased) << folder;
 	}
 }
 
@@ -1286,4 +1287,38 @@ TEST_F(FileSystemAdapterTest, LeaseStaysWhileProcessingFolderCannotBeReached)
 	EXPECT_EQ(metrics.delayed, 1u);
 	EXPECT_EQ(metrics.dlq, 1u);
 	EXPECT_EQ(metrics.inflight, 0u);
+}
+
+// TC-FS-33: a crash can leave the expired lease of a message that is back in inbox/, so the sweep lists a message that can be leased.
+TEST_F(FileSystemAdapterTest, SweepDoesNotTakeBackMessageThatWasLeasedAgain)
+{
+	using settle_callback = std::function<std::tuple<bool, std::optional<std::string>>(const std::string&)>;
+	const std::vector<std::pair<std::string, settle_callback>> settles = {
+		{ "retry-later", [this](const std::string& key) { return adapter_->delay_message(key, 60000); } },
+		{ "retry-now", [this](const std::string& key) { return adapter_->delay_message(key, 0); } },
+		{ "dlq", [this](const std::string& key) { return adapter_->move_to_dlq(key, "swept"); } }
+	};
+	for (const auto& [queue, settle] : settles)
+	{
+		SCOPED_TRACE(queue);
+		const auto envelope = make_envelope(queue);
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		ASSERT_TRUE(adapter_->lease_next(queue, "crashed", 0).leased);
+		const auto queue_dir = temp_dir_->path_obj() / "fs" / queue;
+		const auto filename = envelope.message_id + ".json";
+		fs::rename(queue_dir / "processing" / filename, queue_dir / "inbox" / filename);
+
+		const auto expired = std::get<0>(adapter_->get_expired_inflight_messages());
+		ASSERT_EQ(expired.size(), 1u);
+		ASSERT_EQ(expired[0].message_key, envelope.key);
+		const auto leased = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(leased.lease.has_value()) << leased.error.value_or("no message");
+
+		const auto [ok, error] = settle(expired[0].message_key);
+		EXPECT_FALSE(ok);
+		EXPECT_EQ(error.value_or("no error"), "message has no expired lease");
+		EXPECT_TRUE(fs::exists(queue_dir / "processing" / filename));
+		const auto [acked, ack_error] = adapter_->ack(*leased.lease);
+		EXPECT_TRUE(acked) << ack_error.value_or("");
+	}
 }

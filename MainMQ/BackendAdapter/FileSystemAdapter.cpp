@@ -871,7 +871,7 @@ auto FileSystemAdapter::delay_message(const std::string& message_key, int64_t de
 	}
 
 	// Read lease meta to get queue info
-	auto [meta_opt, meta_error] = read_lease_meta(message_key);
+	auto [meta_opt, meta_error] = read_expired_lease_meta(message_key);
 	if (!meta_opt.has_value())
 	{
 		return { false, meta_error };
@@ -954,7 +954,7 @@ auto FileSystemAdapter::move_to_dlq(const std::string& message_key, const std::s
 		return { false, "adapter not open" };
 	}
 
-	auto [meta_opt, meta_error] = read_lease_meta(message_key);
+	auto [meta_opt, meta_error] = read_expired_lease_meta(message_key);
 	if (!meta_opt.has_value())
 	{
 		return { false, meta_error };
@@ -972,16 +972,10 @@ auto FileSystemAdapter::move_to_file(const std::string& message_key, const std::
 		return { false, "adapter not open" };
 	}
 
-	auto [meta, meta_error] = read_lease_meta(message_key);
+	auto [meta, meta_error] = read_expired_lease_meta(message_key);
 	if (!meta.has_value())
 	{
 		return { false, meta_error };
-	}
-
-	// A new lease can have been issued since the list of expired ones was made.
-	if (current_time_ms() < meta->lease_until_ms)
-	{
-		return { false, "message has no expired lease" };
 	}
 
 	return move_message_to_file(message_key, *meta, reason);
@@ -1421,6 +1415,20 @@ auto FileSystemAdapter::read_lease_meta(const std::string& message_key)
 	{
 		return { std::nullopt, std::format("lease meta parse error: {}", e.what()) };
 	}
+}
+
+auto FileSystemAdapter::read_expired_lease_meta(const std::string& message_key)
+	-> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>
+{
+	auto [meta, read_error] = read_lease_meta(message_key);
+
+	// A new lease can have been issued since the list of expired ones was made.
+	if (meta.has_value() && current_time_ms() < meta->lease_until_ms)
+	{
+		return { std::nullopt, "message has no expired lease" };
+	}
+
+	return { meta, read_error };
 }
 
 auto FileSystemAdapter::delete_lease_meta(const std::string& message_key)

@@ -3,6 +3,7 @@
 #include "BackendAdapter.h"
 
 #include "SQLite.h"
+#include "StoredMessage.h"
 
 #include <mutex>
 #include <string>
@@ -53,11 +54,14 @@ public:
 private:
 	// The functions below expect db_mutex_ to be held.
 
-	// Also returns the key of a message that could not be read.
+	// Also returns the key of a message that is damaged. The error of the result tells the cause.
 	auto lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
 		-> std::tuple<LeaseResult, std::optional<std::string>>;
-	// Finishes an ACK instead if the payload is in archive/ already.
+	// Finishes an ACK instead if the payload is in archive/ already. Moves only the rows if the payload is certainly gone.
 	auto move_message_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>;
+	// Finishes the request instead that was cut short after it had moved the payload.
+	auto move_damaged_message(const std::string& queue, const std::string& message_key, const std::string& cause)
+		-> std::tuple<bool, std::optional<std::string>>;
 	// Needs an open transaction.
 	auto delete_rows(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 
@@ -74,7 +78,7 @@ private:
 
 	auto write_payload(const std::string& queue, const std::string& message_id, const std::string& payload) -> std::tuple<bool, std::optional<std::string>>;
 	auto read_message(const std::string& queue, const std::string& message_key, const std::string& payload_path)
-		-> std::tuple<std::optional<MessageEnvelope>, std::optional<std::string>>;
+		-> std::tuple<std::optional<MessageEnvelope>, std::optional<ReadError>>;
 	// Finds the payload in archive/ or dlq/ too, where an interrupted request can have left it.
 	auto move_payload(const std::string& queue, const std::string& message_id, const std::string& target_path)
 		-> std::tuple<bool, std::optional<std::string>>;

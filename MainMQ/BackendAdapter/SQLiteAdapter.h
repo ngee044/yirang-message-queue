@@ -3,6 +3,7 @@
 #include "BackendAdapter.h"
 
 #include "SQLite.h"
+#include "StoredMessage.h"
 
 #include <mutex>
 #include <string>
@@ -44,6 +45,16 @@ public:
 	auto purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>> override;
 
 private:
+	// The functions below expect db_mutex_ to be held.
+
+	// Also returns the key of a message that is damaged. The error of the result tells the cause.
+	auto lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
+		-> std::tuple<LeaseResult, std::optional<std::string>>;
+	auto read_message(const std::string& queue, const std::string& message_key)
+		-> std::tuple<std::optional<MessageEnvelope>, std::optional<ReadError>>;
+	auto move_message_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>;
+	auto move_damaged_message(const std::string& message_key, const std::string& cause) -> std::tuple<bool, std::optional<std::string>>;
+
 	auto apply_pragmas(void) -> std::tuple<bool, std::optional<std::string>>;
 	auto ensure_schema(void) -> std::tuple<bool, std::optional<std::string>>;
 	auto load_schema_sql(void) -> std::tuple<std::optional<std::string>, std::optional<std::string>>;

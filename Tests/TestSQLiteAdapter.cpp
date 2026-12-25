@@ -879,35 +879,45 @@ TEST_F(SQLiteAdapterTest, LegacySchemaGainsLeaseConsumerColumn)
 }
 
 // TC-SQL-27
-TEST_F(SQLiteAdapterTest, LeaseMalformedEnvelopeRollsBack)
+TEST_F(SQLiteAdapterTest, LeaseMovesDamagedMessageToDlq)
 {
-	auto envelope = make_envelope("damaged");
-	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
-
+	const std::string queue = "damaged";
 	DataBase::SQLite db;
 	ASSERT_TRUE(db.open(make_sqlite_config(temp_dir_->path()).sqlite.db_path));
-	ASSERT_TRUE(db.execute("CREATE TEMP TABLE original AS SELECT value FROM kv;"));
-	for (auto sql : { "UPDATE kv SET value = '{';", "UPDATE kv SET value = '{}';" })
+	for (const std::string damage : { "UPDATE kv SET value = '{'", "UPDATE kv SET value = '{}'", "UPDATE kv SET value = '{\"payload\":1}'", "DELETE FROM kv" })
 	{
-		ASSERT_TRUE(db.execute(sql));
-		auto result = adapter_->lease_next(envelope.queue, "worker", 30);
-		EXPECT_FALSE(result.leased);
-		EXPECT_TRUE(result.error.has_value());
-		EXPECT_FALSE(result.message.has_value());
-		EXPECT_FALSE(result.lease.has_value());
+		SCOPED_TRACE(damage);
+		const auto damaged = make_envelope(queue, R"({"data":"first"})", 1);
+		const auto next = make_envelope(queue);
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(damaged)));
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(next)));
+		ASSERT_TRUE(db.execute("CREATE TEMP TABLE original AS SELECT * FROM kv;"));
+		ASSERT_TRUE(db.execute(std::format("{} WHERE key = '{}';", damage, damaged.key)));
 
-		auto [metrics, error] = adapter_->metrics(envelope.queue);
-		ASSERT_FALSE(error.has_value()) << error.value_or("");
-		EXPECT_EQ(metrics.ready, 1u);
-		EXPECT_EQ(metrics.inflight, 0u);
+		const auto before = now_ms();
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+		EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
+		EXPECT_EQ(result.message->key, next.key);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+
+		const auto [dlq, dlq_error] = adapter_->list_dlq_messages(queue, 10);
+		EXPECT_FALSE(dlq_error.has_value()) << dlq_error.value_or("");
+		ASSERT_EQ(dlq.size(), 1u);
+		EXPECT_EQ(dlq.front().message_key, damaged.key);
+		EXPECT_TRUE(dlq.front().reason.starts_with("damaged message: ")) << dlq.front().reason;
+		EXPECT_GE(dlq.front().dlq_at_ms, before);
+		EXPECT_FALSE(std::get<0>(adapter_->reprocess_dlq_message(damaged.key)));
+
+		ASSERT_TRUE(db.execute(std::format("INSERT OR REPLACE INTO kv SELECT * FROM original WHERE key = '{}'; DROP TABLE original;", damaged.key)));
+		auto [reprocessed, reprocess_error] = adapter_->reprocess_dlq_message(damaged.key);
+		EXPECT_TRUE(reprocessed) << reprocess_error.value_or("");
+		const auto recovered = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(recovered.message.has_value()) << recovered.error.value_or("no message");
+		EXPECT_EQ(recovered.message->attempt, 1);
+		EXPECT_EQ(recovered.message->payload_json, damaged.payload_json);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*recovered.lease)));
 	}
-
-	ASSERT_TRUE(db.execute("UPDATE kv SET value = (SELECT value FROM original);"));
-	auto recovered = adapter_->lease_next(envelope.queue, "worker", 30);
-	ASSERT_TRUE(recovered.leased) << recovered.error.value_or("");
-	ASSERT_TRUE(recovered.message.has_value());
-	EXPECT_EQ(recovered.message->attempt, 1);
-	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
 }
 
 // TC-SQL-29
@@ -931,7 +941,7 @@ TEST_F(SQLiteAdapterTest, NackDoesNotRequeueWhenTheAttemptsCannotBeRead)
 	EXPECT_EQ(metrics.inflight, 1u);
 }
 
-// TC-SQL-30: a message that cannot be read would fail every lease at the head of the ready queue.
+// TC-SQL-30: the next consume would only move the message back to the DLQ.
 TEST_F(SQLiteAdapterTest, ReprocessRejectsMessageThatCannotBeDelivered)
 {
 	const auto envelope = make_envelope("damaged");
@@ -1056,10 +1066,69 @@ TEST_F(SQLiteAdapterTest, ParseErrorsDoNotQuoteTheStoredValue)
 	DataBase::SQLite db;
 	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
 	ASSERT_TRUE(db.execute("UPDATE kv SET value = substr(value, 1, instr(value, 'secret') + 8);"));
-	expect_hidden(adapter_->lease_next(envelope.queue, "worker", 30).error);
-	ASSERT_TRUE(std::get<0>(adapter_->move_to_dlq(envelope.key, "failed")));
+	EXPECT_FALSE(adapter_->lease_next(envelope.queue, "worker", 30).leased);
+	const auto dlq = std::get<0>(adapter_->list_dlq_messages(envelope.queue, 10));
+	ASSERT_EQ(dlq.size(), 1u);
+	expect_hidden(dlq.front().reason);
 	expect_hidden(std::get<1>(adapter_->reprocess_dlq_message(envelope.key)));
 
 	ASSERT_TRUE(db.execute("INSERT INTO kv VALUES ('policy:damaged', '{\"retry\":\"secret', 'policy', 1, 1, NULL);"));
 	expect_hidden(std::get<1>(adapter_->load_policy(envelope.queue)));
+}
+
+// TC-SQL-33: one consume must not hold up the other requests while it moves thousands of messages.
+TEST_F(SQLiteAdapterTest, LeaseMovesDamagedMessagesInSteps)
+{
+	const std::string queue = "damaged";
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(db.execute(
+		"WITH RECURSIVE ids(id) AS (SELECT 0 UNION ALL SELECT id + 1 FROM ids WHERE id < 149) "
+		"INSERT INTO kv SELECT 'msg:damaged:id-' || id, '{', 'message', 1, 1, NULL FROM ids;"
+		"INSERT INTO msg_index (queue, state, available_at, message_key) SELECT 'damaged', 'ready', 1, key FROM kv;"));
+	const auto last = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(last)));
+
+	const auto stopped = adapter_->lease_next(queue, "worker", 30);
+	EXPECT_FALSE(stopped.leased);
+	EXPECT_TRUE(stopped.error.has_value());
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 100u);
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 51u);
+
+	const auto result = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->key, last.key);
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 150u);
+
+	auto [purged, error] = adapter_->purge_dlq_messages(queue, now_ms());
+	EXPECT_EQ(purged, 150);
+	EXPECT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 0u);
+}
+
+// TC-SQL-34
+TEST_F(SQLiteAdapterTest, LeaseReportsDamagedMessageThatCannotBeMoved)
+{
+	const auto envelope = make_envelope("damaged");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(db.execute("UPDATE kv SET value = '{';"));
+
+	// With IGNORE the statement succeeds without changing the row, which would otherwise be picked again and again.
+	for (const std::string action : { "IGNORE", "ABORT, 'stopped by the test'" })
+	{
+		ASSERT_TRUE(db.execute(std::format(
+			"CREATE TRIGGER fail_move BEFORE UPDATE OF state ON msg_index WHEN NEW.state = 'dlq' BEGIN SELECT RAISE({}); END;", action)));
+		const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+		EXPECT_FALSE(result.leased) << action;
+		EXPECT_TRUE(result.error.has_value()) << action;
+		EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).ready, 1u) << action;
+		ASSERT_TRUE(db.execute("DROP TRIGGER fail_move;"));
+	}
+
+	const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	EXPECT_FALSE(result.leased);
+	EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
+	EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).dlq, 1u);
 }

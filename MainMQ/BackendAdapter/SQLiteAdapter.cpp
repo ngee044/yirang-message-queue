@@ -3,6 +3,7 @@
 #include "Converter.h"
 #include "File.h"
 #include "Generator.h"
+#include "Logger.h"
 #include "MessagePurge.h"
 
 #include <nlohmann/json.hpp>
@@ -281,13 +282,44 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
 
-	LeaseResult result;
-
 	if (!db_.is_open())
 	{
+		LeaseResult result;
 		result.error = "database is not open";
 		return result;
 	}
+
+	std::optional<std::string> moved_key;
+	for (int32_t moved = 0;; ++moved)
+	{
+		auto [result, damaged_key] = lease_first_ready(queue, consumer_id, visibility_timeout_sec);
+
+		// A message that is still the first one after it was moved would be picked forever, for example with a damaged index.
+		if (!damaged_key.has_value() || damaged_key == moved_key)
+		{
+			return result;
+		}
+
+		if (moved == max_moves_per_lease)
+		{
+			result.error = std::format("moved {} messages out of the way, consume again to go on", moved);
+			return result;
+		}
+
+		auto [ok, move_error] = move_damaged_message(*damaged_key, result.error.value_or("unknown"));
+		if (!ok)
+		{
+			result.error = move_error;
+			return result;
+		}
+		moved_key = damaged_key;
+	}
+}
+
+auto SQLiteAdapter::lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
+	-> std::tuple<LeaseResult, std::optional<std::string>>
+{
+	LeaseResult result;
 
 	auto now = current_time_ms();
 	auto lease_until = now + (static_cast<int64_t>(visibility_timeout_sec) * 1000);
@@ -296,7 +328,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	if (!tx_result)
 	{
 		result.error = tx_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	// Find next ready message (priority DESC, available_at ASC)
@@ -316,7 +348,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = select_stmt_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	auto select_stmt = *select_stmt_result;
@@ -334,7 +366,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 		{
 			result.error = step_error(step_result);
 		}
-		return result;
+		return { result, std::nullopt };
 	}
 
 	std::string message_key = select_stmt->column_text(0);
@@ -352,7 +384,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = update_stmt_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	auto update_stmt = *update_stmt_result;
@@ -366,68 +398,72 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = "failed to update message state";
-		return result;
+		return { result, std::nullopt };
 	}
 
-	// Fetch message content from kv table
-	std::string kv_sql = std::format(
-		"SELECT value FROM {} WHERE key = ?;",
-		sqlite_config_.kv_table
-	);
-
-	auto kv_stmt_result = db_.prepare(kv_sql);
-	if (!kv_stmt_result)
+	auto [message, read_error] = read_message(queue, message_key);
+	if (!message.has_value())
 	{
 		db_.rollback();
-		result.error = kv_stmt_result.error();
-		return result;
+		result.error = read_error->message;
+		return { result, read_error->damaged ? std::optional(message_key) : std::nullopt };
 	}
 
-	auto kv_stmt = *kv_stmt_result;
-	kv_stmt->bind_text(1, message_key);
-
-	if (kv_stmt->step() != SQLITE_ROW)
+	auto commit_result = db_.commit();
+	if (!commit_result)
 	{
 		db_.rollback();
-		result.error = "message not found in kv table";
-		return result;
+		result.error = commit_result.error();
+		return { result, std::nullopt };
 	}
 
-	std::string value_json = kv_stmt->column_text(0);
+	LeaseToken lease;
+	lease.lease_id = lease_id;
+	lease.message_key = message_key;
+	lease.consumer_id = consumer_id;
+	lease.lease_until_ms = lease_until;
 
-	// Parse message envelope
+	message->priority = priority;
+	message->attempt = attempt + 1;
+	result.leased = true;
+	result.message = message;
+	result.lease = lease;
+
+	return { result, std::nullopt };
+}
+
+auto SQLiteAdapter::read_message(const std::string& queue, const std::string& message_key)
+	-> std::tuple<std::optional<MessageEnvelope>, std::optional<ReadError>>
+{
+	auto stmt_result = db_.prepare(std::format("SELECT value FROM {} WHERE key = ?;", sqlite_config_.kv_table));
+	if (!stmt_result)
+	{
+		return { std::nullopt, ReadError{ stmt_result.error() } };
+	}
+
+	auto stmt = *stmt_result;
+	stmt->bind_text(1, message_key);
+
+	int step_result = stmt->step();
+	if (step_result == SQLITE_DONE)
+	{
+		return { std::nullopt, ReadError{ "message not found in kv table", true } };
+	}
+	if (step_result != SQLITE_ROW)
+	{
+		return { std::nullopt, ReadError{ step_error(step_result) } };
+	}
+
 	try
 	{
-		MessageEnvelope msg = read_envelope(json::parse(value_json), queue);
-		msg.key = message_key;
-		msg.priority = priority;
-		msg.attempt = attempt + 1;
-
-		auto commit_result = db_.commit();
-		if (!commit_result)
-		{
-			db_.rollback();
-			result.error = commit_result.error();
-			return result;
-		}
-
-		LeaseToken lease;
-		lease.lease_id = lease_id;
-		lease.message_key = message_key;
-		lease.consumer_id = consumer_id;
-		lease.lease_until_ms = lease_until;
-
-		result.leased = true;
-		result.message = msg;
-		result.lease = lease;
+		auto message = read_envelope(json::parse(stmt->column_text(0)), queue);
+		message.key = message_key;
+		return { message, std::nullopt };
 	}
 	catch (const json::exception& e)
 	{
-		db_.rollback();
-		result.error = parse_error("message", e);
+		return { std::nullopt, ReadError{ parse_error("message", e), true } };
 	}
-
-	return result;
 }
 
 auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>>
@@ -1168,6 +1204,26 @@ auto SQLiteAdapter::move_to_dlq(const std::string& message_key, const std::strin
 		return { false, "database is not open" };
 	}
 
+	return move_message_to_dlq(message_key, reason);
+}
+
+auto SQLiteAdapter::move_damaged_message(const std::string& message_key, const std::string& cause)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	const auto reason = std::format("damaged message: {}", cause);
+	auto [moved, move_error] = move_message_to_dlq(message_key, reason);
+	if (!moved)
+	{
+		return { false, move_error };
+	}
+
+	Logger::handle().write(LogTypes::Error, std::format("Moved message {} to the DLQ: {}", message_key, reason));
+	return { true, std::nullopt };
+}
+
+auto SQLiteAdapter::move_message_to_dlq(const std::string& message_key, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
 	auto tx_result = db_.begin_transaction();
 	if (!tx_result)
 	{
@@ -1489,7 +1545,7 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 	std::string value_json = kv_select_stmt->column_text(0);
 	try
 	{
-		// A broken message at the head of the ready queue would block later deliveries.
+		// The next consume would only move a damaged message back to the DLQ.
 		json envelope = json::parse(value_json);
 		read_envelope(envelope, "");
 

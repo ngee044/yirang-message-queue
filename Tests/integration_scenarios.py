@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 import json
 import os
@@ -12,6 +13,7 @@ import resource
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -403,13 +405,55 @@ def malformed_stale(mq):
     if stored and UNREADABLE.exists():
         kept = stored.rename(stored.with_suffix(".kept"))
         stored.symlink_to(UNREADABLE)
-        mq.reject("consume", {"queue": "damaged", "consumerId": "worker"}, "ERR_INTERNAL_ERROR")
-        kept.replace(stored)
+        if stored.parent.name == "active":
+            check(mq.consume("damaged")["message"] is None, "unreadable message delivered")
+            kept.replace(stored.parent.with_name("dlq") / stored.name)
+            mq.ok("reprocess_dlq", {"messageKey": key})
+        else:
+            mq.reject("consume", {"queue": "damaged", "consumerId": "worker"}, "ERR_INTERNAL_ERROR")
+            kept.replace(stored)
     check(mq.state("damaged", ready=1), "message lost beside links")
     mq.settle("ack", mq.lease("damaged", key))
     mq.empty("damaged")
     for link in links:
         link.unlink()
+    damaged_message(mq)
+
+
+def damaged_message(mq):
+    """A damaged message must not hold up the one behind it, and is delivered once it has been repaired."""
+    key = mq.publish("damaged", "first", priority=1)
+    after = mq.publish("damaged", "second")
+    name = key.rsplit(":", 1)[1] + ".json"
+    stored = next((mq.root / "data").rglob(name), None)
+    if stored:
+        content = stored.read_bytes()
+        stored.write_text("{")
+    else:
+        with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+            content = database.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()[0]
+            database.execute("UPDATE kv SET value = '{' WHERE key = ?", (key,))
+    mq.settle("ack", mq.lease("damaged", after))
+    if stored and stored.exists():
+        # The FileSystem store passes over the file, which stays where it is.
+        check(mq.state("damaged", ready=1), "damaged message lost")
+        stored.write_bytes(content)
+    else:
+        check(mq.state("damaged", dlq=1), "damaged message not in the DLQ")
+        entry = mq.ok("list_dlq", {"queue": "damaged"})["messages"][0]
+        check(entry["messageKey"] == key and entry["reason"].startswith("damaged message: "), f"wrong DLQ entry: {entry}")
+        mq.reject("reprocess_dlq", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
+        if stored:
+            (stored.parent.with_name("dlq") / name).write_bytes(content)
+        else:
+            with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+                database.execute("UPDATE kv SET value = ? WHERE key = ?", (content, key))
+        mq.ok("reprocess_dlq", {"messageKey": key})
+    result = mq.lease("damaged", key)
+    check(result["message"]["attempt"] == 1, "damaged message counted as delivered")
+    check(result["message"]["payload"] == {"deviceId": "first"}, "payload lost with the repair")
+    mq.settle("ack", result)
+    mq.empty("damaged")
 
 
 def restart(mq):

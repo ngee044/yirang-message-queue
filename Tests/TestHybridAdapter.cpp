@@ -9,6 +9,9 @@
 #include <thread>
 #include <chrono>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
@@ -250,6 +253,41 @@ protected:
 		return lease;
 	}
 
+	// Damages the first of two messages. The second one must be delivered, and the first one after it has been repaired.
+	auto check_damaged_message(const std::function<void(const fs::path&)>& damage, const std::function<void(const fs::path&)>& repair) -> void
+	{
+		const std::string queue = "damaged";
+		const auto damaged = make_envelope(queue, R"({"data":"first"})", 1);
+		const auto next = make_envelope(queue);
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(damaged)));
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(next)));
+		damage(payload_file(active_dir(queue), damaged.key));
+
+		const auto before = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+		EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
+		EXPECT_EQ(result.message->key, next.key);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+
+		const auto [dlq, dlq_error] = adapter_->list_dlq_messages(queue, 10);
+		EXPECT_FALSE(dlq_error.has_value()) << dlq_error.value_or("");
+		ASSERT_EQ(dlq.size(), 1u);
+		EXPECT_EQ(dlq.front().message_key, damaged.key);
+		EXPECT_TRUE(dlq.front().reason.starts_with("damaged message: ")) << dlq.front().reason;
+		EXPECT_GE(dlq.front().dlq_at_ms, before);
+		EXPECT_FALSE(std::get<0>(adapter_->reprocess_dlq_message(damaged.key)));
+
+		repair(payload_file(dlq_dir(queue), damaged.key));
+		auto [reprocessed, reprocess_error] = adapter_->reprocess_dlq_message(damaged.key);
+		EXPECT_TRUE(reprocessed) << reprocess_error.value_or("");
+		const auto recovered = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(recovered.message.has_value()) << recovered.error.value_or("no message");
+		EXPECT_EQ(recovered.message->attempt, 1);
+		EXPECT_EQ(recovered.message->payload_json, damaged.payload_json);
+		EXPECT_TRUE(std::get<0>(adapter_->ack(*recovered.lease)));
+	}
+
 	static auto payload_file(const std::string& folder, const std::string& message_key) -> fs::path
 	{
 		return fs::path(folder) / (message_key.substr(message_key.rfind(':') + 1) + ".json");
@@ -411,82 +449,127 @@ TEST_F(HybridAdapterTest, EnqueueAndLease)
 	EXPECT_GT(result.lease->lease_until_ms, 0);
 }
 
-// ---------------------------------------------------------------------------
-// AckDeletesPayload: ack removes payload from active, moves to archive
-// ---------------------------------------------------------------------------
-TEST_F(HybridAdapterTest, LeaseMissingPayloadRollsBack)
+TEST_F(HybridAdapterTest, LeaseMovesMissingPayloadToDlq)
 {
-	auto envelope = make_envelope("telemetry", R"({"temp":36.5})");
-	auto [enqueued, enqueue_error] = adapter_->enqueue(envelope);
-	ASSERT_TRUE(enqueued) << enqueue_error.value_or("unknown");
-	auto path = fs::path(active_dir("telemetry")) / std::format("{}.json", envelope.message_id);
-	auto backup = std::format("{}.backup", path.string());
-	fs::rename(path, backup);
-
-	auto result = adapter_->lease_next("telemetry", "worker-01", 30);
-	EXPECT_FALSE(result.leased);
-	EXPECT_TRUE(result.error.has_value());
-	EXPECT_FALSE(result.message.has_value());
-	EXPECT_FALSE(result.lease.has_value());
-
-	fs::rename(backup, path);
-	auto recovered = adapter_->lease_next("telemetry", "worker-01", 30);
-	ASSERT_TRUE(recovered.leased) << recovered.error.value_or("unknown");
-	ASSERT_TRUE(recovered.message.has_value());
-	EXPECT_EQ(recovered.message->attempt, 1);
-	EXPECT_EQ(recovered.message->payload_json, envelope.payload_json);
+	const auto backup = temp_dir_->path_obj() / "backup.json";
+	const auto damage = [&](const fs::path& payload) { fs::rename(payload, backup); };
+	check_damaged_message(damage, [&](const fs::path& payload) { fs::rename(backup, payload); });
+	// The payload can also be put back where it was.
+	check_damaged_message(damage, [&](const fs::path& payload) { fs::rename(backup, fs::path(active_dir("damaged")) / payload.filename()); });
 }
 
-TEST_F(HybridAdapterTest, LeaseMalformedPayloadRollsBack)
+// TC-HYB-12
+TEST_F(HybridAdapterTest, LeaseMovesDamagedPayloadToDlq)
 {
-	auto envelope = make_envelope("telemetry", R"({"temp":36.5})");
-	auto [enqueued, enqueue_error] = adapter_->enqueue(envelope);
-	ASSERT_TRUE(enqueued) << enqueue_error.value_or("unknown");
-	auto path = fs::path(active_dir("telemetry")) / std::format("{}.json", envelope.message_id);
-	auto backup = std::format("{}.backup", path.string());
-	fs::rename(path, backup);
-	for (auto content : { "{", "{}" })
+	const auto backup = temp_dir_->path_obj() / "backup.json";
+	const std::vector<std::function<void(const fs::path&)>> damages = {
+		[](const fs::path& payload) { std::ofstream(payload) << "{"; },
+		[](const fs::path& payload) { std::ofstream(payload) << "{}"; },
+		[](const fs::path& payload) { std::ofstream(payload) << R"({"payload":1})"; },
+		[](const fs::path& payload) { fs::create_directory(payload); },
+		[](const fs::path& payload) { fs::create_symlink("nowhere.json", payload); },
+		// Opening this one would wait for a writer.
+		[](const fs::path& payload) { ASSERT_EQ(mkfifo(payload.c_str(), 0600), 0); }
+	};
+	for (size_t index = 0; index < damages.size(); ++index)
 	{
-		std::ofstream(path) << content;
-		auto result = adapter_->lease_next("telemetry", "worker-01", 30);
-		EXPECT_FALSE(result.leased);
-		EXPECT_TRUE(result.error.has_value());
-		EXPECT_FALSE(result.message.has_value());
-		EXPECT_FALSE(result.lease.has_value());
+		SCOPED_TRACE(index);
+		check_damaged_message(
+			[&](const fs::path& payload)
+			{
+				fs::rename(payload, backup);
+				damages[index](payload);
+			},
+			[&](const fs::path& payload)
+			{
+				EXPECT_TRUE(fs::remove(payload));
+				fs::rename(backup, payload);
+			});
 	}
-
-	fs::remove(path);
-	fs::rename(backup, path);
-	auto recovered = adapter_->lease_next("telemetry", "worker-01", 30);
-	ASSERT_TRUE(recovered.leased) << recovered.error.value_or("unknown");
-	ASSERT_TRUE(recovered.message.has_value());
-	EXPECT_EQ(recovered.message->attempt, 1);
 }
 
-TEST_F(HybridAdapterTest, LeaseUnreadablePayloadRollsBack)
+TEST_F(HybridAdapterTest, LeaseMovesUnreadablePayloadToDlq)
 {
 	if (!fs::exists(unreadable_file))
 	{
 		GTEST_SKIP() << "This system has no file that fails when it is read";
 	}
 
-	auto envelope = make_envelope("telemetry");
-	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
-	auto path = fs::path(active_dir("telemetry")) / (envelope.message_id + ".json");
-	auto backup = path.string() + ".backup";
-	fs::rename(path, backup);
-	fs::create_symlink(unreadable_file, path);
-
-	auto result = adapter_->lease_next("telemetry", "worker-01", 30);
-	EXPECT_FALSE(result.leased);
-	EXPECT_TRUE(result.error.has_value());
-
-	fs::rename(backup, path);
-	auto recovered = adapter_->lease_next("telemetry", "worker-01", 30);
-	ASSERT_TRUE(recovered.message.has_value()) << recovered.error.value_or("");
-	EXPECT_EQ(recovered.message->attempt, 1);
+	const auto backup = temp_dir_->path_obj() / "backup.json";
+	check_damaged_message(
+		[&](const fs::path& payload)
+		{
+			fs::rename(payload, backup);
+			fs::create_symlink(unreadable_file, payload);
+		},
+		[&](const fs::path& payload) { fs::rename(backup, payload); });
 }
 
+// TC-HYB-31
+TEST_F(HybridAdapterTest, LeaseMovesDamagedEnvelopeToDlq)
+{
+	for (const std::string damage : { "UPDATE kv SET value = '{'", "UPDATE kv SET value = '{}'",
+			 "UPDATE kv SET value = json_set(value, '$.queue', 'other')", "UPDATE kv SET value = json_set(value, '$.messageId', 'other')",
+			 "DELETE FROM kv" })
+	{
+		SCOPED_TRACE(damage);
+		check_damaged_message(
+			[&](const fs::path& payload)
+			{
+				ASSERT_TRUE(database().execute("CREATE TEMP TABLE original AS SELECT * FROM kv;"));
+				ASSERT_TRUE(database().execute(std::format("{} WHERE key LIKE '%:{}';", damage, payload.stem().string())));
+			},
+			[&](const fs::path& payload)
+			{
+				ASSERT_TRUE(database().execute(std::format(
+					"INSERT OR REPLACE INTO kv SELECT * FROM original WHERE key LIKE '%:{}'; DROP TABLE original;", payload.stem().string())));
+			});
+	}
+}
+
+// TC-HYB-32: a problem that may pass must not send the whole queue to the DLQ.
+TEST_F(HybridAdapterTest, LeaseKeepsMessageWhosePayloadCannotBeChecked)
+{
+	const auto envelope = make_envelope("telemetry");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto active = fs::path(active_dir(envelope.queue));
+	const auto payload = payload_file(active.string(), envelope.key);
+	const auto backup = active.string() + ".backup";
+	const auto expect_kept = [&](const std::string& problem)
+	{
+		const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+		EXPECT_FALSE(result.leased) << problem;
+		EXPECT_TRUE(result.error.has_value()) << problem;
+		EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).ready, 1u) << problem;
+	};
+
+	fs::rename(active, backup);
+	expect_kept("missing folder");
+	std::ofstream(active) << "not a folder";
+	expect_kept("file in place of the folder");
+	fs::remove(active);
+	fs::rename(backup, active);
+
+	// Nothing is closed to root.
+	if (geteuid() != 0)
+	{
+		for (const auto& path : { payload, active })
+		{
+			const auto permissions = fs::status(path).permissions();
+			fs::permissions(path, fs::perms::none);
+			expect_kept(path.string());
+			fs::permissions(path, permissions);
+		}
+	}
+
+	const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->attempt, 1);
+}
+
+// ---------------------------------------------------------------------------
+// AckDeletesPayload: ack removes payload from active, moves to archive
+// ---------------------------------------------------------------------------
 TEST_F(HybridAdapterTest, AckDeletesPayload)
 {
 	auto env = make_envelope("jobs", R"({"action":"build"})");
@@ -1535,4 +1618,81 @@ TEST_F(HybridAdapterTest, FailedSettleKeepsMessage)
 	EXPECT_NE(error.find("restoring the payload failed"), std::string::npos) << error;
 	EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), lease.message_key)));
 	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+}
+
+// TC-HYB-33: one consume must not hold up the other requests while it moves thousands of messages.
+TEST_F(HybridAdapterTest, LeaseMovesDamagedMessagesInSteps)
+{
+	const std::string queue = "purge";
+	store_messages(database(), "ready", active_dir(queue), 150);
+	ASSERT_TRUE(database().execute("UPDATE msg_index SET expired_at = 0, dlq_at = NULL;"));
+	fs::create_directories(dlq_dir(queue));
+	// Neither its payload nor its envelope is there. Its index row is all that can be moved.
+	fs::remove(payload_file(active_dir(queue), "msg:purge:id-0"));
+	ASSERT_TRUE(database().execute("DELETE FROM kv WHERE key = 'msg:purge:id-0';"));
+	const auto last = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(last)));
+
+	const auto stopped = adapter_->lease_next(queue, "worker", 30);
+	EXPECT_FALSE(stopped.leased);
+	EXPECT_TRUE(stopped.error.has_value());
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 100u);
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 51u);
+
+	const auto result = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->key, last.key);
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 150u);
+
+	auto [purged, error] = adapter_->purge_dlq_messages(queue, hybrid_now_ms());
+	EXPECT_EQ(purged, 150);
+	EXPECT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).dlq, 0u);
+	EXPECT_TRUE(fs::is_empty(dlq_dir(queue)));
+}
+
+// TC-HYB-34
+TEST_F(HybridAdapterTest, LeaseReportsDamagedMessageThatCannotBeMoved)
+{
+	const auto envelope = make_envelope("damaged");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	fs::remove(payload_file(active_dir(envelope.queue), envelope.key));
+
+	// With IGNORE the statement succeeds without changing the row, which would otherwise be picked again and again.
+	for (const std::string action : { "IGNORE", "ABORT, 'stopped by the test'" })
+	{
+		ASSERT_TRUE(database().execute(std::format(
+			"CREATE TRIGGER fail_move BEFORE UPDATE OF state ON msg_index WHEN NEW.state = 'dlq' BEGIN SELECT RAISE({}); END;", action)));
+		const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+		EXPECT_FALSE(result.leased) << action;
+		EXPECT_TRUE(result.error.has_value()) << action;
+		EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).ready, 1u) << action;
+		ASSERT_TRUE(database().execute("DROP TRIGGER fail_move;"));
+	}
+
+	const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	EXPECT_FALSE(result.leased);
+	EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
+	EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).dlq, 1u);
+}
+
+// TC-HYB-35: the sweep would fail at every interval for a message at its retry limit whose payload is gone.
+TEST_F(HybridAdapterTest, MoveToDlqAcceptsMissingPayload)
+{
+	const auto lease = enqueue_and_lease("swept");
+	const auto payload = payload_file(active_dir("swept"), lease.message_key);
+	const auto active = payload.parent_path();
+	const auto backup = active.string() + ".backup";
+
+	// The payload of a missing folder may come back.
+	fs::rename(active, backup);
+	EXPECT_FALSE(std::get<0>(adapter_->move_to_dlq(lease.message_key, "swept")));
+	EXPECT_EQ(std::get<0>(adapter_->metrics("swept")).inflight, 1u);
+	fs::rename(backup, active);
+
+	fs::remove(payload);
+	auto [ok, error] = adapter_->move_to_dlq(lease.message_key, "swept");
+	EXPECT_TRUE(ok) << error.value_or("");
+	EXPECT_EQ(std::get<0>(adapter_->metrics("swept")).dlq, 1u);
+	EXPECT_EQ(std::get<0>(adapter_->purge_dlq_messages("swept", hybrid_now_ms())), 1);
 }

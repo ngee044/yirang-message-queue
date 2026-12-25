@@ -11,6 +11,7 @@ set(HEADER_FILES
 	FileSystemAdapter.h
 	HybridAdapter.h
 	MessagePurge.h
+	StoredMessage.h
 )
 
 set(SOURCE_FILES
@@ -18,6 +19,7 @@ set(SOURCE_FILES
 	FileSystemAdapter.cpp
 	HybridAdapter.cpp
 	MessagePurge.cpp
+	StoredMessage.cpp
 )
 
 add_library(${LIBRARY_NAME} ${HEADER_FILES} ${SOURCE_FILES})

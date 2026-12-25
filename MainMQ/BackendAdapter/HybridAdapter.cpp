@@ -383,31 +383,30 @@ auto HybridAdapter::lease_next(const std::string& queue, const std::string& cons
 		return result;
 	}
 
-	std::optional<std::string> finished_key;
-	while (true)
+	std::optional<std::string> moved_key;
+	for (int32_t moved = 0;; ++moved)
 	{
-		auto [result, unread_key] = lease_first_ready(queue, consumer_id, visibility_timeout_sec);
+		auto [result, damaged_key] = lease_first_ready(queue, consumer_id, visibility_timeout_sec);
 
-		// A message that is still the first one after it was finished would be picked forever, for example with a damaged index.
-		if (!unread_key.has_value() || unread_key == finished_key)
+		// A message that is still the first one after it was moved would be picked forever, for example with a damaged index.
+		if (!damaged_key.has_value() || damaged_key == moved_key)
 		{
 			return result;
 		}
 
-		const auto message_id = extract_message_id_from_key(*unread_key);
-		const auto active_path = build_payload_path(queue, message_id);
-		if (!was_moved(active_path, build_archive_path(queue, message_id)) && !was_moved(active_path, build_dlq_path(queue, message_id)))
+		if (moved == max_moves_per_lease)
 		{
+			result.error = std::format("moved {} messages out of the way, consume again to go on", moved);
 			return result;
 		}
 
-		auto [finished, finish_error] = move_message_to_dlq(*unread_key, "interrupted move to the DLQ, the original reason was lost");
-		if (!finished)
+		auto [ok, move_error] = move_damaged_message(queue, *damaged_key, result.error.value_or("unknown"));
+		if (!ok)
 		{
-			result.error = finish_error;
+			result.error = move_error;
 			return result;
 		}
-		finished_key = unread_key;
+		moved_key = damaged_key;
 	}
 }
 
@@ -495,8 +494,8 @@ auto HybridAdapter::lease_first_ready(const std::string& queue, const std::strin
 	if (!message)
 	{
 		db_.rollback();
-		result.error = read_error;
-		return { result, message_key };
+		result.error = read_error->message;
+		return { result, read_error->damaged ? std::optional(message_key) : std::nullopt };
 	}
 
 	auto commit_result = db_.commit();
@@ -1179,6 +1178,27 @@ auto HybridAdapter::move_to_dlq(const std::string& message_key, const std::strin
 	return move_message_to_dlq(message_key, reason);
 }
 
+auto HybridAdapter::move_damaged_message(const std::string& queue, const std::string& message_key, const std::string& cause)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	const auto message_id = extract_message_id_from_key(message_key);
+	const auto active_path = build_payload_path(queue, message_id);
+	if (was_moved(active_path, build_archive_path(queue, message_id)) || was_moved(active_path, build_dlq_path(queue, message_id)))
+	{
+		return move_message_to_dlq(message_key, "interrupted move to the DLQ, the original reason was lost");
+	}
+
+	const auto reason = std::format("damaged message: {}", cause);
+	auto [moved, move_error] = move_message_to_dlq(message_key, reason);
+	if (!moved)
+	{
+		return { false, move_error };
+	}
+
+	Logger::handle().write(LogTypes::Error, std::format("Moved message {} to the DLQ: {}", message_key, reason));
+	return { true, std::nullopt };
+}
+
 auto HybridAdapter::move_message_to_dlq(const std::string& message_key, const std::string& reason)
 	-> std::tuple<bool, std::optional<std::string>>
 {
@@ -1278,7 +1298,7 @@ auto HybridAdapter::move_message_to_dlq(const std::string& message_key, const st
 	}
 
 	const auto moved_before = !queue.empty() && was_moved(active_path, build_dlq_path(queue, message_id));
-	if (!queue.empty() && !moved_before)
+	if (!queue.empty() && !moved_before && !is_message_file_missing(active_path))
 	{
 		auto [dlq_ok, dlq_error] = move_payload(queue, message_id, build_dlq_path(queue, message_id));
 		if (!dlq_ok)
@@ -1311,18 +1331,24 @@ auto HybridAdapter::write_payload(const std::string& queue, const std::string& m
 }
 
 auto HybridAdapter::read_message(const std::string& queue, const std::string& message_key, const std::string& payload_path)
-	-> std::tuple<std::optional<MessageEnvelope>, std::optional<std::string>>
+	-> std::tuple<std::optional<MessageEnvelope>, std::optional<ReadError>>
 {
 	auto stmt_result = db_.prepare(std::format("SELECT value FROM {} WHERE key = ?", sqlite_config_.kv_table));
 	if (!stmt_result)
 	{
-		return { std::nullopt, stmt_result.error() };
+		return { std::nullopt, ReadError{ stmt_result.error() } };
 	}
 	auto stmt = *stmt_result;
 	stmt->bind_text(1, message_key);
-	if (stmt->step() != SQLITE_ROW)
+
+	int step_result = stmt->step();
+	if (step_result == SQLITE_DONE)
 	{
-		return { std::nullopt, "envelope not found" };
+		return { std::nullopt, ReadError{ "envelope not found", true } };
+	}
+	if (step_result != SQLITE_ROW)
+	{
+		return { std::nullopt, ReadError{ step_error(step_result) } };
 	}
 
 	try
@@ -1334,35 +1360,25 @@ auto HybridAdapter::read_message(const std::string& queue, const std::string& me
 		message.queue = envelope.at("queue").get<std::string>();
 		if (message.queue != queue || message.message_id != extract_message_id_from_key(message_key))
 		{
-			return { std::nullopt, "stored envelope does not match message index" };
+			return { std::nullopt, ReadError{ "stored envelope does not match message index", true } };
 		}
 		message.priority = envelope.value("priority", 0);
 		message.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
 
-		std::error_code ec;
-		if (!std::filesystem::is_regular_file(payload_path, ec))
+		auto [content, read_error] = read_message_file(payload_path);
+		if (!content.has_value())
 		{
-			return { std::nullopt, "payload file missing or invalid" };
-		}
-		std::ifstream file(payload_path);
-		if (!file.is_open())
-		{
-			return { std::nullopt, "cannot open payload file" };
+			return { std::nullopt, read_error };
 		}
 
-		auto stored = json::parse(file);
+		auto stored = json::parse(*content);
 		message.payload_json = stored.at("payload").get<std::string>();
 		message.attributes_json = stored.value("attributes", "{}");
 		return { std::move(message), std::nullopt };
 	}
 	catch (const json::exception&)
 	{
-		return { std::nullopt, "invalid stored envelope or payload" };
-	}
-	catch (const std::ios_base::failure& e)
-	{
-		// libstdc++ throws when a read fails, for example with EIO.
-		return { std::nullopt, std::format("cannot read payload file: {}", e.what()) };
+		return { std::nullopt, ReadError{ "invalid stored envelope or payload", true } };
 	}
 }
 
@@ -1582,7 +1598,7 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 		return { false, "DLQ message has expired" };
 	}
 
-	// A broken message at the head of the ready queue would block later deliveries.
+	// The next consume would only move a damaged message back to the DLQ.
 	auto message_id = extract_message_id_from_key(message_key);
 	auto dlq_path = build_dlq_path(queue, message_id);
 	auto active_path = build_payload_path(queue, message_id);
@@ -1591,7 +1607,7 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	if (!message)
 	{
 		db_.rollback();
-		return { false, read_error };
+		return { false, read_error->message };
 	}
 
 	// Reset state to ready

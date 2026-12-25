@@ -103,11 +103,11 @@ class Daemon:
         os.utime(logs / "expired.log", (0, 0))
         logs.chmod(0o555 if mode == "poll" else 0)
 
-    def start(self):
+    def start(self, output=None):
         check(self.process is None, "daemon already owned")
         self.process = subprocess.Popen(
             [str(self.root / "MainMQ"), "--write-console-log", "3", "--write-file-log", "0"],
-            cwd=self.root, stdout=self.log, stderr=subprocess.STDOUT,
+            cwd=self.root, stdout=output or self.log, stderr=subprocess.STDOUT,
         )
 
         def ready():
@@ -470,6 +470,10 @@ def malformed_stale(mq):
         reason = dead.with_suffix(".json.reason")
         eventually(lambda: reason.exists() and reason.stat().st_size, "bad request quarantine")
         check(dead.exists() and json.loads(reason.read_bytes())["reason"], "quarantine lost the request or its reason")
+    # The error quotes the marker. It must not wait in a buffer until the daemon stops.
+    marker = uuid.uuid4().hex
+    mq.submit('{"' + marker, marker)
+    eventually(lambda: marker in (mq.root / "daemon.log").read_text(errors="replace"), "error in the log of the running daemon")
     check(mq.ok("health", {})["status"] == "ok", "bad request stopped daemon")
     link.unlink()
     # Links like this in the folders of a queue, or a stored message that cannot be read, must not stop it either.
@@ -543,6 +547,14 @@ def restart(mq):
     mq.reject("ack", old["lease"], "ERR_LEASE_MISMATCH")
     mq.settle("ack", current)
     mq.empty("restart")
+    # Whoever reads the log may be gone, as in "MainMQ | head".
+    mq.stop()
+    reader, writer = os.pipe()
+    os.close(reader)
+    mq.start(writer)
+    os.close(writer)
+    mq.stop()
+    mq.start()
 
 
 def stop_during_start(mq):

@@ -35,6 +35,11 @@ auto main(int argc, char* argv[]) -> int
 	// Initialize Configurations
 	configurations_ = std::make_shared<Configurations>(ArgumentParser(argc, argv));
 
+#ifndef _WIN32
+	// The program that reads the log may end first, as in "MainMQ | tee". That must not end the daemon.
+	signal(SIGPIPE, SIG_IGN);
+#endif
+
 	// Setup Logger from configurations
 	Logger::handle().file_mode(configurations_->write_file());
 	Logger::handle().console_mode(configurations_->write_console());

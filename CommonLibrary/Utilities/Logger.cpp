@@ -342,6 +342,9 @@ namespace Utilities
 		{
 			std::cout << msg;
 		}
+
+		// A file or a pipe gets nothing before the buffer is full, and a killed process loses what is in it.
+		std::cout.flush();
 	}
 
 	void Logger::write_database(const std::vector<std::string>& messages)

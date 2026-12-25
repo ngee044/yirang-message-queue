@@ -1344,6 +1344,12 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	const auto folder = file.parent_path();
 	fs::rename(folder, folder.string() + ".backup");
 	expect_error("missing folder");
+	const auto processing = temp_dir_->path_obj() / "fs" / envelope.queue / "processing";
+	fs::rename(processing, processing.string() + ".backup");
+	fs::create_directory(processing);
+	expect_error("missing folder and empty processing folder");
+	fs::remove(processing);
+	fs::rename(processing.string() + ".backup", processing);
 	const auto other = make_envelope(envelope.queue);
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(other)));
 	ASSERT_TRUE(adapter_->lease_next(other.queue, "worker", 30).leased);
@@ -1354,7 +1360,6 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 
 	fs::rename(file, file.string() + ".backup");
 	expect_error("missing file");
-	const auto processing = temp_dir_->path_obj() / "fs" / envelope.queue / "processing";
 	fs::rename(processing, processing.string() + ".backup");
 	expect_error("missing file and processing folder");
 	fs::rename(processing.string() + ".backup", processing);

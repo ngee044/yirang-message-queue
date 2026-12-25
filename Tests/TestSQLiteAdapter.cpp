@@ -1159,3 +1159,34 @@ TEST_F(SQLiteAdapterTest, MoveToFileCanBeRepeatedAfterFailedCommit)
 	EXPECT_NE(content.find("second"), std::string::npos) << content;
 	EXPECT_EQ(std::distance(fs::directory_iterator(file.parent_path()), fs::directory_iterator()), 1);
 }
+
+// TC-SQL-36: the lease may still be valid, so the consumer has to try again instead of giving the message up.
+TEST_F(SQLiteAdapterTest, NackAtRetryLimitReportsLeaseThatCannotBeChecked)
+{
+	const auto envelope = make_envelope("unreadable");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(leased.lease.has_value()) << leased.error.value_or("no message");
+	const auto nack = [&]() -> std::tuple<bool, std::optional<std::string>> { return adapter_->nack(*leased.lease, "failed", true, 1, false); };
+
+	// The first query of nack() reads only the attempts. The second one needs the consumer, whose value cannot be computed.
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(db.execute(
+		"ALTER TABLE msg_index RENAME TO original;"
+		"CREATE VIEW msg_index AS SELECT message_key, state, attempt, lease_id, lease_until, abs(-9223372036854775808) AS lease_consumer_id FROM original;"));
+	const auto attempts = db.query("SELECT attempt FROM msg_index WHERE state = 'inflight';");
+	ASSERT_TRUE(attempts.has_value()) << attempts.error();
+	ASSERT_EQ(attempts->rows, std::vector<std::vector<std::string>>{ { "1" } });
+	ASSERT_FALSE(db.query("SELECT 1 FROM msg_index WHERE lease_consumer_id = 'worker';").has_value());
+
+	const auto [checked, check_error] = nack();
+	EXPECT_FALSE(checked);
+	EXPECT_EQ(check_error, "cannot read database : SQL logic error");
+
+	// This would fail if the transaction were still open.
+	ASSERT_TRUE(db.execute("DROP VIEW msg_index; ALTER TABLE original RENAME TO msg_index;"));
+	const auto [ok, error] = nack();
+	EXPECT_TRUE(ok) << error.value_or("");
+	EXPECT_TRUE(fs::exists(temp_dir_->path_obj() / "failed/unreadable" / (envelope.message_id + ".json")));
+}

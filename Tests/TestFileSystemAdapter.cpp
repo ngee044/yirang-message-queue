@@ -1455,6 +1455,44 @@ TEST_F(FileSystemAdapterTest, FileNamesOfLongQueueNamesAreFixed)
 	EXPECT_EQ(loaded->visibility_timeout_sec, 45);
 }
 
+// TC-FS-36: the leases of a batch that ends with an error have been issued, so they are returned with it.
+TEST_F(FileSystemAdapterTest, BatchReportsProblemsBesideItsLeases)
+{
+	const std::string queue = "batch";
+	const auto queue_dir = temp_dir_->path_obj() / "fs" / queue;
+	std::vector<std::string> ids;
+	for (const int age_ms : { 5000, 4000, 3000, 2000, 1000 })
+	{
+		auto envelope = make_envelope(queue);
+		envelope.available_at_ms -= age_ms;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		ids.push_back(envelope.message_id);
+	}
+	std::ofstream(queue_dir / "inbox" / (ids[0] + ".json")) << "{}";
+	const auto lease_batch = [&](int32_t max_messages) -> std::pair<std::vector<std::string>, std::optional<std::string>>
+	{
+		const auto [results, error] = adapter_->batch_lease_next(queue, "worker", 30, max_messages);
+		std::vector<std::string> leased;
+		for (const auto& result : results)
+		{
+			leased.push_back(result.message.value_or(MessageEnvelope{}).message_id);
+		}
+		return { leased, error };
+	};
+
+	// The damaged file does not matter while there are enough others.
+	EXPECT_EQ(lease_batch(1), (std::pair{ std::vector{ ids[1] }, std::optional<std::string>() }));
+
+	const auto blocker = queue_dir / "processing" / (ids[3] + ".json");
+	fs::create_directories(blocker / "in_use");
+	const auto [leased, move_error] = lease_batch(10);
+	EXPECT_EQ(leased, std::vector{ ids[2] });
+	EXPECT_TRUE(move_error.value_or("no error").starts_with("move failed: ")) << move_error.value_or("no error");
+	fs::remove_all(blocker);
+
+	EXPECT_EQ(lease_batch(10), (std::pair{ std::vector{ ids[3], ids[4] }, std::optional<std::string>("invalid stored envelope") }));
+}
+
 // TC-FS-37: a message with the same ID may be in the folder that cannot be reached.
 TEST_F(FileSystemAdapterTest, MessageIsRefusedIfItsIdCannotBeChecked)
 {

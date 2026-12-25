@@ -518,22 +518,46 @@ TEST_P(BackendContractTest, BatchEnqueue)
 // ============================================================
 TEST_P(BackendContractTest, BatchLeaseNext)
 {
-	for (int i = 0; i < 3; ++i)
+	const auto store = [this](int32_t priority, int age_ms, const std::string& target = "", int expires_in_ms = 0) -> std::string
 	{
-		backend_->enqueue(make_envelope("contract-q", std::format(R"({{"n":{}}})", i)));
-	}
+		auto envelope = make_envelope("contract-q", "{}", priority, target);
+		envelope.available_at_ms -= age_ms;
+		envelope.expired_at_ms = expires_in_ms != 0 ? envelope.created_at_ms + expires_in_ms : 0;
+		EXPECT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		return envelope.key;
+	};
+	const auto low = store(1, 4000);
+	const auto high_late = store(9, 1000);
+	const auto high_early = store(9, 3000, "", 60000);
+	const auto middle_late = store(5, 1000, "worker-1");
+	const auto middle_early = store(5, 2000);
+	store(9, 5000, "worker-2");
+	store(9, 5000, "", -1000);
+	store(9, -60000);
 
-	auto [results, error] = backend_->batch_lease_next("contract-q", "worker-1", 30, 10);
-	EXPECT_EQ(static_cast<int32_t>(results.size()), 3);
-
-	for (const auto& r : results)
+	const auto lease_batch = [this](int32_t max_messages) -> std::vector<std::string>
 	{
-		EXPECT_TRUE(r.leased);
-	}
+		const auto [results, error] = backend_->batch_lease_next("contract-q", "worker-1", 30, max_messages);
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		std::vector<std::string> keys;
+		for (const auto& result : results)
+		{
+			EXPECT_TRUE(result.leased);
+			EXPECT_EQ(result.message.value_or(MessageEnvelope{}).attempt, 1);
+			const auto lease = result.lease.value_or(LeaseToken{});
+			EXPECT_TRUE(std::get<0>(backend_->extend_lease(lease, 30))) << lease.message_key;
+			keys.push_back(lease.message_key);
+		}
+		return keys;
+	};
+	EXPECT_EQ(lease_batch(2), (std::vector{ high_early, high_late }));
+	EXPECT_EQ(lease_batch(3), (std::vector{ middle_early, middle_late, low }));
+	EXPECT_TRUE(lease_batch(10).empty());
 
 	auto [metrics, m_error] = backend_->metrics("contract-q");
-	EXPECT_EQ(metrics.ready, 0u);
-	EXPECT_EQ(metrics.inflight, 3u);
+	EXPECT_EQ(metrics.ready, 2u);
+	EXPECT_EQ(metrics.inflight, 5u);
+	EXPECT_EQ(metrics.delayed, 1u);
 }
 
 // ============================================================

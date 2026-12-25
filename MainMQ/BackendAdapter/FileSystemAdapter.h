@@ -18,6 +18,8 @@ public:
 	auto enqueue(const MessageEnvelope& message) -> std::tuple<bool, std::optional<std::string>> override;
 	auto lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override;
+	auto batch_lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec,
+		int32_t max_messages) -> std::tuple<std::vector<LeaseResult>, std::optional<std::string>> override;
 	auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> override;
 	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
 		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> override;
@@ -80,6 +82,19 @@ private:
 	auto read_expired_lease_meta(const std::string& message_key) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
 	auto delete_lease_meta(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 	auto remove_stale_lease(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
+
+	// A message in inbox that the consumer may get
+	struct Candidate
+	{
+		std::string file_path;
+		MessageEnvelope envelope;
+	};
+
+	// Both expect mutex_ to be held. The candidates are in the order of delivery, and the error names a problem beside them.
+	auto find_candidates(const std::string& queue, const std::string& consumer_id)
+		-> std::tuple<std::vector<Candidate>, std::optional<std::string>>;
+	auto lease_candidate(const Candidate& candidate, const std::string& queue, const std::string& consumer_id,
+		const int32_t& visibility_timeout_sec) -> LeaseResult;
 
 	// Expect mutex_ to be held and the lease to have been checked.
 	auto move_message_to_dlq(const std::string& message_key, const std::string& queue, const std::string& reason)

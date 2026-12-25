@@ -241,27 +241,63 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 		return result;
 	}
 
+	const auto [candidates, scan_error] = find_candidates(queue, consumer_id);
+	if (candidates.empty())
+	{
+		result.error = scan_error;
+		return result;
+	}
+
+	return lease_candidate(candidates.front(), queue, consumer_id, visibility_timeout_sec);
+}
+
+auto FileSystemAdapter::batch_lease_next(const std::string& queue, const std::string& consumer_id,
+	const int32_t& visibility_timeout_sec, int32_t max_messages)
+	-> std::tuple<std::vector<LeaseResult>, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+
+	std::vector<LeaseResult> results;
+
+	if (!is_open_)
+	{
+		return { results, "adapter not open" };
+	}
+
+	// With many messages waiting, reading all of them for each lease would hold up every other request for seconds.
+	const auto [candidates, scan_error] = find_candidates(queue, consumer_id);
+	for (const auto& candidate : candidates)
+	{
+		if (static_cast<int32_t>(results.size()) >= max_messages)
+		{
+			return { results, std::nullopt };
+		}
+
+		auto result = lease_candidate(candidate, queue, consumer_id, visibility_timeout_sec);
+		if (!result.leased)
+		{
+			return { results, result.error };
+		}
+		results.push_back(result);
+	}
+
+	return { results, static_cast<int32_t>(results.size()) < max_messages ? scan_error : std::nullopt };
+}
+
+auto FileSystemAdapter::find_candidates(const std::string& queue, const std::string& consumer_id)
+	-> std::tuple<std::vector<Candidate>, std::optional<std::string>>
+{
+	std::vector<Candidate> candidates;
+
 	auto inbox_dir = build_queue_path(queue, fs_config_.inbox_dir);
 	auto [files, list_error] = list_json_files(inbox_dir);
 	if (list_error.has_value())
 	{
-		result.error = list_error;
-		return result;
-	}
-
-	if (files.empty())
-	{
-		return result;
+		return { candidates, list_error };
 	}
 
 	// Collect all eligible candidates, then sort by priority DESC, available_at ASC
 	// to match SQLite/Hybrid backend ordering (FR-STR-03)
-	struct Candidate
-	{
-		std::string file_path;
-		MessageEnvelope envelope;
-	};
-	std::vector<Candidate> candidates;
 	std::optional<std::string> scan_error;
 
 	auto check_now = current_time_ms();
@@ -315,29 +351,21 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 		return a.envelope.available_at_ms < b.envelope.available_at_ms;
 	});
 
-	std::string matched_file_path;
-	std::optional<MessageEnvelope> matched_envelope;
+	return { std::move(candidates), scan_error };
+}
 
-	if (!candidates.empty())
-	{
-		matched_file_path = candidates[0].file_path;
-		matched_envelope = candidates[0].envelope;
-	}
-
-	if (!matched_envelope.has_value())
-	{
-		result.error = scan_error;
-		return result;
-	}
-
-	auto& envelope = matched_envelope.value();
+auto FileSystemAdapter::lease_candidate(const Candidate& candidate, const std::string& queue, const std::string& consumer_id,
+	const int32_t& visibility_timeout_sec) -> LeaseResult
+{
+	LeaseResult result;
+	auto envelope = candidate.envelope;
 
 	// Move to processing before the lease is touched: of two daemons on one store, the move decides which gets the message.
-	std::filesystem::path src_path(matched_file_path);
+	std::filesystem::path src_path(candidate.file_path);
 	auto filename = src_path.filename().string();
 	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
 
-	auto [moved, move_error] = move_file(matched_file_path, processing_path);
+	auto [moved, move_error] = move_file(candidate.file_path, processing_path);
 	if (!moved)
 	{
 		result.error = move_error;
@@ -367,7 +395,7 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	if (!meta_ok)
 	{
 		// Rollback: move back to inbox
-		move_file(processing_path, matched_file_path);
+		move_file(processing_path, candidate.file_path);
 		result.error = meta_error;
 		return result;
 	}

@@ -434,6 +434,9 @@ def batch(mq):
     published = mq.ok("batch_publish", {"queue": "batch", "messages": [
         {"message": {"deviceId": "one"}}, {"message": {}}, {"message": {"deviceId": "two"}}]})
     check(published == {"published": 2, "skipped": 1, "total": 3}, f"batch validation: {published}")
+    mq.reject("batch_publish", {"queue": "batch", "messages": [{"message": {}}, {"message": {"deviceId": 7}}]},
+              "ERR_VALIDATION_FAILED")
+    check(mq.state("batch", ready=2), "refused batch changed the queue")
     consumed = mq.ok("batch_consume", {"queue": "batch", "consumerId": "batch-owner", "maxMessages": 10})
     check(consumed["count"] == 2, f"batch count: {consumed}")
     check({item["message"]["payload"]["deviceId"] for item in consumed["messages"]} == {"one", "two"},

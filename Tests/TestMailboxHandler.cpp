@@ -2000,6 +2000,41 @@ TEST_F(MailboxHandlerTest, BatchPublishMultipleMessages)
 	EXPECT_EQ(data["total"].get<int32_t>(), 3);
 }
 
+// TC-MBX-40
+TEST_F(MailboxHandlerTest, BatchPublishFailsOnlyIfNoMessageIsValid)
+{
+	MessageSchema schema;
+	schema.name = "BatchSchema";
+	schema.rules = { MessageValidator::required("deviceId") };
+	handler_->register_schema("batch", schema);
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+	const auto publish = [this](const std::string& name, const json& messages) -> json
+	{
+		write_request(make_request_json(name, "client-1", "batch_publish", { { "queue", "batch" }, { "messages", messages } }));
+		return wait_for_response("client-1", name).value_or(json::object());
+	};
+	const json valid = { { "message", { { "deviceId", "one" } } } };
+	const json invalid = { { "message", json::object() } };
+
+	const auto refused = publish("refused", { invalid, invalid });
+	ASSERT_FALSE(refused.value("ok", true)) << refused;
+	EXPECT_EQ(refused["error"]["code"], "ERR_VALIDATION_FAILED");
+	const auto text = refused["error"]["message"].get<std::string>();
+	EXPECT_TRUE(text.starts_with("all 2 messages failed validation, the first with: ")) << text;
+	EXPECT_NE(text.find("deviceId"), std::string::npos) << text;
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+
+	const auto partial = publish("partial", { invalid, valid });
+	ASSERT_TRUE(partial.value("ok", false)) << partial;
+	EXPECT_EQ(partial["data"], json({ { "published", 1 }, { "skipped", 1 }, { "total", 2 } }));
+	EXPECT_EQ(mock_backend_->get_enqueue_calls().size(), 1u);
+
+	const auto empty = publish("empty", json::array());
+	ASSERT_TRUE(empty.value("ok", false)) << empty;
+	EXPECT_EQ(empty["data"], json({ { "published", 0 }, { "skipped", 0 }, { "total", 0 } }));
+}
+
 // TC-MBX-15 (Defect D-21): a batch publish whose backend enqueues all fail must be
 // reported as an error, not ok=true with published=0.
 TEST_F(MailboxHandlerTest, BatchPublishReportsBackendFailure)

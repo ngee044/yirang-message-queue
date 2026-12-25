@@ -36,6 +36,16 @@ namespace
 		return value.is_structured() && (levels == 0 || std::any_of(value.begin(), value.end(), item_is_deeper));
 	}
 
+	auto join_errors(const std::vector<std::string>& errors) -> std::string
+	{
+		std::string result;
+		for (const auto& error : errors)
+		{
+			result += result.empty() ? error : "; " + error;
+		}
+		return result;
+	}
+
 	auto parse_json(const std::string& text) -> json
 	{
 		auto value = json::parse(text);
@@ -907,13 +917,7 @@ auto MailboxHandler::handle_publish(const MailboxRequest& request) -> MailboxRes
 			auto validation = validator_.validate(envelope);
 			if (!validation.valid)
 			{
-				std::string errors_str;
-				for (const auto& err : validation.errors)
-				{
-					if (!errors_str.empty()) errors_str += "; ";
-					errors_str += err;
-				}
-				return build_error_response(request.request_id, MailboxErrorCode::VALIDATION_FAILED, errors_str);
+				return build_error_response(request.request_id, MailboxErrorCode::VALIDATION_FAILED, join_errors(validation.errors));
 			}
 		}
 
@@ -1611,6 +1615,7 @@ auto MailboxHandler::handle_batch_publish(const MailboxRequest& request) -> Mail
 
 		auto& messages_array = payload["messages"];
 		std::vector<MessageEnvelope> envelopes;
+		std::string first_failure;
 
 		auto now = current_time_ms();
 		int32_t default_priority = payload.value("priority", 0);
@@ -1644,11 +1649,21 @@ auto MailboxHandler::handle_batch_publish(const MailboxRequest& request) -> Mail
 				auto validation = validator_.validate(envelope);
 				if (!validation.valid)
 				{
+					if (first_failure.empty())
+					{
+						first_failure = join_errors(validation.errors);
+					}
 					continue; // Skip invalid messages in batch
 				}
 			}
 
 			envelopes.push_back(envelope);
+		}
+
+		if (envelopes.empty() && !messages_array.empty())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::VALIDATION_FAILED,
+				std::format("all {} messages failed validation, the first with: {}", messages_array.size(), first_failure));
 		}
 
 		auto [success_count, error] = backend_->batch_enqueue(envelopes);

@@ -1094,7 +1094,7 @@ TEST_P(BackendContractTest, DlqListStartsWithTheLatest)
 	EXPECT_TRUE(listed(0).empty());
 }
 
-// TC-CONTRACT-33: message IDs have 80 bits but come from a 32-bit seed, so they can repeat. The first message must not be replaced.
+// TC-CONTRACT-33: message IDs are random, so they can repeat. The first message must not be replaced.
 TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
 {
 	const auto expect_refused = [this](const MessageEnvelope& stored) -> void

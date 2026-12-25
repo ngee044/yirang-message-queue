@@ -25,8 +25,8 @@ t+   2.6s  demo-monitor       ready=0 inflight=0 delayed=1 dlq=0
 t+   4.1s  demo-worker-standby 수신 attempt=2 msg:telemetry:41F2-C136-8AF9-D3C8-9A0F {...}
 t+   4.1s  demo-worker-standby 처리 완료 -> ack msg:telemetry:41F2-C136-8AF9-D3C8-9A0F
 t+   4.8s  demo-monitor       ready=0 inflight=0 delayed=0 dlq=0
-t+   6.1s  demo-worker-01     늦은 ack 거부됨 (기대한 결과) — ERR_INTERNAL_ERROR: ack rejected:
-                              message is not inflight, or the lease is held by another consumer
+t+   6.1s  demo-worker-01     늦은 ack 거부됨 (기대한 결과) — ERR_LEASE_MISMATCH: ack rejected:
+                              lease not held, already expired, or held by another consumer
 t+   6.1s  demo-worker-01     만료된 lease 로는 확정할 수 없으므로 같은 작업이 두 번 반영되지 않습니다
 [OK] 장면 3: 재배달로 대기 워커가 처리하고, 늦은 ack 은 거부되었습니다
 ```

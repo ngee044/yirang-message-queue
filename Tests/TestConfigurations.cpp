@@ -155,7 +155,7 @@ TEST_F(ConfigurationsTest, DefaultValues)
 	EXPECT_EQ(sqlite.message_index_table, "msg_index");
 	EXPECT_EQ(sqlite.busy_timeout_ms, 5000);
 	EXPECT_EQ(sqlite.journal_mode, "WAL");
-	EXPECT_EQ(sqlite.synchronous, "NORMAL");
+	EXPECT_EQ(sqlite.synchronous, "FULL");
 
 	// FileSystem defaults
 	auto fsc = cfg->filesystem_config();

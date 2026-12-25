@@ -57,7 +57,7 @@ namespace
 			sqlite_config_.message_index_table = "msg_index";
 			sqlite_config_.busy_timeout_ms = 5000;
 			sqlite_config_.journal_mode = "WAL";
-			sqlite_config_.synchronous = "NORMAL";
+			sqlite_config_.synchronous = "FULL";
 
 			// FileSystem defaults
 			filesystem_config_.root = "./data/fs";

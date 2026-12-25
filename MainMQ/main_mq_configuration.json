@@ -23,7 +23,7 @@
     "schemaPath": "./sqlite_schema.sql",
     "busyTimeoutMs": 5000,
     "journalMode": "WAL",
-    "synchronous": "NORMAL"
+    "synchronous": "FULL"
   },
   "filesystem": {
     "root": "./data/fs",

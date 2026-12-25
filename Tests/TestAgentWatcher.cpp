@@ -20,6 +20,8 @@ public:
 	// This command alone cannot be written from the given cycle on.
 	std::string unwritable;
 	int unwritable_from = 1;
+	// status alone fails in every cycle with this code.
+	std::string status_failure;
 	// list_dlq answers in the second cycle with this many keys instead of the status count.
 	std::optional<int> listed;
 
@@ -47,6 +49,10 @@ public:
 		if (command == "health")
 		{
 			return {true, false, Json::object(), {}, {}};
+		}
+		if (command == "status" && !status_failure.empty())
+		{
+			return {false, status_failure == "TIMEOUT", nullptr, status_failure, "/private/path"};
 		}
 		if (command == "status")
 		{
@@ -313,6 +319,31 @@ TEST(AgentWatcherTest, FailureAfterStartKeepsWatching)
 	}
 }
 
+// TC-AGT-22: the daemon answers, but the state of the queue cannot be read.
+TEST(AgentWatcherTest, FailedStatusIsReported)
+{
+	for (const std::string failure : {"ERR_INTERNAL_ERROR", "TIMEOUT", "INVALID_RESPONSE"})
+	{
+		Fixture f;
+		CycleClient client;
+		client.status_failure = failure;
+		client.cycles = {0, std::nullopt, 0};
+		f.config.max_cycles = 3;
+		int64_t now = 0;
+		QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [&now] { return now++; });
+		f.run(watcher);
+		EXPECT_FALSE(watcher.failed()) << failure;
+		ASSERT_EQ(f.sink.events.size(), 1u) << failure;
+		EXPECT_EQ(f.sink.events.front(), Json({{"ts", 2},
+											   {"kind", "queue.unreachable"},
+											   {"scope", "queue"},
+											   {"queue", "q"},
+											   {"severity", "alert"},
+											   {"payload", {{"failures", 2}, {"error", failure}}},
+											   {"relatedIssues", Json::array()}}));
+	}
+}
+
 // TC-AGT-18
 TEST(AgentWatcherTest, EventWriteFailureDuringStopIsReported)
 {
@@ -381,6 +412,8 @@ TEST(AgentWatcherTest, OwnRequestsAreSubtracted)
 	Fixture f;
 	CountingClient client;
 	f.config.max_cycles = 2;
+	// The errors counted here are those of status, which must not add queue.unreachable to the events.
+	f.config.rules.unreachable = 3;
 	QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [] { return int64_t{0}; });
 	f.run(watcher);
 	ASSERT_EQ(f.sink.events.size(), 1u);

@@ -739,6 +739,17 @@ def trigger_dlq(mq, find_row):
     return key, event
 
 
+def break_store(mq):
+    """Let every status of the queue "agent" fail while the daemon keeps running."""
+    inbox = mq.root / "data/fs/agent/inbox"
+    if inbox.is_dir():
+        inbox.rename(inbox.with_name("inbox.backup"))
+        inbox.touch()
+        return
+    with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+        database.execute("ALTER TABLE msg_index RENAME TO msg_index_backup")
+
+
 def limit_file_size():
     """Room for the baseline and event rows but not for the batch row."""
     signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -754,6 +765,10 @@ def watch_no_llm(binary_dir, mq):
         _, event = trigger_dlq(mq, find_row)
         batch = eventually(lambda: find_row("report", type="batch", mode="rules"), "rules report", timeout=8)
         check(event in batch["events"] and "dlq.increased agent" in batch["summary"], "missing diagnosis")
+        break_store(mq)
+        event = eventually(lambda: find_row("events", kind="queue.unreachable"), "failing status", timeout=8)
+        check((event["scope"], event["queue"], event["severity"]) == ("queue", "agent", "alert")
+              and event["payload"] == {"failures": 2, "error": "ERR_INTERNAL_ERROR"}, f"wrong event: {event}")
         mq.stop()
         eventually(lambda: find_row("events", kind="daemon.unreachable"), "daemon timeout", timeout=8)
 

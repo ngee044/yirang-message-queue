@@ -154,6 +154,10 @@ auto QueueWatcher::poll(void) -> Result
 					}
 				}
 			}
+			else
+			{
+				sample.failed[name] = status.error_code;
+			}
 		}
 		if (!previous_)
 		{

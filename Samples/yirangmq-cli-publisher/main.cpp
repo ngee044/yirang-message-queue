@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <csignal>
 #include <format>
 #include <string>
 
@@ -277,6 +278,11 @@ auto cmd_metrics(Configurations& config) -> int
 
 auto main(int argc, char* argv[]) -> int
 {
+#ifndef _WIN32
+	// The reader of the output may end first, as in "publish | grep -q". The request must be finished, and the exit code tell its result.
+	signal(SIGPIPE, SIG_IGN);
+#endif
+
 	ArgumentParser args(argc, argv);
 
 	// Load configuration first

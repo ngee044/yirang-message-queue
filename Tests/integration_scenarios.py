@@ -219,7 +219,8 @@ class Daemon:
     def cli(self, binary, *args, success=True, **options):
         result = subprocess.run(
             [str(self.root / binary), *args, "--ipc-root", str(self.root / "ipc"),
-             "--timeout", "1000"], **{"cwd": self.root, **options}, capture_output=True, text=True, timeout=3,
+             "--timeout", "1000"],
+            **{"cwd": self.root, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **options}, text=True, timeout=3,
         )
         check(result.returncode == (0 if success else 1),
               f"CLI {args} exit {result.returncode}: {result.stdout} {result.stderr}")
@@ -249,6 +250,16 @@ def health_cli(mq):
     mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
            "--lease-id", lease["leaseId"], "--consumer-id", "worker")
     mq.cli("yirangmq-cli-consumer", "consume", "--queue", "cli")
+    mq.empty("cli")
+    # Whoever reads the output may be gone, as in "publish | grep -q".
+    reader, writer = os.pipe()
+    os.close(reader)
+    mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}', stdout=writer)
+    check(mq.state("cli", ready=1), "message of a publisher without a reader lost")
+    lease = mq.consume("cli")["lease"]
+    mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
+           "--lease-id", lease["leaseId"], "--consumer-id", "worker", stdout=writer)
+    os.close(writer)
     mq.empty("cli")
     metrics = mq.ok("metrics", {})
     check(metrics["requests"]["total"] > 0, "request metrics not recorded")

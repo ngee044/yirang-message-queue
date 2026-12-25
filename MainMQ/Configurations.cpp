@@ -66,6 +66,7 @@ namespace
 			filesystem_config_.archive_dir = "archive";
 			filesystem_config_.dlq_dir = "dlq";
 			filesystem_config_.meta_dir = "meta";
+			filesystem_config_.max_messages_per_queue = 10000;
 
 			// IPC (Mailbox) defaults
 			mailbox_config_.root = "./ipc";
@@ -313,6 +314,10 @@ namespace
 					if (fs.contains("metaDir") && fs["metaDir"].is_string())
 					{
 						filesystem_config_.meta_dir = fs["metaDir"].get<std::string>();
+					}
+					if (fs.contains("maxMessagesPerQueue") && fs["maxMessagesPerQueue"].is_number())
+					{
+						filesystem_config_.max_messages_per_queue = fs["maxMessagesPerQueue"].get<int64_t>();
 					}
 				}
 
@@ -591,6 +596,13 @@ namespace
 				Logger::handle().write(LogTypes::Information,
 					std::format("Invalid ipc.staleTimeoutMs ({}), using default 30000", mailbox_config_.stale_timeout_ms));
 				mailbox_config_.stale_timeout_ms = 30000;
+			}
+
+			if (filesystem_config_.max_messages_per_queue < 0)
+			{
+				Logger::handle().write(LogTypes::Information,
+					std::format("Invalid filesystem.maxMessagesPerQueue ({}), using default 10000", filesystem_config_.max_messages_per_queue));
+				filesystem_config_.max_messages_per_queue = 10000;
 			}
 
 			// Validate lease timeouts

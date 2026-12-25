@@ -69,7 +69,7 @@ auto FileSystemAdapter::open(const BackendConfig& config) -> std::tuple<bool, st
 
 	Logger::handle().write(
 		LogTypes::Information,
-		std::format("FileSystemAdapter opened (root: {})", fs_config_.root)
+		std::format("FileSystemAdapter opened (root: {}, maxMessagesPerQueue: {})", fs_config_.root, fs_config_.max_messages_per_queue)
 	);
 
 	requeue_messages_without_lease();
@@ -86,6 +86,7 @@ auto FileSystemAdapter::close(void) -> void
 
 	is_open_ = false;
 	policies_.clear();
+	most_messages_.clear();
 }
 
 auto FileSystemAdapter::ensure_directories(void) -> std::tuple<bool, std::optional<std::string>>
@@ -181,6 +182,92 @@ auto FileSystemAdapter::enqueue(const MessageEnvelope& message) -> std::tuple<bo
 		return { false, "adapter not open" };
 	}
 
+	auto [has_room, room_error] = reserve_room(message.queue, 1);
+	if (!has_room)
+	{
+		return { false, room_error };
+	}
+
+	return store_message(message);
+}
+
+auto FileSystemAdapter::batch_enqueue(const std::vector<MessageEnvelope>& messages) -> std::tuple<int32_t, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+
+	if (!is_open_)
+	{
+		return { 0, "adapter not open" };
+	}
+
+	std::map<std::string, int64_t> counts;
+	for (const auto& message : messages)
+	{
+		++counts[message.queue];
+	}
+	for (const auto& [queue, count] : counts)
+	{
+		auto [has_room, room_error] = reserve_room(queue, count);
+		if (!has_room)
+		{
+			return { 0, room_error };
+		}
+	}
+
+	int32_t stored_count = 0;
+	std::optional<std::string> first_error;
+	for (const auto& message : messages)
+	{
+		auto [stored, store_error] = store_message(message);
+		if (stored)
+		{
+			stored_count++;
+		}
+		else if (!first_error.has_value())
+		{
+			first_error = store_error;
+		}
+	}
+
+	return { stored_count, first_error };
+}
+
+auto FileSystemAdapter::reserve_room(const std::string& queue, int64_t count) -> std::tuple<bool, std::optional<std::string>>
+{
+	const auto limit = fs_config_.max_messages_per_queue;
+	if (limit <= 0)
+	{
+		return { true, std::nullopt };
+	}
+
+	// Counting reads four folders, which takes too long for every message of a large queue. Only a publish makes a queue larger,
+	// so its folders are counted again only when the messages published since the last count could have filled it.
+	auto most = most_messages_.find(queue);
+	if (most == most_messages_.end() || most->second + count > limit)
+	{
+		const auto [metrics, count_error] = count_messages(queue);
+		if (count_error.has_value())
+		{
+			// The answer goes to the client, which must not see the path.
+			Logger::handle().write(LogTypes::Error, std::format("Cannot count the messages in queue {}: {}", queue, *count_error));
+			return { false, "cannot count the messages in the queue" };
+		}
+
+		const auto total = static_cast<int64_t>(metrics.ready + metrics.inflight + metrics.delayed + metrics.dlq);
+		if (total + count > limit)
+		{
+			return { false, std::format("{}: {} more would exceed filesystem.maxMessagesPerQueue ({}) with ready {}, inflight {}, delayed {}, dlq {}",
+				queue_full, count, limit, metrics.ready, metrics.inflight, metrics.delayed, metrics.dlq) };
+		}
+		most = most_messages_.insert_or_assign(queue, total).first;
+	}
+	most->second += count;
+
+	return { true, std::nullopt };
+}
+
+auto FileSystemAdapter::store_message(const MessageEnvelope& message) -> std::tuple<bool, std::optional<std::string>>
+{
 	auto [dirs_ok, dirs_error] = ensure_queue_directories(message.queue);
 	if (!dirs_ok)
 	{
@@ -667,29 +754,27 @@ auto FileSystemAdapter::metrics(const std::string& queue) -> std::tuple<QueueMet
 {
 	std::lock_guard<std::mutex> lock(mutex_);
 
-	QueueMetrics m;
-
 	if (!is_open_)
 	{
-		return { m, "adapter not open" };
+		return { QueueMetrics{}, "adapter not open" };
 	}
 
-	auto [ready_files, ready_error] = list_json_files(build_queue_path(queue, fs_config_.inbox_dir));
-	auto [inflight_files, inflight_error] = list_json_files(build_queue_path(queue, fs_config_.processing_dir));
-	auto [delayed_files, delayed_error] = list_json_files(build_queue_path(queue, "delayed"));
-	auto [dlq_files, dlq_error] = list_json_files(build_queue_path(queue, fs_config_.dlq_dir));
-	for (const auto& list_error : { ready_error, inflight_error, delayed_error, dlq_error })
+	return count_messages(queue);
+}
+
+auto FileSystemAdapter::count_messages(const std::string& queue) -> std::tuple<QueueMetrics, std::optional<std::string>>
+{
+	QueueMetrics m;
+
+	for (const auto& [dir, count] : { std::pair{ fs_config_.inbox_dir, &m.ready }, std::pair{ fs_config_.processing_dir, &m.inflight },
+			 std::pair{ std::string("delayed"), &m.delayed }, std::pair{ fs_config_.dlq_dir, &m.dlq } })
 	{
+		const auto list_error = visit_json_files(build_queue_path(queue, dir), [&count](const std::filesystem::path&) -> void { ++*count; });
 		if (list_error.has_value())
 		{
-			return { m, list_error };
+			return { QueueMetrics{}, list_error };
 		}
 	}
-
-	m.ready = ready_files.size();
-	m.inflight = inflight_files.size();
-	m.delayed = delayed_files.size();
-	m.dlq = dlq_files.size();
 
 	return { m, std::nullopt };
 }
@@ -1194,33 +1279,41 @@ auto FileSystemAdapter::is_missing(const std::string& file_path) -> bool
 	return std::filesystem::symlink_status(file_path, ec).type() == std::filesystem::file_type::not_found;
 }
 
-auto FileSystemAdapter::list_json_files(const std::string& dir_path)
-	-> std::tuple<std::vector<std::string>, std::optional<std::string>>
+auto FileSystemAdapter::visit_json_files(const std::string& dir_path, const std::function<void(const std::filesystem::path&)>& visit)
+	-> std::optional<std::string>
 {
-	std::vector<std::string> files;
-
 	std::error_code ec;
 	if (!std::filesystem::exists(dir_path, ec) && !ec)
 	{
-		return { files, std::nullopt };
+		return std::nullopt;
 	}
 
 	std::error_code status_ec;
 	for (std::filesystem::directory_iterator entry(dir_path, ec), end; entry != end; entry.increment(ec))
 	{
-		if (entry->is_regular_file(status_ec))
+		if (entry->is_regular_file(status_ec) && entry->path().extension() == ".json")
 		{
-			auto path = entry->path();
-			if (path.extension() == ".json")
-			{
-				files.push_back(path.string());
-			}
+			visit(entry->path());
 		}
 	}
 
 	if (ec)
 	{
-		return { files, std::format("cannot list {}: {}", dir_path, ec.message()) };
+		return std::format("cannot list {}: {}", dir_path, ec.message());
+	}
+
+	return std::nullopt;
+}
+
+auto FileSystemAdapter::list_json_files(const std::string& dir_path)
+	-> std::tuple<std::vector<std::string>, std::optional<std::string>>
+{
+	std::vector<std::string> files;
+
+	const auto list_error = visit_json_files(dir_path, [&files](const std::filesystem::path& path) -> void { files.push_back(path.string()); });
+	if (list_error.has_value())
+	{
+		return { files, list_error };
 	}
 
 	// Sort by filename (oldest first)

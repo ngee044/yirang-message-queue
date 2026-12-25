@@ -173,6 +173,7 @@ namespace MailboxErrorCode
 	constexpr const char* MESSAGE_NOT_FOUND = "ERR_MESSAGE_NOT_FOUND";
 	constexpr const char* LEASE_EXPIRED = "ERR_LEASE_EXPIRED";
 	constexpr const char* LEASE_MISMATCH = "ERR_LEASE_MISMATCH";
+	constexpr const char* QUEUE_FULL = "ERR_QUEUE_FULL";
 	constexpr const char* INTERNAL_ERROR = "ERR_INTERNAL_ERROR";
 	constexpr const char* TIMEOUT = "ERR_TIMEOUT";
 	constexpr const char* PARSE_ERROR = "ERR_PARSE_ERROR";

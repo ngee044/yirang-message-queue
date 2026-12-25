@@ -2,6 +2,8 @@
 
 #include "BackendAdapter.h"
 
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -16,6 +18,7 @@ public:
 	auto close(void) -> void override;
 
 	auto enqueue(const MessageEnvelope& message) -> std::tuple<bool, std::optional<std::string>> override;
+	auto batch_enqueue(const std::vector<MessageEnvelope>& messages) -> std::tuple<int32_t, std::optional<std::string>> override;
 	auto lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override;
 	auto batch_lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec,
@@ -60,6 +63,8 @@ private:
 	auto move_file(const std::string& src, const std::string& dest) -> std::tuple<bool, std::optional<std::string>>;
 	auto delete_file(const std::string& file_path) -> std::tuple<bool, std::optional<std::string>>;
 	auto is_missing(const std::string& file_path) -> bool;
+	auto visit_json_files(const std::string& dir_path, const std::function<void(const std::filesystem::path&)>& visit)
+		-> std::optional<std::string>;
 	auto list_json_files(const std::string& dir_path) -> std::tuple<std::vector<std::string>, std::optional<std::string>>;
 
 	// Message serialization
@@ -82,6 +87,11 @@ private:
 	auto read_expired_lease_meta(const std::string& message_key) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
 	auto delete_lease_meta(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 	auto remove_stale_lease(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
+
+	// Expect mutex_ to be held. reserve_room() refuses messages that would take the queue beyond its limit.
+	auto count_messages(const std::string& queue) -> std::tuple<QueueMetrics, std::optional<std::string>>;
+	auto reserve_room(const std::string& queue, int64_t count) -> std::tuple<bool, std::optional<std::string>>;
+	auto store_message(const MessageEnvelope& message) -> std::tuple<bool, std::optional<std::string>>;
 
 	// A message in inbox that the consumer may get
 	struct Candidate
@@ -127,5 +137,6 @@ private:
 	FileSystemConfig fs_config_;
 	std::string failed_root_;
 	std::map<std::string, QueuePolicy> policies_;
+	std::map<std::string, int64_t> most_messages_; // no queue has more than this; a queue that is missing here is counted at its next publish
 	mutable std::mutex mutex_;
 };

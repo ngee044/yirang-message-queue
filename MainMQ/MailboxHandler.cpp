@@ -55,6 +55,11 @@ namespace
 		}
 		return value;
 	}
+
+	auto enqueue_error_code(const std::optional<std::string>& error) -> const char*
+	{
+		return error.value_or("").starts_with(queue_full) ? MailboxErrorCode::QUEUE_FULL : MailboxErrorCode::INTERNAL_ERROR;
+	}
 }
 
 MailboxHandler::MailboxHandler(
@@ -924,7 +929,7 @@ auto MailboxHandler::handle_publish(const MailboxRequest& request) -> MailboxRes
 		auto [ok, error] = backend_->enqueue(envelope);
 		if (!ok)
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("enqueue failed"));
+			return build_error_response(request.request_id, enqueue_error_code(error), error.value_or("enqueue failed"));
 		}
 
 		json result;
@@ -1683,7 +1688,7 @@ auto MailboxHandler::handle_batch_publish(const MailboxRequest& request) -> Mail
 		// not report the batch as fully successful in that case. (Defect D-21)
 		if (success_count < static_cast<int32_t>(envelopes.size()))
 		{
-			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR,
+			return build_error_response(request.request_id, enqueue_error_code(error),
 				std::format("batch enqueue persisted {} of {} messages: {}",
 					success_count, envelopes.size(), error.value_or("backend error")));
 		}

@@ -71,6 +71,7 @@ public:
 
 	// Configurable return for enqueue
 	bool enqueue_should_succeed = true;
+	std::string enqueue_error = "mock enqueue failure";
 
 	// Configurable return for ack
 	bool ack_should_succeed = true;
@@ -148,7 +149,7 @@ public:
 		{
 			return { true, std::nullopt };
 		}
-		return { false, "mock enqueue failure" };
+		return { false, enqueue_error };
 	}
 
 	auto lease_next(const std::string& /*queue*/, const std::string& /*consumer_id*/, const int32_t& visibility_timeout_sec)
@@ -604,6 +605,30 @@ TEST_F(MailboxHandlerTest, PublishEnqueueFailureReturnsError)
 
 	EXPECT_FALSE((*response)["ok"].get<bool>());
 	EXPECT_EQ((*response)["error"]["code"], "ERR_INTERNAL_ERROR");
+}
+
+// TC-MBX-42
+TEST_F(MailboxHandlerTest, FullQueueHasItsOwnErrorCode)
+{
+	mock_backend_->enqueue_should_succeed = false;
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const json payload = { { "queue", "full" }, { "messages", json::array({ { { "message", 1 } }, { { "message", 2 } } }) } };
+	for (const auto& [name, error, code] : {
+		std::tuple{ "full", std::format("{}: no room", queue_full), "ERR_QUEUE_FULL" },
+		std::tuple{ "failed", std::string("write failed: No space left on device"), "ERR_INTERNAL_ERROR" } })
+	{
+		mock_backend_->enqueue_error = error;
+		for (const auto& [command, prefix] : { std::pair{ "publish", "" }, std::pair{ "batch_publish", "batch enqueue persisted 0 of 2 messages: " } })
+		{
+			const auto request_id = std::format("{}-{}", command, name);
+			write_request(make_request_json(request_id, "client-1", command, payload));
+			const auto response = wait_for_response("client-1", request_id);
+			ASSERT_TRUE(response.has_value()) << request_id;
+			EXPECT_EQ((*response)["error"], json({ { "code", code }, { "message", prefix + error } })) << request_id;
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -65,11 +65,28 @@ protected:
 		fs::rename(queue_dir / "inbox" / filename, queue_dir / folder / filename);
 	}
 
-	auto reopen(void) -> void
+	auto reopen(int64_t max_messages_per_queue = 0) -> void
 	{
 		adapter_->close();
-		auto [ok, error] = adapter_->open(make_fs_config(temp_dir_->path()));
+		auto config = make_fs_config(temp_dir_->path());
+		config.filesystem.max_messages_per_queue = max_messages_per_queue;
+		auto [ok, error] = adapter_->open(config);
 		ASSERT_TRUE(ok) << error.value_or("");
+	}
+
+	auto publish_error(const std::string& queue, int64_t delay_ms = 0) -> std::optional<std::string>
+	{
+		auto envelope = make_envelope(queue);
+		envelope.available_at_ms += delay_ms;
+		return std::get<1>(adapter_->enqueue(envelope));
+	}
+
+	// The messages of a queue in the order ready, inflight, delayed, dlq
+	auto counts(const std::string& queue) -> std::vector<uint64_t>
+	{
+		const auto [metrics, error] = adapter_->metrics(queue);
+		EXPECT_EQ(error, std::nullopt);
+		return { metrics.ready, metrics.inflight, metrics.delayed, metrics.dlq };
 	}
 
 	auto lease_path(const MessageEnvelope& envelope) -> fs::path
@@ -1565,4 +1582,129 @@ TEST_F(FileSystemAdapterTest, DlqListReadsOnlyTheLatestFiles)
 	fs::last_write_time(dlq_file("b"), now - std::chrono::seconds(20));
 	EXPECT_EQ(listed(2), "ad");
 	EXPECT_EQ(listed(-1), "bad");
+}
+
+// TC-FS-40: a message takes up room in every state, but only a publish can be refused.
+TEST_F(FileSystemAdapterTest, FullQueueRefusesOnlyPublishes)
+{
+	using states = std::vector<uint64_t>;
+	const std::string queue = "full";
+	const std::string error = "queue is full: 1 more would exceed filesystem.maxMessagesPerQueue (4) with ready 1, inflight 1, delayed 1, dlq 1";
+	const auto lease = [&](int32_t visibility_timeout_sec) -> LeaseToken
+	{
+		return adapter_->lease_next(queue, "worker", visibility_timeout_sec).lease.value_or(LeaseToken{});
+	};
+	EXPECT_NE(records_of([this]() -> void { reopen(4); }).find("maxMessagesPerQueue: 4"), std::string::npos);
+
+	ASSERT_EQ(publish_error(queue), std::nullopt);
+	// A write that was cut short leaves such a file, which is no message.
+	std::ofstream(temp_dir_->path_obj() / "fs/full/inbox/cut-short.json.tmp") << "{";
+	const auto dead = lease(30);
+	ASSERT_TRUE(std::get<0>(adapter_->nack(dead, "failed", false)));
+	ASSERT_EQ(publish_error(queue), std::nullopt);
+	const auto held = lease(30);
+	ASSERT_EQ(publish_error(queue, 300), std::nullopt);
+	ASSERT_EQ(publish_error(queue), std::nullopt);
+	EXPECT_EQ(publish_error(queue), error);
+	EXPECT_EQ(publish_error(queue, 60000), error);
+	EXPECT_EQ(counts(queue), (states{ 1, 1, 1, 1 }));
+	EXPECT_EQ(publish_error("other"), std::nullopt);
+
+	// The files count, not what the adapter remembers.
+	reopen(4);
+	EXPECT_EQ(publish_error(queue), error);
+
+	EXPECT_TRUE(std::get<0>(adapter_->nack(held, "again", true)));
+	EXPECT_EQ(counts(queue), (states{ 2, 0, 1, 1 }));
+	EXPECT_TRUE(std::get<0>(adapter_->move_to_dlq(lease(0).message_key, "expired")));
+	EXPECT_EQ(counts(queue), (states{ 1, 0, 1, 2 }));
+	EXPECT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(dead.message_key)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(310));
+	EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 1);
+	EXPECT_EQ(counts(queue), (states{ 3, 0, 0, 1 }));
+	EXPECT_TRUE(publish_error(queue).value_or("").starts_with(queue_full));
+
+	// An acknowledged message is only kept in archive, which does not count.
+	EXPECT_TRUE(std::get<0>(adapter_->ack(lease(30))));
+	EXPECT_EQ(publish_error(queue), std::nullopt);
+	EXPECT_TRUE(publish_error(queue).value_or("").starts_with(queue_full));
+
+	reopen(3);
+	EXPECT_TRUE(publish_error(queue).value_or("").starts_with(queue_full));
+	EXPECT_EQ(counts(queue), (states{ 3, 0, 0, 1 }));
+	reopen(0);
+	EXPECT_EQ(publish_error(queue), std::nullopt);
+}
+
+// TC-FS-40
+TEST_F(FileSystemAdapterTest, PurgedMessagesMakeRoom)
+{
+	reopen(2);
+	store_message("full", "inbox", fs_now_ms() - 1000);
+	store_message("full", "delayed", fs_now_ms() - 1000);
+	EXPECT_TRUE(publish_error("full").value_or("").starts_with(queue_full));
+	EXPECT_EQ(std::get<0>(adapter_->purge_expired_messages()), 2);
+	EXPECT_EQ(publish_error("full"), std::nullopt);
+}
+
+// TC-FS-41: whoever publishes a batch that does not fit can send all of it again.
+TEST_F(FileSystemAdapterTest, BatchWithoutRoomIsRefusedAsAWhole)
+{
+	using result = std::tuple<int32_t, std::optional<std::string>>;
+	const auto publish = [this](const std::vector<std::string>& queues) -> result
+	{
+		std::vector<MessageEnvelope> messages;
+		for (const auto& queue : queues)
+		{
+			messages.push_back(make_envelope(queue));
+		}
+		return adapter_->batch_enqueue(messages);
+	};
+	const auto refusal = [](int32_t count, int32_t ready) -> result
+	{
+		return { 0, std::format("queue is full: {} more would exceed filesystem.maxMessagesPerQueue (3) with ready {}, inflight 0, delayed 0, dlq 0", count, ready) };
+	};
+	const auto ready = [this](const std::string& queue) -> uint64_t { return counts(queue).front(); };
+	reopen(3);
+
+	EXPECT_EQ(publish({ "full", "full" }), (result{ 2, std::nullopt }));
+	EXPECT_EQ(publish({ "full", "full" }), refusal(2, 2));
+	EXPECT_EQ(ready("full"), 2u);
+	EXPECT_EQ(publish({ "full" }), (result{ 1, std::nullopt }));
+
+	// One queue without room is enough, wherever it stands in the batch.
+	EXPECT_EQ(publish({ "a", "full", "z" }), refusal(1, 3));
+	EXPECT_EQ(publish({ "a", "a", "a", "a" }), refusal(4, 0));
+	EXPECT_EQ(ready("a") + ready("z"), 0u);
+	EXPECT_EQ(publish({ "a", "z", "a", "z", "a" }), (result{ 5, std::nullopt }));
+
+	// Any other failure leaves the rest of the batch stored.
+	const auto message = make_envelope("ids");
+	EXPECT_EQ(adapter_->batch_enqueue({ message, message, make_envelope("ids") }), (result{ 2, "message ID already exists" }));
+	EXPECT_EQ(ready("ids"), 2u);
+}
+
+// TC-FS-42: a queue that cannot be counted may have room, so its publisher must not be told that it is full.
+TEST_F(FileSystemAdapterTest, QueueThatCannotBeCountedIsNotFull)
+{
+	const auto folder = temp_dir_->path_obj() / "fs/away/dlq";
+	reopen(3);
+	ASSERT_EQ(publish_error("away"), std::nullopt);
+	block_folder(folder);
+	const std::string count_error = "cannot count the messages in the queue";
+
+	// Counting takes long in a large queue, so it is left out while there is certainly room.
+	EXPECT_EQ(publish_error("away"), "cannot look for the message ID in dlq");
+	EXPECT_EQ(publish_error("away"), "cannot look for the message ID in dlq");
+	// Only the log names the path.
+	const auto records = records_of([&]() -> void { EXPECT_EQ(publish_error("away"), count_error); });
+	EXPECT_NE(records.find("Cannot count the messages in queue away: cannot list " + folder.string()), std::string::npos) << records;
+	EXPECT_EQ(adapter_->batch_enqueue({ make_envelope("away") }), (std::tuple{ 0, std::optional(count_error) }));
+	// Nothing is known about a queue at the start.
+	reopen(10);
+	EXPECT_EQ(publish_error("away"), count_error);
+
+	restore_folder(folder);
+	EXPECT_EQ(publish_error("away"), std::nullopt);
+	EXPECT_EQ(counts("away"), (std::vector<uint64_t>{ 2, 0, 0, 0 }));
 }

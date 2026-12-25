@@ -407,6 +407,24 @@ TEST_F(ConfigurationsTest, FileSystemConfigParsing)
 	EXPECT_EQ(fsc.meta_dir, "metadata");
 }
 
+// TC-CFG-18
+TEST_F(ConfigurationsTest, MaxMessagesPerQueueParsing)
+{
+	using records = std::vector<std::string>;
+	for (const auto& [filesystem, used, logged] : {
+		std::tuple{ json::object(), 10000, records() },
+		std::tuple{ json({ { "maxMessagesPerQueue", 5 } }), 5, records() },
+		std::tuple{ json({ { "maxMessagesPerQueue", 0 } }), 0, records() },
+		std::tuple{ json({ { "maxMessagesPerQueue", -1 } }), 10000,
+			records{ "INFORMATION: Invalid filesystem.maxMessagesPerQueue (-1), using default 10000" } } })
+	{
+		ConfigFileGuard guard(json({ { "filesystem", filesystem } }));
+		std::unique_ptr<Configurations> cfg;
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(); }), logged) << filesystem;
+		EXPECT_EQ(cfg->backend_config().filesystem.max_messages_per_queue, used) << filesystem;
+	}
+}
+
 // =============================================================================
 // MailboxConfigParsing
 // =============================================================================

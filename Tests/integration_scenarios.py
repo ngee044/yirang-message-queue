@@ -464,6 +464,40 @@ def batch(mq):
     for result in consumed["messages"]:
         mq.settle("ack", result)
     mq.empty("batch")
+    path = mq.root / "main_mq_configuration.json"
+    content = path.read_text()
+    config = json.loads(content)
+    if config["backend"] == "filesystem":
+        config["filesystem"]["maxMessagesPerQueue"] = 3
+        path.write_text(json.dumps(config))
+        mq.stop()
+        mq.start()
+        full_queue(mq)
+        path.write_text(content)
+        mq.stop()
+        mq.start()
+
+
+def full_queue(mq):
+    """The daemon keeps up to 3 messages in a queue. The queue "background" has had 4 since before that limit."""
+    message = {"message": {"deviceId": "x"}}
+    mq.ok("batch_publish", {"queue": "batch", "messages": [message] * 2})
+    mq.reject("batch_publish", {"queue": "batch", "messages": [message] * 2}, "ERR_QUEUE_FULL")
+    check(mq.state("batch", ready=2), "part of a refused batch stored")
+    mq.publish("batch")
+    consumed = mq.ok("batch_consume", {"queue": "batch", "consumerId": "worker"})["messages"]
+    mq.settle("nack", consumed[0], requeue=False)
+    refused = {"queue": "batch", "message": '{"deviceId":"x"}'}
+    mq.reject("publish", refused, "ERR_QUEUE_FULL")
+    check(mq.state("batch", inflight=2, dlq=1), "refused publish changed the queue")
+    mq.settle("ack", consumed[1])
+    mq.publish("batch")
+    mq.reject("publish", refused, "ERR_QUEUE_FULL")
+    mq.ok("reprocess", {"messageKey": consumed[0]["lease"]["messageKey"]})
+    mq.settle("ack", consumed[2])
+    for _ in range(2):
+        mq.settle("ack", mq.consume("batch"))
+    mq.empty("batch")
 
 
 def malformed_stale(mq):

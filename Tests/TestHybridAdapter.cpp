@@ -567,6 +567,55 @@ TEST_F(HybridAdapterTest, LeaseKeepsMessageWhosePayloadCannotBeChecked)
 	EXPECT_EQ(result.message->attempt, 1);
 }
 
+// TC-HYB-38: an empty folder in its place would make every message of the queue look damaged.
+TEST_F(HybridAdapterTest, MissingPayloadFolderIsNotMadeAnew)
+{
+	const std::string queue = "telemetry";
+	const auto active = fs::path(active_dir(queue));
+	const auto backup = temp_dir_->path_obj() / "backup";
+	const auto first = make_envelope(queue);
+	const auto lost = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(first)));
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(lost)));
+
+	// With the whole volume, archive/ and dlq/ are gone as well.
+	for (const auto& folder : { active, fs::path(payload_root()) })
+	{
+		fs::rename(folder, backup);
+		const auto [enqueued, error] = adapter_->enqueue(make_envelope(queue));
+		EXPECT_FALSE(enqueued) << folder;
+		EXPECT_NE(error.value_or("").find(active.lexically_normal().string()), std::string::npos) << error.value_or("no error");
+		EXPECT_TRUE(std::get<0>(adapter_->save_policy(queue, QueuePolicy{}))) << folder;
+		EXPECT_FALSE(fs::exists(folder));
+		EXPECT_TRUE(adapter_->lease_next(queue, "worker", 30).error.has_value()) << folder;
+		EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).ready, 2u) << folder;
+		fs::rename(backup, folder);
+	}
+	const auto restored = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(restored.message.has_value()) << restored.error.value_or("no message");
+	EXPECT_EQ(restored.message->key, first.key);
+	EXPECT_EQ(restored.message->attempt, 1);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*restored.lease)));
+
+	// The operator gives the payloads up.
+	fs::rename(active, backup);
+	ASSERT_TRUE(fs::create_directory(active));
+	const auto next = make_envelope(queue);
+	const auto [enqueued, enqueue_error] = adapter_->enqueue(next);
+	EXPECT_TRUE(enqueued) << enqueue_error.value_or("");
+	const auto result = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->key, next.key);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+	EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}' AND state = 'dlq'", lost.key)), "1");
+
+	// A message in the DLQ does not need active/.
+	fs::remove_all(active);
+	const auto [allowed, allow_error] = adapter_->enqueue(make_envelope(queue));
+	EXPECT_TRUE(allowed) << allow_error.value_or("");
+	EXPECT_TRUE(adapter_->lease_next(queue, "worker", 30).leased);
+}
+
 // ---------------------------------------------------------------------------
 // AckDeletesPayload: ack removes payload from active, moves to archive
 // ---------------------------------------------------------------------------

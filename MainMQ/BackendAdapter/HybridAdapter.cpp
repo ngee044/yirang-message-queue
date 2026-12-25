@@ -233,9 +233,33 @@ auto HybridAdapter::ensure_payload_directories(const std::string& queue) -> std:
 		std::format("{}/{}/dlq", payload_root_, queue)
 	};
 
+	// In a new and empty active/, every message whose payload may still come back would look damaged.
+	std::error_code ec;
+	if (!std::filesystem::exists(dirs.front(), ec))
+	{
+		auto stmt_result = db_.prepare(std::format("SELECT 1 FROM {} WHERE queue = ? AND state != 'dlq' LIMIT 1", sqlite_config_.message_index_table));
+		if (!stmt_result)
+		{
+			return { false, stmt_result.error() };
+		}
+		auto stmt = *stmt_result;
+		stmt->bind_text(1, queue);
+
+		int step_result = stmt->step();
+		if (step_result == SQLITE_ROW)
+		{
+			// The path is relative to the working folder, which may be the wrong one.
+			const auto folder = (std::filesystem::current_path(ec) / dirs.front()).lexically_normal().string();
+			return { false, std::format("cannot find {}, but queue {} has messages: restore the folder, or create it by hand if it is lost", folder, queue) };
+		}
+		if (step_result != SQLITE_DONE)
+		{
+			return { false, step_error(step_result) };
+		}
+	}
+
 	for (const auto& dir : dirs)
 	{
-		std::error_code ec;
 		if (!std::filesystem::exists(dir, ec))
 		{
 			std::filesystem::create_directories(dir, ec);
@@ -873,7 +897,12 @@ auto HybridAdapter::save_policy(const std::string& queue, const QueuePolicy& pol
 		return { false, "adapter not open" };
 	}
 
-	ensure_payload_directories(queue);
+	// The policy does not need the folders, and enqueue() reports the error again.
+	auto [dirs_ok, dirs_error] = ensure_payload_directories(queue);
+	if (!dirs_ok)
+	{
+		Logger::handle().write(LogTypes::Error, dirs_error.value_or("unknown"));
+	}
 
 	std::string policy_key = std::format("policy:{}", queue);
 	auto now = current_time_ms();

@@ -12,6 +12,10 @@
 #include <fstream>
 #include <format>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 namespace Utilities
 {
 	Logger::Logger(void)
@@ -115,6 +119,19 @@ namespace Utilities
 		log_name_ = name;
 
 		thread_stop_.store(false);
+
+#if defined(__unix__) || defined(__APPLE__)
+		// The next file to be opened would get the descriptor of a closed standard output, and the console log with it.
+		if (::fcntl(STDOUT_FILENO, F_GETFD) < 0)
+		{
+			const int fd = ::open("/dev/null", O_WRONLY);
+			if (fd >= 0 && fd != STDOUT_FILENO)
+			{
+				::dup2(fd, STDOUT_FILENO);
+				::close(fd);
+			}
+		}
+#endif
 
 		thread_ = std::make_unique<std::thread>(&Logger::run, this);
 	}

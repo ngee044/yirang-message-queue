@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 using namespace Utilities;
 
 // ============================================================
@@ -333,6 +337,37 @@ TEST(LoggerTest, ConsoleRecoversFromAFailedWrite)
 
 	EXPECT_NE(output.find("written after the failure"), std::string::npos) << output;
 }
+
+#ifndef _WIN32
+// A program started with ">&-" has no standard output, and the next file it opens would get that descriptor.
+TEST(LoggerTest, ClosedConsoleDoesNotReachOtherFiles)
+{
+	TempDir temp("logger_test_");
+	const auto path = temp.path_obj() / "request.json";
+	auto& log = Logger::handle();
+	log.log_root(temp.path());
+	log.console_mode(LogTypes::Information);
+	log.file_mode(LogTypes::None);
+
+	const int console = dup(STDOUT_FILENO);
+	ASSERT_GE(console, 0);
+	close(STDOUT_FILENO);
+	log.start("console");
+	{
+		std::ofstream file(path);
+		file << "{}" << std::flush;
+		log.write(LogTypes::Information, "not for the file");
+		log.stop();
+	}
+	dup2(console, STDOUT_FILENO);
+	close(console);
+	log.console_mode(LogTypes::None);
+
+	std::string content;
+	std::getline(std::ifstream(path), content, '\0');
+	EXPECT_EQ(content, "{}");
+}
+#endif
 
 TEST(LoggerTest, EmptyLogRootNeedsNoWorkingFolder)
 {

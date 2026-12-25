@@ -10,11 +10,6 @@ services:
     container_name: yirangmq
     restart: unless-stopped
 
-    # Environment variables (override config)
-    environment:
-      - YIRANGMQ_BACKEND=sqlite
-      - YIRANGMQ_LOG_LEVEL=Information
-
     # Volume mounts
     volumes:
       # Data persistence
@@ -23,8 +18,9 @@ services:
       - yirangmq-logs:/app/logs
       # IPC directory (for inter-container communication)
       - yirangmq-ipc:/app/ipc
-      # Custom config (optional)
-      - ./config:/app/config:ro
+      # The daemon reads no environment variables, only /app/main_mq_configuration.json. To change the settings, mount a
+      # file over it. Keep "useFolderWatcher": false in it as in the image, because volumes do not report file events.
+      # - ./main_mq_configuration.json:/app/main_mq_configuration.json:ro
 
     # Health check
     healthcheck:
@@ -94,8 +90,6 @@ services:
     container_name: yirangmq-integration-test
     profiles:
       - test
-    environment:
-      - YIRANGMQ_BACKEND=sqlite
 
 volumes:
   yirangmq-data:

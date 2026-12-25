@@ -966,6 +966,8 @@ cd docker
 
 runtime 이미지에는 데몬, CLI 2종, 시연 프로그램만 들어 있고 감시 에이전트는 포함하지 않습니다. 데이터·로그·IPC는 named volume(`yirangmq-data`, `yirangmq-logs`, `yirangmq-ipc`)에 보존됩니다. 다른 컨테이너를 `yirangmq-ipc`에 연결하면 그 프로세스도 같은 큐에 참여합니다 — 컨테이너 간 통신에도 네트워크가 필요하지 않습니다.
 
+데몬은 환경 변수를 읽지 않습니다. 설정을 바꾸려면 직접 만든 파일을 `/app/main_mq_configuration.json` 위에 마운트하고(`docker/docker-compose.yml`에 예시가 있습니다), 그 파일의 `useFolderWatcher`는 이미지의 설정처럼 `false`로 두십시오.
+
 ---
 
 ## 빌드

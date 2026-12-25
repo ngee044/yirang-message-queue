@@ -1816,3 +1816,31 @@ TEST_F(HybridAdapterTest, MoveToFileKeepsPayloadUntilTheRowsAreGone)
 		EXPECT_EQ(count("msg_index"), "0");
 	}
 }
+
+// TC-HYB-39
+TEST_F(HybridAdapterTest, ConsumingBacklogDoesNotGrowTheLog)
+{
+	constexpr int total = 100;
+	constexpr int leases = 4;
+	const std::string queue = "backlog";
+	adapter_->close();
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.synchronous = "OFF";
+	ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+	for (int index = 0; index < total; ++index)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope(queue))));
+	}
+
+	// Each message comes back a few times. That fills the log like a longer backlog, without the synced payload files.
+	for (int index = 0; index < total * leases; ++index)
+	{
+		const auto result = adapter_->lease_next(queue, "worker", 30);
+		ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+		const auto settled = result.message->attempt < leases ? adapter_->nack(*result.lease, "retry", true) : adapter_->ack(*result.lease);
+		ASSERT_TRUE(std::get<0>(settled)) << std::get<1>(settled).value_or("");
+	}
+	EXPECT_EQ(count("msg_index"), "0");
+	// SQLite writes the log back at about 4 MiB. Without that it has more than 16 MiB here.
+	EXPECT_LT(fs::file_size(config.sqlite.db_path + "-wal"), 8u * 1024 * 1024);
+}

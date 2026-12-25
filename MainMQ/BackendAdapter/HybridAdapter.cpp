@@ -488,6 +488,8 @@ auto HybridAdapter::lease_first_ready(const std::string& queue, const std::strin
 
 	std::string message_key = select_stmt->column_text(0);
 	int32_t attempt = select_stmt->column_int(1);
+	// A commit while this statement is open skips the automatic checkpoint, and the write-ahead log would keep growing.
+	select_stmt->reset();
 
 	std::string update_sql = std::format(
 		"UPDATE {} SET state = 'inflight', lease_until = ?, attempt = ?, lease_id = ?, lease_consumer_id = ? WHERE message_key = ?",

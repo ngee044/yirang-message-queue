@@ -242,37 +242,92 @@ TEST_F(ConfigurationsTest, BackendTypeHybrid)
 	EXPECT_EQ(cfg->backend_type(), BackendType::Hybrid);
 }
 
-// TC-CFG-17: the daemon starts with a store that nobody asked for. The operator can only see that in the log.
-TEST_F(ConfigurationsTest, UnknownBackendIsLogged)
+// TC-CFG-17: with another store than the intended one, waiting messages would not be found.
+TEST_F(ConfigurationsTest, UnknownBackendStopsTheStart)
 {
 	using records = std::vector<std::string>;
-	const auto expect = [this](const std::string& file, const std::vector<std::string>& arguments, BackendType used, const records& expected) -> void
+	const auto expect = [this](const json& file, const std::vector<std::string>& arguments, const records& errors, const records& logged) -> std::unique_ptr<Configurations>
 	{
-		SCOPED_TRACE(file + (arguments.empty() ? "" : " " + arguments.back()));
+		SCOPED_TRACE(file.dump() + (arguments.empty() ? "" : " " + arguments.back()));
 		ConfigFileGuard guard(json({{"backend", file}}));
 		std::unique_ptr<Configurations> cfg;
-		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(arguments); }), expected);
-		EXPECT_EQ(cfg->backend_type(), used);
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(arguments); }), logged);
+		EXPECT_EQ(cfg->startup_errors(), errors);
+		return cfg;
+	};
+	const auto in_file = [](const std::string& value) -> std::string { return std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", value); };
+	const auto in_arguments = [](const std::string& value) -> std::string
+	{
+		return std::format("invalid --backend ({}), must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)", value);
 	};
 
-	expect("FileSystem", {}, BackendType::SQLite, { "INFORMATION: Invalid backend (FileSystem), using sqlite" });
-	expect("fs", { "--backend", "hybrid" }, BackendType::FileSystem, { "INFORMATION: Invalid --backend (hybrid), using filesystem" });
-	expect("hybrid", { "--backend", "SQLite" }, BackendType::Hybrid, { "INFORMATION: Invalid --backend (SQLite), using hybrid" });
-	// The command line has the last word, also about what the log says.
-	expect("FileSystem", { "--backend", "filesystem" }, BackendType::FileSystem, { "INFORMATION: Invalid backend (FileSystem), using filesystem" });
-	expect("mysql", { "--backend", "redis" }, BackendType::SQLite,
-		{ "INFORMATION: Invalid backend (mysql), using sqlite", "INFORMATION: Invalid --backend (redis), using sqlite" });
+	for (const json file : { json("FileSystem"), json(""), json(7), json(true), json(nullptr), json::array({ "sqlite" }) })
+	{
+		expect(file, {}, { in_file(file.is_string() ? file.get<std::string>() : file.dump()) }, {});
+	}
+	expect("fs", { "--backend", "hybrid" }, { in_arguments("hybrid") }, {});
+	expect("hybrid", { "--backend", "SQLite" }, { in_arguments("SQLite") }, {});
+	expect("mysql", { "--backend", "redis" }, { in_arguments("redis"), in_file("mysql") }, {});
+
+	// The command line has the last word, so the file does no harm.
+	EXPECT_EQ(expect("FileSystem", { "--backend", "fs" }, {}, { "INFORMATION: Invalid backend (FileSystem), using filesystem" })->backend_type(),
+		BackendType::FileSystem);
+	EXPECT_EQ(expect(7, { "--backend", "sqlite" }, {}, { "INFORMATION: Invalid backend (7), using sqlite" })->backend_type(), BackendType::SQLite);
 
 	for (const std::string backend : { "sqlite", "filesystem", "fs", "hybrid" })
 	{
-		ConfigFileGuard guard(json({{"backend", backend}}));
-		EXPECT_EQ(invalid_values([&]() -> void { guard.make_configurations(); }), records()) << backend;
+		expect(backend, {}, {}, {});
 	}
 	for (const std::string backend : { "sqlite", "filesystem", "fs" })
 	{
-		ConfigFileGuard guard(json({{"backend", "hybrid"}}));
-		EXPECT_EQ(invalid_values([&]() -> void { guard.make_configurations({ "--backend", backend }); }), records()) << backend;
+		expect("hybrid", { "--backend", backend }, {}, {});
 	}
+	ConfigFileGuard guard(json::object());
+	EXPECT_EQ(guard.make_configurations()->startup_errors(), records());
+}
+
+// TC-CFG-19: SQLite takes an unknown name without an error, and commits would then be less durable than intended.
+TEST_F(ConfigurationsTest, UnknownPragmaStopsTheStart)
+{
+	using records = std::vector<std::string>;
+	const auto make = [](const std::string& backend, const json& journal_mode, const json& synchronous,
+						  const std::vector<std::string>& arguments = {}) -> std::unique_ptr<Configurations>
+	{
+		ConfigFileGuard guard(json({ { "backend", backend }, { "sqlite", { { "journalMode", journal_mode }, { "synchronous", synchronous } } } }));
+		return guard.make_configurations(arguments);
+	};
+	const std::string journal_error = "invalid sqlite.journalMode (wall), must be one of DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF";
+	const std::string synchronous_error = "invalid sqlite.synchronous (FULLL), must be one of OFF, NORMAL, FULL, EXTRA";
+
+	for (const std::string backend : { "sqlite", "hybrid" })
+	{
+		EXPECT_EQ(make(backend, "wall", "FULLL")->startup_errors(), (records{ journal_error, synchronous_error })) << backend;
+		EXPECT_EQ(make(backend, nullptr, 3)->startup_errors(),
+			(records{ "invalid sqlite.journalMode (null), must be one of DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF",
+				"invalid sqlite.synchronous (3), must be one of OFF, NORMAL, FULL, EXTRA" })) << backend;
+		for (const std::string journal_mode : { "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF" })
+		{
+			EXPECT_EQ(make(backend, journal_mode, "FULL")->startup_errors(), records()) << journal_mode;
+		}
+		for (const std::string synchronous : { "OFF", "NORMAL", "FULL", "EXTRA" })
+		{
+			EXPECT_EQ(make(backend, "WAL", synchronous)->startup_errors(), records()) << synchronous;
+		}
+
+		const auto lower_case = make(backend, "wal", "Extra");
+		EXPECT_EQ(lower_case->startup_errors(), records());
+		EXPECT_EQ(lower_case->backend_config().sqlite.journal_mode, "WAL");
+		EXPECT_EQ(lower_case->backend_config().sqlite.synchronous, "EXTRA");
+
+		const auto empty = make(backend, "", "");
+		EXPECT_EQ(empty->startup_errors(), records());
+		EXPECT_EQ(empty->sqlite_journal_mode() + empty->sqlite_synchronous(), "");
+	}
+
+	// The FileSystem store does not use them.
+	EXPECT_EQ(make("filesystem", "wall", "FULLL")->startup_errors(), records());
+	EXPECT_EQ(make("hybrid", "wall", "FULLL", { "--backend", "filesystem" })->startup_errors(), records());
+	EXPECT_EQ(make("filesystem", "WAL", "FULLL", { "--backend", "sqlite" })->startup_errors(), records{ synchronous_error });
 }
 
 // =============================================================================

@@ -77,6 +77,9 @@ struct QueueConfig
 			// Backend config for adapter
 			auto backend_config() -> BackendConfig;
 
+			// Why the daemon must not start with these settings. Other invalid settings do not keep it from starting.
+			auto startup_errors(void) -> const std::vector<std::string>&;
+
 			// Files that a running daemon keeps locked
 			auto store_lock_path(void) -> std::string;
 			auto mailbox_lock_path(void) -> std::string;
@@ -94,6 +97,7 @@ struct QueueConfig
 			auto load_validation_rule(const void* json_obj) -> std::optional<ValidationRule>;
 			auto validate_retry_policy(RetryPolicy& policy, const std::string& context) -> void;
 			auto validate_queue_policy(QueuePolicy& policy, const std::string& context) -> void;
+			auto validate_pragma(std::string& value, const std::string& name, const std::vector<std::string>& accepted) -> void;
 
 		private:
 			// Logging
@@ -109,7 +113,8 @@ struct QueueConfig
 			std::string schema_version_;
 			std::string node_id_;
 			BackendType backend_type_;
-			std::vector<std::string> invalid_backends_;
+			std::optional<std::string> invalid_backend_; // in the file, where --backend can still replace it
+			std::vector<std::string> startup_errors_;
 			OperationMode operation_mode_;
 
 			// IPC (Mailbox)

@@ -355,6 +355,26 @@ TEST_F(HybridAdapterTest, OpenReportsMissingPayloadFolder)
 	EXPECT_TRUE(next_ok) << next_err.value_or("");
 }
 
+// The configuration accepts empty values, which leave the choice to SQLite.
+TEST_F(HybridAdapterTest, EmptyPragmasAreNotSet)
+{
+	adapter_->close();
+	auto config = make_hybrid_config(temp_dir_->path());
+	config.sqlite.db_path = temp_dir_->path() + "/empty_pragmas.db";
+	config.sqlite.journal_mode = "";
+	config.sqlite.synchronous = "";
+	auto [ok, err] = adapter_->open(config);
+	ASSERT_TRUE(ok) << err.value_or("");
+
+	const auto envelope = make_envelope();
+	auto [enqueued, enqueue_err] = adapter_->enqueue(envelope);
+	EXPECT_TRUE(enqueued) << enqueue_err.value_or("");
+	const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(result.leased) << result.error.value_or("");
+	EXPECT_EQ(result.message->key, envelope.key);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+}
+
 // ---------------------------------------------------------------------------
 // TypeMismatch: open with wrong BackendType
 // Note: HybridAdapter does not check config.type, so open succeeds regardless.

@@ -627,6 +627,29 @@ def stop_during_start(mq):
           f"daemon stopped during startup ended with {process.returncode}: {output}")
 
 
+def refused_settings(mq):
+    """The daemon must end before it makes or locks a file if its settings do not say which store to use, or how durable it is."""
+    folder = mq.root / "refused"
+    folder.mkdir()
+    binary = folder / "MainMQ"
+    shutil.copy2(mq.root / binary.name, binary)
+    path = folder / "main_mq_configuration.json"
+    config = json.loads((mq.root / path.name).read_text())
+    weaker = {**config["sqlite"], "journalMode": "WALL", "synchronous": "FULLL"}
+    for changes, arguments, reasons in (
+            ({"backend": "mysql"}, [], ["backend (mysql)"]),
+            ({}, ["--backend", "hybrid"], ["--backend (hybrid)"]),
+            ({"backend": "hybrid", "sqlite": weaker}, [], ["sqlite.journalMode (WALL)", "sqlite.synchronous (FULLL)"]),
+            ({"backend": 7}, ["--backend", "redis"], ["backend (7)", "--backend (redis)"])):
+        path.write_text(json.dumps({**config, **changes}))
+        done = subprocess.run([str(binary), *arguments], cwd=folder, capture_output=True, text=True, timeout=5)
+        check(done.returncode == 1 and all(f"Failed to start: invalid {reason}, must be" in done.stdout for reason in reasons),
+              f"daemon with {changes} {arguments} ended with {done.returncode}: {done.stdout}{done.stderr}")
+        check("Backend: " not in done.stdout and set(folder.iterdir()) == {binary, path},
+              f"daemon with {changes} {arguments} went on: {done.stdout}{list(folder.iterdir())}")
+    shutil.rmtree(folder)
+
+
 def client_timeout(mq):
     mq.stop()
     mq.cli("yirangmq-cli-publisher", "health", success=False)
@@ -658,6 +681,7 @@ def client_timeout(mq):
           f"daemon without a mailbox folder ended with {done.returncode}: {done.stdout}{done.stderr}")
     mailbox.unlink()
     kept.rename(mailbox)
+    refused_settings(mq)
     stop_during_start(mq)
     # A configuration that cannot be read leaves the daemon with its defaults.
     config = mq.root / "main_mq_configuration.json"

@@ -47,6 +47,20 @@ auto main(int argc, char* argv[]) -> int
 	Logger::handle().start("MainMQ");
 
 	Logger::handle().write(LogTypes::Information, "Yi-Rang MQ starting...");
+
+	// Before the store and the lock files are made. With another store than the intended one, the messages that are waiting
+	// would not be found and new ones would go to the wrong place.
+	if (!configurations_->startup_errors().empty())
+	{
+		for (const auto& startup_error : configurations_->startup_errors())
+		{
+			Logger::handle().write(LogTypes::Error, std::format("Failed to start: {}", startup_error));
+		}
+		Logger::handle().stop();
+		Logger::destroy();
+		return 1;
+	}
+
 	Logger::handle().write(LogTypes::Information, std::format("Backend: {}",
 		configurations_->backend_type() == BackendType::SQLite ? "SQLite" :
 		configurations_->backend_type() == BackendType::FileSystem ? "FileSystem" : "Hybrid"));

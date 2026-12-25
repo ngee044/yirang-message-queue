@@ -168,6 +168,30 @@ TEST(AgentWatcherTest, DlqListMayDifferFromCount)
 	}
 }
 
+// TC-AGT-21: missed replies right before the suppressed growth and right before the cooldown ends.
+TEST(AgentWatcherTest, SuppressedDlqIncreaseIsReportedAfterCooldown)
+{
+	Fixture f;
+	CycleClient client;
+	client.cycles = {0, 1, std::nullopt, 4, 4, std::nullopt, 4, 4, 4, 4, 4, 4, 4};
+	f.config.max_cycles = 13;
+	f.config.rules.cooldown_ms = 5;
+	int64_t now = 0;
+	QueueWatcher watcher(f.pool, f.config, client, f.queue, f.sink, [&now] { return now++; });
+	f.run(watcher);
+	EXPECT_FALSE(watcher.failed());
+	ASSERT_EQ(f.sink.events.size(), 2u);
+	EXPECT_EQ(f.sink.events[0]["ts"], 1);
+	EXPECT_EQ(f.sink.events[0]["payload"]["current"], 1);
+	const auto& event = f.sink.events[1];
+	EXPECT_EQ(event["kind"], "dlq.increased");
+	EXPECT_EQ(event["ts"], 6);
+	EXPECT_EQ(event["payload"]["previous"], 1);
+	EXPECT_EQ(event["payload"]["current"], 4);
+	EXPECT_EQ(event["payload"]["newKeys"], Json::array({"key-1", "key-2", "key-3"}));
+	EXPECT_EQ(event["payload"]["partialKeys"], false);
+}
+
 // TC-AGT-17
 TEST(AgentWatcherTest, UnwritableMailboxFailsButSilentDaemonDoesNot)
 {

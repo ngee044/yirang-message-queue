@@ -19,6 +19,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include <sys/stat.h>
+
 using json = nlohmann::json;
 
 using namespace Utilities;
@@ -183,7 +185,11 @@ auto MailboxHandler::stop(void) -> void
 		return;
 	}
 
-	running_.store(false);
+	{
+		// Without the lock, a worker that has just checked running_ but does not wait yet would miss the wake-up.
+		std::lock_guard<std::mutex> lock(pending_mutex_);
+		running_.store(false);
+	}
 
 	// Notify waiting threads
 	pending_cv_.notify_all();
@@ -217,7 +223,8 @@ auto MailboxHandler::ensure_directories(void) -> std::tuple<bool, std::optional<
 		std::error_code ec;
 		if (!std::filesystem::exists(dir, ec))
 		{
-			if (!std::filesystem::create_directories(dir, ec))
+			std::filesystem::create_directories(dir, ec);
+			if (ec)
 			{
 				return { false, std::format("failed to create directory {}: {}", dir, ec.message()) };
 			}
@@ -470,6 +477,19 @@ auto MailboxHandler::stale_cleanup_worker(void) -> void
 auto MailboxHandler::read_request_file(const std::string& file_path)
 	-> std::tuple<std::optional<MailboxRequest>, std::optional<std::string>>
 {
+	// A link can lead to a file outside the IPC folder, whose content must not be run or quoted in the reason.
+	std::error_code ec;
+	if (std::filesystem::is_symlink(file_path, ec))
+	{
+		return { std::nullopt, "request file is a link" };
+	}
+
+	// Opening a FIFO waits for someone to write to it, which would stop the request worker.
+	if (!std::filesystem::is_regular_file(file_path, ec))
+	{
+		return { std::nullopt, "request file is not a regular file" };
+	}
+
 	std::ifstream file(file_path);
 	if (!file.is_open())
 	{
@@ -521,7 +541,16 @@ auto MailboxHandler::write_response_file(const std::string& client_id, const Mai
 	auto target_path = build_response_path(client_id, filename);
 
 	// A parse error quotes the rejected bytes, which may not be valid UTF-8. A throw here would end the request worker.
-	return atomic_write(target_path, response_json.dump(2, ' ', false, json::error_handler_t::replace));
+	const auto content = response_json.dump(2, ' ', false, json::error_handler_t::replace);
+
+	// The folder may have become a link since parse_request looked. A change after this check is not detected.
+	std::error_code ec;
+	if (std::filesystem::is_symlink(build_path(config_.responses_dir, client_id), ec))
+	{
+		return { false, "response folder of clientId is a link" };
+	}
+
+	return atomic_write(target_path, content);
 }
 
 auto MailboxHandler::atomic_write(const std::string& target_path, const std::string& content)
@@ -529,17 +558,19 @@ auto MailboxHandler::atomic_write(const std::string& target_path, const std::str
 {
 	auto temp_path = target_path + ".tmp";
 
+	// write_file_durable refuses a link, so one left at this name would block the response.
+	std::error_code ec;
+	std::filesystem::remove(temp_path, ec);
+
 	// Durable, fail-closed write: abort before rename if the temp cannot be fully written
 	// (e.g. ENOSPC), so a truncated response never replaces a valid one. (Defect D-02)
 	auto write_result = write_file_durable(temp_path, content);
 	if (!write_result)
 	{
-		std::error_code ec;
 		std::filesystem::remove(temp_path, ec);
 		return { false, write_result.error() };
 	}
 
-	std::error_code ec;
 	std::filesystem::rename(temp_path, target_path, ec);
 	if (ec)
 	{
@@ -590,11 +621,13 @@ auto MailboxHandler::move_to_dead(const std::string& processing_file, const std:
 	reason_json["reason"] = reason;
 	reason_json["movedAt"] = current_time_ms();
 
-	std::ofstream reason_file(reason_path);
-	if (reason_file.is_open())
+	auto [write_ok, write_error] = atomic_write(reason_path, reason_json.dump(2, ' ', false, json::error_handler_t::replace));
+	if (!write_ok)
 	{
-		reason_file << reason_json.dump(2, ' ', false, json::error_handler_t::replace);
-		reason_file.close();
+		Logger::handle().write(
+			LogTypes::Error,
+			std::format("Failed to write the reason for {}: {}", dest_path, write_error.value_or("unknown"))
+		);
 	}
 
 	return { true, std::nullopt };
@@ -680,6 +713,13 @@ auto MailboxHandler::parse_request(const std::string& json_content, const std::s
 		if (!is_safe_path_component(request.client_id))
 		{
 			return { std::nullopt, "invalid clientId" };
+		}
+
+		// Refused here, before the command runs: its answer could not be delivered afterwards.
+		std::error_code ec;
+		if (std::filesystem::is_symlink(build_path(config_.responses_dir, request.client_id), ec))
+		{
+			return { std::nullopt, "response folder of clientId is a link" };
 		}
 
 		if (!req_json.contains("command") || !req_json["command"].is_string())
@@ -998,6 +1038,19 @@ auto MailboxHandler::handle_ack(const MailboxRequest& request) -> MailboxRespons
 	}
 }
 
+auto MailboxHandler::find_policy(const std::string& message_key) -> std::optional<QueuePolicy>
+{
+	// message_key is "msg:{queue}:{id}"
+	const auto first = message_key.find(':');
+	const auto last = message_key.rfind(':');
+	if (!queue_manager_ || first == last)
+	{
+		return std::nullopt;
+	}
+
+	return queue_manager_->get_policy(message_key.substr(first + 1, last - first - 1));
+}
+
 auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxResponse
 {
 	try
@@ -1018,24 +1071,13 @@ auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxRespon
 		bool requeue = payload.value("requeue", false);
 
 		// Pass the queue's retry limit so the backend caps requeue at it (poison-loop guard).
-		// message_key is "msg:{queue}:{id}"; -1 (no policy) leaves the legacy uncapped behavior. (D-06)
-		int32_t retry_limit = -1;
-		if (queue_manager_)
-		{
-			auto first = lease.message_key.find(':');
-			auto last = lease.message_key.rfind(':');
-			if (first != std::string::npos && last != std::string::npos && last > first)
-			{
-				auto queue = lease.message_key.substr(first + 1, last - first - 1);
-				auto policy = queue_manager_->get_policy(queue);
-				if (policy.has_value())
-				{
-					retry_limit = policy->retry.limit;
-				}
-			}
-		}
+		// -1 (no policy) leaves the legacy uncapped behavior. (D-06)
+		const auto policy = find_policy(lease.message_key);
+		const int32_t retry_limit = policy.has_value() ? policy->retry.limit : -1;
 
-		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit);
+		const bool dlq_enabled = !policy.has_value() || policy->dlq.enabled;
+
+		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit, dlq_enabled);
 		if (!ok)
 		{
 			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("nack failed"));
@@ -1206,7 +1248,8 @@ auto MailboxHandler::cleanup_stale_responses(void) -> void
 	std::error_code ec;
 	for (std::filesystem::directory_iterator entry(response_base, ec), end; entry != end; entry.increment(ec))
 	{
-		if (!entry->is_directory(ec))
+		// is_directory() follows links, and the files behind one are not responses.
+		if (entry->is_symlink(ec) || !entry->is_directory(ec))
 		{
 			continue;
 		}
@@ -1227,8 +1270,9 @@ auto MailboxHandler::cleanup_stale_responses(void) -> void
 				std::filesystem::file_time_type::clock::now() - last_write
 			).count();
 
-			// Remove responses older than 5 minutes
-			if (file_age_ms > 300000)
+			// Remove responses older than 5 minutes. The folder may have become a link since the scan read its type; a
+			// change after this check is not detected.
+			if (file_age_ms > 300000 && !std::filesystem::is_symlink(client_dir, file_ec))
 			{
 				std::filesystem::remove(file_path, file_ec);
 			}
@@ -1246,12 +1290,24 @@ auto MailboxHandler::cleanup_stale_dead(void) -> void
 	std::error_code ec;
 	for (std::filesystem::directory_iterator entry(dead_dir, ec), end; entry != end; entry.increment(ec))
 	{
+		std::error_code file_ec;
+		if (entry->is_symlink(ec) || entry->is_other(ec))
+		{
+			// last_write_time() follows links, but the target may be gone or have any age.
+			struct stat info;
+			if (::lstat(entry->path().c_str(), &info) == 0
+				&& current_time_ms() - static_cast<int64_t>(info.st_mtime) * 1000 > config_.dead_retention_ms)
+			{
+				std::filesystem::remove(entry->path(), file_ec);
+			}
+			continue;
+		}
+
 		if (!entry->is_regular_file(ec))
 		{
 			continue;
 		}
 
-		std::error_code file_ec;
 		auto last_write = std::filesystem::last_write_time(entry->path(), file_ec);
 		if (file_ec)
 		{
@@ -1368,7 +1424,14 @@ auto MailboxHandler::handle_reprocess_dlq(const MailboxRequest& request) -> Mail
 
 		std::string message_key = payload["messageKey"].get<std::string>();
 
-		auto [ok, error] = backend_->reprocess_dlq_message(message_key);
+		// Without a policy, a message is published without a TTL as well.
+		int32_t restart_ttl_sec = 0;
+		if (const auto policy = find_policy(message_key); policy.has_value())
+		{
+			restart_ttl_sec = policy->dlq.restart_ttl_on_reprocess ? policy->ttl_sec : -1;
+		}
+
+		auto [ok, error] = backend_->reprocess_dlq_message(message_key, restart_ttl_sec);
 
 		if (!ok)
 		{

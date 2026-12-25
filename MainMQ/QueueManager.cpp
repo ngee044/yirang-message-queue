@@ -74,7 +74,12 @@ auto QueueManager::stop(void) -> void
 		return;
 	}
 
-	running_.store(false);
+	{
+		// 잠금 없이 내리면 wait_next_sweep() 이 running_ 을 확인하고 잠들기 직전에 알림이 지나갈 수 있다.
+		std::lock_guard<std::mutex> lock(sweep_mutex_);
+		running_.store(false);
+	}
+
 	sweep_cv_.notify_all();
 	thread_pool_->stop(true);
 
@@ -224,7 +229,6 @@ auto QueueManager::recover_expired_leases(void) -> void
 			LogTypes::Error,
 			std::format("Failed to get expired inflight messages: {}", list_error.value())
 		);
-		return;
 	}
 
 	if (expired_list.empty())
@@ -234,27 +238,35 @@ auto QueueManager::recover_expired_leases(void) -> void
 
 	int32_t recovered_count = 0;
 	int32_t dlq_count = 0;
+	int32_t file_count = 0;
 	int32_t delayed_count = 0;
 
 	for (const auto& info : expired_list)
 	{
+		// Each message may wait for the disk, so a long list could hold up stop() for longer than docker stop waits.
+		// The rest stays in flight and is handled by the first sweep after the next start.
+		if (!running_.load())
+		{
+			break;
+		}
+
 		QueuePolicy policy = get_policy(info.queue).value_or(default_policy_);
 
 		// Apply retry or DLQ logic based on attempt count
 		auto [ok, result_msg] = apply_retry_or_dlq(info.message_key, info.attempt, policy);
 		if (ok)
 		{
-			if (result_msg.has_value() && result_msg.value().find("dlq") != std::string::npos)
+			if (info.attempt < policy.retry.limit)
 			{
-				dlq_count++;
+				delayed_count++;
 			}
-			else if (info.attempt >= policy.retry.limit)
+			else if (policy.dlq.enabled)
 			{
 				dlq_count++;
 			}
 			else
 			{
-				delayed_count++;
+				file_count++;
 			}
 		}
 		else
@@ -266,12 +278,12 @@ auto QueueManager::recover_expired_leases(void) -> void
 		}
 	}
 
-	if (recovered_count > 0 || dlq_count > 0 || delayed_count > 0)
+	if (recovered_count > 0 || dlq_count > 0 || file_count > 0 || delayed_count > 0)
 	{
 		Logger::handle().write(
 			LogTypes::Information,
-			std::format("Processed {} expired leases: {} recovered, {} to DLQ, {} delayed for retry",
-				expired_list.size(), recovered_count, dlq_count, delayed_count)
+			std::format("Processed {} expired leases: {} recovered, {} to DLQ, {} to files, {} delayed for retry",
+				recovered_count + dlq_count + file_count + delayed_count, recovered_count, dlq_count, file_count, delayed_count)
 		);
 	}
 }
@@ -286,7 +298,8 @@ auto QueueManager::process_delayed_messages(void) -> void
 			std::format("Failed to process delayed messages: {}", error.value())
 		);
 	}
-	else if (processed > 0)
+
+	if (processed > 0)
 	{
 		Logger::handle().write(
 			LogTypes::Information,
@@ -305,7 +318,8 @@ auto QueueManager::purge_expired_messages(void) -> void
 			std::format("Failed to purge expired messages: {}", error.value())
 		);
 	}
-	else if (purged > 0)
+
+	if (purged > 0)
 	{
 		Logger::handle().write(
 			LogTypes::Information,
@@ -346,7 +360,8 @@ auto QueueManager::purge_dlq_retentions(void) -> void
 				std::format("Failed to purge DLQ retention for queue {}: {}", queue_name, dlq_error.value())
 			);
 		}
-		else if (dlq_purged > 0)
+
+		if (dlq_purged > 0)
 		{
 			Logger::handle().write(
 				LogTypes::Information,
@@ -361,6 +376,8 @@ auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t at
 {
 	if (attempt >= policy.retry.limit)
 	{
+		const auto reason = std::format("retry limit exceeded (attempt {})", attempt);
+
 		// Move to DLQ
 		if (policy.dlq.enabled)
 		{
@@ -369,7 +386,6 @@ auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t at
 				std::format("Moving message {} to DLQ after {} attempts", message_key, attempt)
 			);
 
-			auto reason = std::format("retry limit exceeded (attempt {})", attempt);
 			auto [ok, error] = backend_->move_to_dlq(message_key, reason);
 			if (!ok)
 			{
@@ -384,12 +400,7 @@ auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t at
 		}
 		else
 		{
-			// DLQ disabled, message stays in current state
-			Logger::handle().write(
-				LogTypes::Information,
-				std::format("Message {} exceeded retry limit but DLQ is disabled", message_key)
-			);
-			return { true, "dlq disabled, message dropped" };
+			return backend_->move_to_file(message_key, reason);
 		}
 	}
 

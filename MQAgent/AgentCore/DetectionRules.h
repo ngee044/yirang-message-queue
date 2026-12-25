@@ -44,6 +44,8 @@ struct RuleState
 	int64_t timeouts = 0;
 	std::map<std::string, Streak> streaks;
 	std::map<std::pair<std::string, std::string>, int64_t> cooldown;
+	// What each queue held before a DLQ increase hidden by the cooldown. Not in Streak, which a missed reply resets.
+	std::map<std::string, QueueSample> suppressed_dlq;
 };
 
 auto find_meta_dir_collisions(const Json& daemon_config, const std::vector<std::string>& queue_names)

@@ -1,9 +1,11 @@
 #include "FileSystemAdapter.h"
 
+#include "FailedMessage.h"
 #include "File.h"
 
 #include "Generator.h"
 #include "Logger.h"
+#include "StoredMessage.h"
 
 #include <nlohmann/json.hpp>
 
@@ -35,6 +37,7 @@ auto FileSystemAdapter::open(const BackendConfig& config) -> std::tuple<bool, st
 	}
 
 	fs_config_ = config.filesystem;
+	failed_root_ = config.failed_root;
 
 	auto [ok, error] = ensure_directories();
 	if (!ok)
@@ -48,6 +51,8 @@ auto FileSystemAdapter::open(const BackendConfig& config) -> std::tuple<bool, st
 		LogTypes::Information,
 		std::format("FileSystemAdapter opened (root: {})", fs_config_.root)
 	);
+
+	requeue_messages_without_lease();
 
 	return { true, std::nullopt };
 }
@@ -75,7 +80,8 @@ auto FileSystemAdapter::ensure_directories(void) -> std::tuple<bool, std::option
 		std::error_code ec;
 		if (!std::filesystem::exists(dir, ec))
 		{
-			if (!std::filesystem::create_directories(dir, ec))
+			std::filesystem::create_directories(dir, ec);
+			if (ec)
 			{
 				return { false, std::format("failed to create directory {}: {}", dir, ec.message()) };
 			}
@@ -100,7 +106,8 @@ auto FileSystemAdapter::ensure_queue_directories(const std::string& queue) -> st
 		std::error_code ec;
 		if (!std::filesystem::exists(dir, ec))
 		{
-			if (!std::filesystem::create_directories(dir, ec))
+			std::filesystem::create_directories(dir, ec);
+			if (ec)
 			{
 				return { false, std::format("failed to create directory {}: {}", dir, ec.message()) };
 			}
@@ -131,6 +138,14 @@ auto FileSystemAdapter::build_meta_path(const std::string& filename) -> std::str
 		path /= filename;
 	}
 	return path.string();
+}
+
+auto FileSystemAdapter::build_lease_path(const std::string& message_key) -> std::string
+{
+	// Use URL-safe encoding for filename
+	std::string safe_key = message_key;
+	std::replace(safe_key.begin(), safe_key.end(), ':', '_');
+	return build_meta_path(std::format("leases/{}.json", safe_key));
 }
 
 auto FileSystemAdapter::enqueue(const MessageEnvelope& message) -> std::tuple<bool, std::optional<std::string>>
@@ -191,7 +206,12 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 	}
 
 	auto inbox_dir = build_queue_path(queue, fs_config_.inbox_dir);
-	auto files = list_json_files(inbox_dir);
+	auto [files, list_error] = list_json_files(inbox_dir);
+	if (list_error.has_value())
+	{
+		result.error = list_error;
+		return result;
+	}
 
 	if (files.empty())
 	{
@@ -276,7 +296,7 @@ auto FileSystemAdapter::lease_next(const std::string& queue, const std::string& 
 
 	auto& envelope = matched_envelope.value();
 
-	// Move to processing
+	// Move to processing before the lease is touched: of two daemons on one store, the move decides which gets the message.
 	std::filesystem::path src_path(matched_file_path);
 	auto filename = src_path.filename().string();
 	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
@@ -387,7 +407,7 @@ auto FileSystemAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::op
 	return { true, std::nullopt };
 }
 
-auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit)
+auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit, bool dlq_enabled)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -437,12 +457,17 @@ auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason,
 
 	auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, filename);
 
-	// Cap explicit requeue: a message that has reached the retry limit goes to DLQ instead of
+	// Cap explicit requeue: a message that has reached the retry limit goes to DLQ (to a file if the DLQ is off) instead of
 	// back to inbox, preventing an infinite nack-requeue loop on a poison message. (Defect D-06)
 	bool effective_requeue = requeue;
 	if (requeue && retry_limit >= 0 && meta.attempt >= retry_limit)
 	{
 		effective_requeue = false;
+	}
+
+	if (requeue && !effective_requeue && !dlq_enabled)
+	{
+		return move_message_to_file(lease.message_key, meta, reason);
 	}
 
 	if (effective_requeue)
@@ -575,6 +600,7 @@ auto FileSystemAdapter::load_policy(const std::string& queue) -> std::tuple<std:
 			policy.dlq.enabled = d.value("enabled", true);
 			policy.dlq.queue = d.value("queue", "");
 			policy.dlq.retention_days = d.value("retentionDays", 14);
+			policy.dlq.restart_ttl_on_reprocess = d.value("restartTtlOnReprocess", true);
 		}
 
 		policies_[queue] = policy;
@@ -607,7 +633,8 @@ auto FileSystemAdapter::save_policy(const std::string& queue, const QueuePolicy&
 	j["dlq"] = {
 		{ "enabled", policy.dlq.enabled },
 		{ "queue", policy.dlq.queue },
-		{ "retentionDays", policy.dlq.retention_days }
+		{ "retentionDays", policy.dlq.retention_days },
+		{ "restartTtlOnReprocess", policy.dlq.restart_ttl_on_reprocess }
 	};
 
 	auto policy_file = build_meta_path(std::format("policy_{}.json", queue));
@@ -625,10 +652,22 @@ auto FileSystemAdapter::metrics(const std::string& queue) -> std::tuple<QueueMet
 		return { m, "adapter not open" };
 	}
 
-	m.ready = list_json_files(build_queue_path(queue, fs_config_.inbox_dir)).size();
-	m.inflight = list_json_files(build_queue_path(queue, fs_config_.processing_dir)).size();
-	m.delayed = list_json_files(build_queue_path(queue, "delayed")).size();
-	m.dlq = list_json_files(build_queue_path(queue, fs_config_.dlq_dir)).size();
+	auto [ready_files, ready_error] = list_json_files(build_queue_path(queue, fs_config_.inbox_dir));
+	auto [inflight_files, inflight_error] = list_json_files(build_queue_path(queue, fs_config_.processing_dir));
+	auto [delayed_files, delayed_error] = list_json_files(build_queue_path(queue, "delayed"));
+	auto [dlq_files, dlq_error] = list_json_files(build_queue_path(queue, fs_config_.dlq_dir));
+	for (const auto& list_error : { ready_error, inflight_error, delayed_error, dlq_error })
+	{
+		if (list_error.has_value())
+		{
+			return { m, list_error };
+		}
+	}
+
+	m.ready = ready_files.size();
+	m.inflight = inflight_files.size();
+	m.delayed = delayed_files.size();
+	m.dlq = dlq_files.size();
 
 	return { m, std::nullopt };
 }
@@ -646,21 +685,11 @@ auto FileSystemAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std:
 	int32_t recovered = 0;
 
 	// Scan all lease meta files
-	auto meta_dir = build_meta_path("leases");
+	auto [lease_files, list_error] = list_json_files(build_meta_path("leases"));
 	std::error_code ec;
-	if (!std::filesystem::exists(meta_dir, ec))
+	for (const auto& lease_file : lease_files)
 	{
-		return { 0, std::nullopt };
-	}
-
-	for (std::filesystem::directory_iterator entry(meta_dir, ec), end; entry != end; entry.increment(ec))
-	{
-		if (!entry->is_regular_file(ec))
-		{
-			continue;
-		}
-
-		auto [content, read_error] = read_file(entry->path().string());
+		auto [content, read_error] = read_file(lease_file);
 		if (!content.has_value())
 		{
 			continue;
@@ -703,7 +732,7 @@ auto FileSystemAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std:
 				}
 
 				// Delete lease meta
-				std::filesystem::remove(entry->path(), ec);
+				std::filesystem::remove(lease_file, ec);
 			}
 		}
 		catch (...)
@@ -712,7 +741,7 @@ auto FileSystemAdapter::recover_expired_leases(void) -> std::tuple<int32_t, std:
 		}
 	}
 
-	return { recovered, std::nullopt };
+	return { recovered, list_error };
 }
 
 auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, std::optional<std::string>>
@@ -728,27 +757,22 @@ auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, st
 	int32_t processed = 0;
 
 	// Scan all queue directories for delayed messages
+	auto [queue_names, first_error] = list_queue_names();
 	std::error_code ec;
-	for (std::filesystem::directory_iterator entry(fs_config_.root, ec), end; entry != end; entry.increment(ec))
+	for (const auto& queue_name : queue_names)
 	{
-		if (!entry->is_directory(ec))
-		{
-			continue;
-		}
-
-		auto queue_name = entry->path().filename().string();
-		if (queue_name == fs_config_.meta_dir)
-		{
-			continue;
-		}
-
 		auto delayed_dir = build_queue_path(queue_name, "delayed");
 		if (!std::filesystem::exists(delayed_dir, ec))
 		{
 			continue;
 		}
 
-		auto files = list_json_files(delayed_dir);
+		auto [files, list_error] = list_json_files(delayed_dir);
+		if (list_error.has_value() && !first_error.has_value())
+		{
+			first_error = list_error;
+		}
+
 		for (const auto& file_path : files)
 		{
 			auto [content, read_error] = read_file(file_path);
@@ -790,7 +814,7 @@ auto FileSystemAdapter::process_delayed_messages(void) -> std::tuple<int32_t, st
 		}
 	}
 
-	return { processed, std::nullopt };
+	return { processed, first_error };
 }
 
 auto FileSystemAdapter::get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>>
@@ -805,22 +829,10 @@ auto FileSystemAdapter::get_expired_inflight_messages(void) -> std::tuple<std::v
 	}
 
 	auto now = current_time_ms();
-	auto meta_dir = build_meta_path("leases");
-
-	std::error_code ec;
-	if (!std::filesystem::exists(meta_dir, ec))
+	auto [lease_files, list_error] = list_json_files(build_meta_path("leases"));
+	for (const auto& lease_file : lease_files)
 	{
-		return { expired, std::nullopt };
-	}
-
-	for (std::filesystem::directory_iterator entry(meta_dir, ec), end; entry != end; entry.increment(ec))
-	{
-		if (!entry->is_regular_file(ec))
-		{
-			continue;
-		}
-
-		auto [content, read_error] = read_file(entry->path().string());
+		auto [content, read_error] = read_file(lease_file);
 		if (!content.has_value())
 		{
 			continue;
@@ -846,7 +858,7 @@ auto FileSystemAdapter::get_expired_inflight_messages(void) -> std::tuple<std::v
 		}
 	}
 
-	return { expired, std::nullopt };
+	return { expired, list_error };
 }
 
 auto FileSystemAdapter::delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>>
@@ -877,6 +889,10 @@ auto FileSystemAdapter::delay_message(const std::string& message_key, int64_t de
 	auto filename = std::format("{}.json", message_id);
 
 	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
+	if (is_message_file_missing(processing_path))
+	{
+		return remove_stale_lease(message_key);
+	}
 
 	if (delay_ms <= 0)
 	{
@@ -944,8 +960,96 @@ auto FileSystemAdapter::move_to_dlq(const std::string& message_key, const std::s
 		return { false, meta_error };
 	}
 
-	auto& meta = meta_opt.value();
+	return move_message_to_dlq(message_key, meta_opt->queue, reason);
+}
 
+auto FileSystemAdapter::move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+
+	if (!is_open_)
+	{
+		return { false, "adapter not open" };
+	}
+
+	auto [meta, meta_error] = read_lease_meta(message_key);
+	if (!meta.has_value())
+	{
+		return { false, meta_error };
+	}
+
+	// A new lease can have been issued since the list of expired ones was made.
+	if (current_time_ms() < meta->lease_until_ms)
+	{
+		return { false, "message has no expired lease" };
+	}
+
+	return move_message_to_file(message_key, *meta, reason);
+}
+
+auto FileSystemAdapter::move_message_to_file(const std::string& message_key, const LeaseMeta& meta, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	const auto message_id = message_key.substr(message_key.rfind(':') + 1);
+	const auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, std::format("{}.json", message_id));
+	if (is_message_file_missing(processing_path))
+	{
+		return remove_stale_lease(message_key);
+	}
+
+	auto [content, read_error] = read_message_file(processing_path);
+	if (read_error.has_value() && !read_error->damaged)
+	{
+		return { false, read_error->message };
+	}
+
+	std::optional<MessageEnvelope> message;
+	std::optional<std::string> damage;
+	if (content.has_value())
+	{
+		std::tie(message, damage) = deserialize_envelope(*content, processing_path);
+	}
+	else
+	{
+		damage = read_error->message;
+	}
+
+	if (!message.has_value())
+	{
+		const auto dlq_reason = std::format("damaged message: {}", damage.value_or("unknown"));
+		auto [moved, move_error] = move_message_to_dlq(message_key, meta.queue, dlq_reason);
+		if (moved)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("Moved message {} to the DLQ: {}", message_key, dlq_reason));
+		}
+		return { moved, move_error };
+	}
+
+	message->key = message_key;
+	message->message_id = message_id;
+	message->queue = meta.queue;
+	message->attempt = meta.attempt;
+
+	auto [saved, save_error] = save_failed_message(failed_root_, *message, reason);
+	if (!saved)
+	{
+		return { false, save_error };
+	}
+
+	auto [deleted, delete_error] = delete_file(processing_path);
+	if (!deleted)
+	{
+		return { false, delete_error };
+	}
+
+	delete_lease_meta(message_key);
+
+	return { true, std::nullopt };
+}
+
+auto FileSystemAdapter::move_message_to_dlq(const std::string& message_key, const std::string& queue, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
 	auto parts = message_key.rfind(':');
 	if (parts == std::string::npos)
 	{
@@ -954,11 +1058,15 @@ auto FileSystemAdapter::move_to_dlq(const std::string& message_key, const std::s
 	auto message_id = message_key.substr(parts + 1);
 	auto filename = std::format("{}.json", message_id);
 
-	auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, filename);
-	auto dlq_path = build_queue_path(meta.queue, fs_config_.dlq_dir, filename);
+	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
+	auto dlq_path = build_queue_path(queue, fs_config_.dlq_dir, filename);
+	if (is_message_file_missing(processing_path))
+	{
+		return remove_stale_lease(message_key);
+	}
 
 	// Update message with DLQ info
-	auto [content, read_error] = read_file(processing_path);
+	auto [content, read_error] = read_message_file(processing_path);
 	if (content.has_value())
 	{
 		try
@@ -1063,19 +1171,28 @@ auto FileSystemAdapter::delete_file(const std::string& file_path)
 	return { true, std::nullopt };
 }
 
-auto FileSystemAdapter::list_json_files(const std::string& dir_path) -> std::vector<std::string>
+auto FileSystemAdapter::is_missing(const std::string& file_path) -> bool
+{
+	// Any other result, such as a permission or I/O error, does not tell whether the file exists.
+	std::error_code ec;
+	return std::filesystem::symlink_status(file_path, ec).type() == std::filesystem::file_type::not_found;
+}
+
+auto FileSystemAdapter::list_json_files(const std::string& dir_path)
+	-> std::tuple<std::vector<std::string>, std::optional<std::string>>
 {
 	std::vector<std::string> files;
 
 	std::error_code ec;
-	if (!std::filesystem::exists(dir_path, ec))
+	if (!std::filesystem::exists(dir_path, ec) && !ec)
 	{
-		return files;
+		return { files, std::nullopt };
 	}
 
+	std::error_code status_ec;
 	for (std::filesystem::directory_iterator entry(dir_path, ec), end; entry != end; entry.increment(ec))
 	{
-		if (entry->is_regular_file(ec))
+		if (entry->is_regular_file(status_ec))
 		{
 			auto path = entry->path();
 			if (path.extension() == ".json")
@@ -1085,10 +1202,126 @@ auto FileSystemAdapter::list_json_files(const std::string& dir_path) -> std::vec
 		}
 	}
 
+	if (ec)
+	{
+		return { files, std::format("cannot list {}: {}", dir_path, ec.message()) };
+	}
+
 	// Sort by filename (oldest first)
 	std::sort(files.begin(), files.end());
 
-	return files;
+	return { files, std::nullopt };
+}
+
+auto FileSystemAdapter::list_queue_names(void) -> std::tuple<std::vector<std::string>, std::optional<std::string>>
+{
+	std::vector<std::string> names;
+
+	std::error_code ec;
+	if (!std::filesystem::exists(fs_config_.root, ec) && !ec)
+	{
+		return { names, std::nullopt };
+	}
+
+	std::error_code status_ec;
+	for (std::filesystem::directory_iterator entry(fs_config_.root, ec), end; entry != end; entry.increment(ec))
+	{
+		auto name = entry->path().filename().string();
+		if (entry->is_directory(status_ec) && name != fs_config_.meta_dir)
+		{
+			names.push_back(name);
+		}
+	}
+
+	if (ec)
+	{
+		return { names, std::format("cannot list {}: {}", fs_config_.root, ec.message()) };
+	}
+
+	return { names, std::nullopt };
+}
+
+auto FileSystemAdapter::requeue_messages_without_lease(void) -> void
+{
+	// If the leases cannot be listed, the messages that consumers still hold would look like they have none.
+	auto [lease_files, lease_error] = list_json_files(build_meta_path("leases"));
+	if (lease_error.has_value())
+	{
+		Logger::handle().write(
+			LogTypes::Error,
+			std::format("Skipped requeueing messages without a lease: {}", lease_error.value())
+		);
+		return;
+	}
+
+	auto [queue_names, root_error] = list_queue_names();
+	if (root_error.has_value())
+	{
+		Logger::handle().write(
+			LogTypes::Error,
+			std::format("Failed to look for messages without a lease: {}", root_error.value())
+		);
+	}
+
+	for (const auto& queue_name : queue_names)
+	{
+		// The daemon may not be allowed to enter a folder that is not a queue, such as lost+found.
+		auto processing_dir = build_queue_path(queue_name, fs_config_.processing_dir);
+		std::error_code ec;
+		if (!std::filesystem::exists(processing_dir, ec))
+		{
+			continue;
+		}
+
+		int32_t requeued = 0;
+		auto [files, first_error] = list_json_files(processing_dir);
+		for (const auto& file_path : files)
+		{
+			// The lease is named after the key in the envelope. lease_next() cannot deliver a message without a valid one.
+			auto [content, read_error] = read_file(file_path);
+			auto [envelope, parse_error] = deserialize_envelope(content.value_or(""), file_path);
+			if (!envelope.has_value())
+			{
+				if (!first_error.has_value())
+				{
+					first_error = read_error.value_or(std::format("{}: {}", file_path, parse_error.value_or("unknown")));
+				}
+				continue;
+			}
+
+			if (!is_missing(build_lease_path(envelope->key)))
+			{
+				continue;
+			}
+
+			auto filename = std::filesystem::path(file_path).filename().string();
+			auto [moved, move_error] = move_file(file_path, build_queue_path(queue_name, fs_config_.inbox_dir, filename));
+			if (moved)
+			{
+				requeued++;
+			}
+			else if (!first_error.has_value())
+			{
+				first_error = move_error;
+			}
+		}
+
+		if (first_error.has_value())
+		{
+			Logger::handle().write(
+				LogTypes::Error,
+				std::format("Failed to look for messages without a lease in queue {}: {}", queue_name, first_error.value())
+			);
+		}
+
+		if (requeued > 0)
+		{
+			Logger::handle().write(
+				LogTypes::Information,
+				std::format("Requeued {} messages without a lease in queue {}", requeued, queue_name)
+			);
+		}
+	}
 }
 
 auto FileSystemAdapter::serialize_envelope(const MessageEnvelope& envelope) -> std::string
@@ -1132,7 +1365,8 @@ auto FileSystemAdapter::deserialize_envelope(const std::string& json_content, co
 	}
 	catch (const json::exception& e)
 	{
-		return { std::nullopt, std::format("envelope parse error: {}", e.what()) };
+		// The text of the exception quotes the stored message.
+		return { std::nullopt, std::format("envelope parse error: json error {}", e.id) };
 	}
 }
 
@@ -1146,10 +1380,7 @@ auto FileSystemAdapter::write_lease_meta(const std::string& message_key, const L
 		std::filesystem::create_directories(leases_dir, ec);
 	}
 
-	// Use URL-safe encoding for filename
-	std::string safe_key = message_key;
-	std::replace(safe_key.begin(), safe_key.end(), ':', '_');
-	auto meta_file = build_meta_path(std::format("leases/{}.json", safe_key));
+	auto meta_file = build_lease_path(message_key);
 
 	json j;
 	j["messageKey"] = message_key;
@@ -1165,9 +1396,7 @@ auto FileSystemAdapter::write_lease_meta(const std::string& message_key, const L
 auto FileSystemAdapter::read_lease_meta(const std::string& message_key)
 	-> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>
 {
-	std::string safe_key = message_key;
-	std::replace(safe_key.begin(), safe_key.end(), ':', '_');
-	auto meta_file = build_meta_path(std::format("leases/{}.json", safe_key));
+	auto meta_file = build_lease_path(message_key);
 
 	auto [content, read_error] = read_file(meta_file);
 	if (!content.has_value())
@@ -1197,11 +1426,27 @@ auto FileSystemAdapter::read_lease_meta(const std::string& message_key)
 auto FileSystemAdapter::delete_lease_meta(const std::string& message_key)
 	-> std::tuple<bool, std::optional<std::string>>
 {
-	std::string safe_key = message_key;
-	std::replace(safe_key.begin(), safe_key.end(), ':', '_');
-	auto meta_file = build_meta_path(std::format("leases/{}.json", safe_key));
+	auto meta_file = build_lease_path(message_key);
 
 	return delete_file(meta_file);
+}
+
+auto FileSystemAdapter::remove_stale_lease(const std::string& message_key)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	// The daemon stopped after it had moved the message out of processing and before it deleted the lease.
+	auto [deleted, delete_error] = delete_lease_meta(message_key);
+	if (!deleted)
+	{
+		return { false, delete_error };
+	}
+
+	Logger::handle().write(
+		LogTypes::Information,
+		std::format("Removed the stale lease of message {}, which is no longer in processing", message_key)
+	);
+
+	return { true, std::nullopt };
 }
 
 auto FileSystemAdapter::write_delayed_meta(const std::string& message_key, const DelayedMeta& meta)
@@ -1280,7 +1525,11 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 	}
 
 	auto dlq_dir = build_queue_path(queue, fs_config_.dlq_dir);
-	auto files = list_json_files(dlq_dir);
+	auto [files, list_error] = list_json_files(dlq_dir);
+	if (list_error.has_value())
+	{
+		return { dlq_list, list_error };
+	}
 
 	int32_t count = 0;
 	for (const auto& file_path : files)
@@ -1319,7 +1568,7 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 	return { dlq_list, std::nullopt };
 }
 
-auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
+auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -1356,10 +1605,22 @@ auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
 	try
 	{
 		json envelope = json::parse(content.value());
+		const auto now = current_time_ms();
+		if (restart_ttl_sec >= 0)
+		{
+			envelope["expiredAt"] = restart_ttl_sec > 0 ? now + static_cast<int64_t>(restart_ttl_sec) * 1000 : 0;
+		}
+
+		const auto expired_at = envelope.value("expiredAt", static_cast<int64_t>(0));
+		if (expired_at > 0 && expired_at <= now)
+		{
+			return { false, "DLQ message has expired" };
+		}
+
 		envelope.erase("dlqReason");
 		envelope.erase("dlqAt");
 		envelope["attempt"] = 0;
-		envelope["availableAt"] = current_time_ms();
+		envelope["availableAt"] = now;
 
 		// Write updated content
 		auto [write_ok, write_error] = atomic_write(dlq_path, envelope.dump(2));
@@ -1370,7 +1631,7 @@ auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
 	}
 	catch (const json::exception& e)
 	{
-		return { false, std::format("failed to parse DLQ message: {}", e.what()) };
+		return { false, std::format("failed to parse DLQ message: json error {}", e.id) };
 	}
 
 	// Move from DLQ to inbox
@@ -1396,23 +1657,25 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 	int32_t purged = 0;
 
 	// Scan all queue directories for inbox (ready) and delayed messages
+	auto [queue_names, first_error] = list_queue_names();
 	std::error_code ec;
-	for (std::filesystem::directory_iterator entry(fs_config_.root, ec), end; entry != end; entry.increment(ec))
+	for (const auto& queue_name : queue_names)
 	{
-		if (!entry->is_directory(ec))
-		{
-			continue;
-		}
-
-		auto queue_name = entry->path().filename().string();
-		if (queue_name == fs_config_.meta_dir)
-		{
-			continue;
-		}
-
 		// Check inbox (ready messages)
 		auto inbox_dir = build_queue_path(queue_name, fs_config_.inbox_dir);
-		auto inbox_files = list_json_files(inbox_dir);
+
+		// The daemon may not be allowed to enter a folder that is not a queue, such as lost+found.
+		if (!std::filesystem::exists(inbox_dir, ec) && ec)
+		{
+			continue;
+		}
+
+		auto [inbox_files, inbox_error] = list_json_files(inbox_dir);
+		if (inbox_error.has_value() && !first_error.has_value())
+		{
+			first_error = inbox_error;
+		}
+
 		for (const auto& file_path : inbox_files)
 		{
 			auto [content, read_error] = read_file(file_path);
@@ -1442,7 +1705,12 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 
 		// Check delayed messages
 		auto delayed_dir = build_queue_path(queue_name, "delayed");
-		auto delayed_files = list_json_files(delayed_dir);
+		auto [delayed_files, delayed_error] = list_json_files(delayed_dir);
+		if (delayed_error.has_value() && !first_error.has_value())
+		{
+			first_error = delayed_error;
+		}
+
 		for (const auto& file_path : delayed_files)
 		{
 			auto [content, read_error] = read_file(file_path);
@@ -1478,7 +1746,7 @@ auto FileSystemAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std:
 		}
 	}
 
-	return { purged, std::nullopt };
+	return { purged, first_error };
 }
 
 auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>>
@@ -1492,21 +1760,11 @@ auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t old
 
 	auto dlq_dir = build_queue_path(queue, fs_config_.dlq_dir);
 
-	std::error_code ec;
-	if (!std::filesystem::exists(dlq_dir, ec))
-	{
-		return { 0, std::nullopt };
-	}
-
 	int32_t purged = 0;
-	for (std::filesystem::directory_iterator entry(dlq_dir, ec), end; entry != end; entry.increment(ec))
+	auto [files, list_error] = list_json_files(dlq_dir);
+	for (const auto& file_path : files)
 	{
-		if (!entry->is_regular_file(ec) || entry->path().extension() != ".json")
-		{
-			continue;
-		}
-
-		auto [content, read_error] = read_file(entry->path().string());
+		auto [content, read_error] = read_file(file_path);
 		if (!content.has_value())
 		{
 			continue;
@@ -1527,7 +1785,7 @@ auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t old
 		if (dlq_at > 0 && dlq_at <= older_than_ms)
 		{
 			std::error_code rm_ec;
-			std::filesystem::remove(entry->path(), rm_ec);
+			std::filesystem::remove(file_path, rm_ec);
 			if (!rm_ec)
 			{
 				purged++;
@@ -1535,5 +1793,5 @@ auto FileSystemAdapter::purge_dlq_messages(const std::string& queue, int64_t old
 		}
 	}
 
-	return { purged, std::nullopt };
+	return { purged, list_error };
 }

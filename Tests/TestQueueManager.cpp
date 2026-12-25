@@ -2,6 +2,8 @@
 #include "QueueManager.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -56,10 +58,30 @@ public:
 		return move_to_dlq_calls_;
 	}
 
+	auto get_move_to_file_calls(void) -> std::vector<MoveToDlqRecord>
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return move_to_file_calls_;
+	}
+
 	auto set_expired_inflight_messages(const std::vector<ExpiredLeaseInfo>& messages) -> void
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		expired_inflight_messages_ = messages;
+	}
+
+	auto set_expired_list_error(const std::string& error) -> void
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		expired_list_error_ = error;
+	}
+
+	// Result of process_delayed_messages(), purge_expired_messages() and purge_dlq_messages()
+	auto set_sweep_result(int32_t count, const std::string& error) -> void
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		sweep_count_ = count;
+		sweep_error_ = error;
 	}
 
 	auto clear_expired_inflight_messages(void) -> void
@@ -74,6 +96,7 @@ public:
 		save_policy_calls_.clear();
 		delay_message_calls_.clear();
 		move_to_dlq_calls_.clear();
+		move_to_file_calls_.clear();
 	}
 
 	// -- BackendAdapter interface ---------------------------------------------
@@ -101,7 +124,7 @@ public:
 		return { true, std::nullopt };
 	}
 
-	auto nack(const LeaseToken& /*lease*/, const std::string& /*reason*/, const bool& /*requeue*/, int32_t /*retry_limit*/ = -1)
+	auto nack(const LeaseToken& /*lease*/, const std::string& /*reason*/, const bool& /*requeue*/, int32_t /*retry_limit*/ = -1, bool /*dlq_enabled*/ = true)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		return { true, std::nullopt };
@@ -144,21 +167,26 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		process_delayed_call_count_++;
-		return { 0, std::nullopt };
+		started_sweeps_++;
+		return { sweep_count_, sweep_error_ };
 	}
 
 	auto get_expired_inflight_messages(void)
 		-> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		return { expired_inflight_messages_, std::nullopt };
+		started_sweeps_++;
+		return { expired_inflight_messages_, expired_list_error_ };
 	}
 
 	auto delay_message(const std::string& message_key, int64_t delay_ms)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
-		std::lock_guard<std::mutex> lock(mutex_);
-		delay_message_calls_.push_back({ message_key, delay_ms });
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			delay_message_calls_.push_back({ message_key, delay_ms });
+		}
+		std::this_thread::sleep_for(delay_message_duration);
 		return { true, std::nullopt };
 	}
 
@@ -170,13 +198,24 @@ public:
 		return { true, std::nullopt };
 	}
 
+	auto move_to_file(const std::string& message_key, const std::string& reason)
+		-> std::tuple<bool, std::optional<std::string>> override
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		move_to_file_calls_.push_back({ message_key, reason });
+		return { move_to_file_should_succeed, move_to_file_should_succeed ? std::nullopt : std::optional<std::string>("disk full") };
+	}
+
+	bool move_to_file_should_succeed = true;
+	std::chrono::milliseconds delay_message_duration{ 0 };
+
 	auto list_dlq_messages(const std::string& /*queue*/, int32_t /*limit*/)
 		-> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override
 	{
 		return { std::vector<DlqMessageInfo>{}, std::nullopt };
 	}
 
-	auto reprocess_dlq_message(const std::string& /*message_key*/)
+	auto reprocess_dlq_message(const std::string& /*message_key*/, int32_t /*restart_ttl_sec*/ = -1)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		return { true, std::nullopt };
@@ -187,7 +226,16 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		purge_expired_call_count_++;
-		return { 0, std::nullopt };
+		started_sweeps_++;
+		return { sweep_count_, sweep_error_ };
+	}
+
+	auto purge_dlq_messages(const std::string& /*queue*/, int64_t /*older_than_ms*/)
+		-> std::tuple<int32_t, std::optional<std::string>> override
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		purge_dlq_call_count_++;
+		return { sweep_count_, sweep_error_ };
 	}
 
 	auto get_process_delayed_call_count(void) -> int32_t
@@ -202,14 +250,28 @@ public:
 		return purge_expired_call_count_;
 	}
 
+	auto get_purge_dlq_call_count(void) -> int32_t
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return purge_dlq_call_count_;
+	}
+
+	auto get_started_sweeps(void) const -> int32_t { return started_sweeps_.load(); }
+
 private:
 	mutable std::mutex mutex_;
 	std::vector<SavePolicyRecord> save_policy_calls_;
 	std::vector<DelayMessageRecord> delay_message_calls_;
 	std::vector<MoveToDlqRecord> move_to_dlq_calls_;
+	std::vector<MoveToDlqRecord> move_to_file_calls_;
 	std::vector<ExpiredLeaseInfo> expired_inflight_messages_;
 	int32_t process_delayed_call_count_ = 0;
 	int32_t purge_expired_call_count_ = 0;
+	int32_t purge_dlq_call_count_ = 0;
+	std::atomic<int32_t> started_sweeps_{ 0 };
+	int32_t sweep_count_ = 0;
+	std::optional<std::string> sweep_error_;
+	std::optional<std::string> expired_list_error_;
 };
 
 // ---------------------------------------------------------------------------
@@ -272,6 +334,41 @@ protected:
 	auto wait_for_sweep(int cycles = 3) -> void
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(config_.lease_sweep_interval_ms * cycles));
+	}
+
+	auto wait_until(const std::function<bool(void)>& reached) -> bool
+	{
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (!reached() && std::chrono::steady_clock::now() < deadline)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return reached();
+	}
+
+	// Returns what was logged meanwhile. The logger is not running, so the records wait until it is started here.
+	auto records_of(const std::function<void(void)>& action) -> std::string
+	{
+		TempDir log_root("queue_manager_test_");
+		std::string records;
+		auto& log = Utilities::Logger::handle();
+		log.log_root(log_root.path());
+		log.database_mode(true);
+		log.set_notification_for_database(
+			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
+			{
+				for (const auto& message : messages)
+				{
+					records += message + "\n";
+				}
+				return true;
+			});
+		action();
+		log.start("records");
+		log.stop();
+		log.set_notification_for_database(nullptr);
+		log.database_mode(false);
+		return records;
 	}
 
 	std::shared_ptr<MockBackendAdapter> mock_backend_;
@@ -707,7 +804,7 @@ TEST_F(QueueManagerTest, DlqDisabled)
 	auto policy = make_policy(30, 2, "fixed", 1, 60, false, "");
 	queue_manager_->register_queue("test-queue", policy);
 
-	// attempt=5 >= limit=2, but DLQ disabled → message dropped (no move_to_dlq call)
+	// attempt=5 >= limit=2, but DLQ disabled → message saved as a file (no move_to_dlq call)
 	std::vector<ExpiredLeaseInfo> expired;
 	expired.push_back({ "msg-nodlq", "test-queue", 5 });
 	mock_backend_->set_expired_inflight_messages(expired);
@@ -718,6 +815,11 @@ TEST_F(QueueManagerTest, DlqDisabled)
 	wait_for_sweep();
 
 	queue_manager_->stop();
+
+	const auto file_calls = mock_backend_->get_move_to_file_calls();
+	ASSERT_FALSE(file_calls.empty());
+	EXPECT_EQ(file_calls.front().message_key, "msg-nodlq");
+	EXPECT_EQ(file_calls.front().reason, "retry limit exceeded (attempt 5)");
 
 	// Should NOT call move_to_dlq
 	auto dlq_calls = mock_backend_->get_move_to_dlq_calls();
@@ -744,6 +846,32 @@ TEST_F(QueueManagerTest, DlqDisabled)
 		}
 	}
 	EXPECT_FALSE(found_delay) << "Should NOT delay msg-nodlq when retry limit exceeded and DLQ disabled";
+}
+
+// TC-QM-14
+TEST_F(QueueManagerTest, SummaryCountsSavedFilesApart)
+{
+	// The key of a message must not be taken for the place where it went.
+	mock_backend_->set_expired_inflight_messages({ { "msg:dlq:1", "dlq", 2 }, { "msg:no-dlq:1", "no-dlq", 2 },
+		{ "msg:no-dlq:2", "no-dlq", 3 }, { "msg:no-dlq:3", "no-dlq", 1 } });
+
+	const auto records = records_of([&]()
+	{
+		for (const auto saved : { true, false })
+		{
+			mock_backend_->clear_all_records();
+			mock_backend_->move_to_file_should_succeed = saved;
+			queue_manager_ = create_manager();
+			queue_manager_->register_queue("dlq", make_policy(30, 2, "fixed", 1, 60, true));
+			queue_manager_->register_queue("no-dlq", make_policy(30, 2, "fixed", 1, 60, false));
+			ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+			EXPECT_TRUE(wait_until([&]() { return !mock_backend_->get_delay_message_calls().empty(); }));
+			queue_manager_->stop();
+		}
+	});
+	EXPECT_NE(records.find("0 recovered, 1 to DLQ, 2 to files, 1 delayed for retry"), std::string::npos) << records;
+	EXPECT_NE(records.find("0 recovered, 1 to DLQ, 0 to files, 1 delayed for retry"), std::string::npos) << records;
+	EXPECT_NE(records.find("Failed to process expired message msg:no-dlq:2: disk full"), std::string::npos) << records;
 }
 
 // ---------------------------------------------------------------------------
@@ -864,4 +992,106 @@ TEST_F(QueueManagerTest, TTLSweepWorkerCallsPurge)
 
 	// Verify purge_expired_messages was called at least once
 	EXPECT_GE(mock_backend_->get_purge_expired_call_count(), 1);
+}
+
+// A backend that could read only a part of its store returns what it did together with the error.
+TEST_F(QueueManagerTest, SweepResultsAndErrorsAreBothLogged)
+{
+	mock_backend_->set_sweep_result(3, "cannot list store");
+	const auto records = records_of([this]()
+		{
+			queue_manager_ = create_manager();
+			queue_manager_->register_queue("telemetry", make_policy());
+			ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+			EXPECT_TRUE(wait_until([this]()
+				{
+					return mock_backend_->get_process_delayed_call_count() > 0 && mock_backend_->get_purge_dlq_call_count() > 0;
+				}));
+			// Joins the workers, so everything the sweeps log is there afterwards.
+			queue_manager_->stop();
+		});
+
+	for (const std::string expected : {
+		"Processed 3 delayed messages",
+		"Failed to process delayed messages: cannot list store",
+		"Purged 3 expired messages (TTL)",
+		"Failed to purge expired messages: cannot list store",
+		"Purged 3 DLQ messages past retention (7 days) for queue telemetry",
+		"Failed to purge DLQ retention for queue telemetry: cannot list store" })
+	{
+		EXPECT_NE(records.find(expected), std::string::npos) << expected;
+	}
+}
+
+TEST_F(QueueManagerTest, ExpiredMessagesAreHandledDespiteListError)
+{
+	mock_backend_->set_expired_inflight_messages({ { "msg-listed", "telemetry", 1 } });
+	mock_backend_->set_expired_list_error("cannot list leases");
+	const auto records = records_of([this]()
+		{
+			queue_manager_ = create_manager();
+			ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+			EXPECT_TRUE(wait_until([this]() { return !mock_backend_->get_delay_message_calls().empty(); }));
+			queue_manager_->stop();
+		});
+
+	EXPECT_NE(records.find("Failed to get expired inflight messages: cannot list leases"), std::string::npos) << records;
+	EXPECT_NE(records.find("Retrying message msg-listed"), std::string::npos) << records;
+}
+
+// A sweep checks the stop flag and then waits. A wake-up that falls in between is lost, and stop() takes a whole
+// interval. The gap is short, so stop() is called a little later each round after the last sweep has started.
+TEST_F(QueueManagerTest, StopDoesNotWaitForTheNextSweep)
+{
+	config_.lease_sweep_interval_ms = 20000;
+	config_.retry_sweep_interval_ms = 20000;
+	config_.ttl_sweep_interval_ms = 20000;
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	for (int round = 0; round < 1000 && std::chrono::steady_clock::now() < deadline; ++round)
+	{
+		mock_backend_ = std::make_shared<MockBackendAdapter>();
+		queue_manager_ = create_manager();
+		ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+		const auto started_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+		while (mock_backend_->get_started_sweeps() < 3)
+		{
+			ASSERT_LT(std::chrono::steady_clock::now(), started_by) << "round " << round;
+			std::this_thread::yield();
+		}
+
+		const auto stop_at = std::chrono::steady_clock::now() + std::chrono::nanoseconds(round);
+		while (std::chrono::steady_clock::now() < stop_at)
+		{
+		}
+		const auto begin = std::chrono::steady_clock::now();
+		queue_manager_->stop();
+		ASSERT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(10)) << "round " << round;
+	}
+}
+
+// TC-QM-15: the whole list takes ten seconds here, which is all that docker stop waits for.
+TEST_F(QueueManagerTest, StopDoesNotWaitForAllExpiredLeases)
+{
+	constexpr size_t total = 500;
+	std::vector<ExpiredLeaseInfo> expired;
+	for (size_t index = 0; index < total; ++index)
+	{
+		expired.push_back({ std::format("msg:q:{}", index), "q", 1 });
+	}
+	mock_backend_->set_expired_inflight_messages(expired);
+	mock_backend_->delay_message_duration = std::chrono::milliseconds(20);
+
+	const auto records = records_of([&]()
+	{
+		queue_manager_ = create_manager();
+		ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+		EXPECT_TRUE(wait_until([&]() { return mock_backend_->get_delay_message_calls().size() >= 3; }));
+		queue_manager_->stop();
+	});
+
+	const auto handled = mock_backend_->get_delay_message_calls().size();
+	EXPECT_LT(handled, total);
+	EXPECT_NE(records.find(std::format("Processed {} expired leases: 0 recovered, 0 to DLQ, 0 to files, {} delayed", handled, handled)), std::string::npos)
+		<< records.substr(0, 2000);
 }

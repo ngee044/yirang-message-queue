@@ -6,11 +6,19 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <csignal>
+#include <ctime>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
+
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -41,12 +49,20 @@ public:
 		LeaseToken lease;
 		std::string reason;
 		bool requeue = false;
+		int32_t retry_limit = 0;
+		bool dlq_enabled = false;
 	};
 
 	struct ExtendLeaseRecord
 	{
 		LeaseToken lease;
 		int32_t visibility_timeout_sec = 0;
+	};
+
+	struct ReprocessRecord
+	{
+		std::string message_key;
+		int32_t restart_ttl_sec = 0;
 	};
 
 	// Configurable return for lease_next
@@ -100,7 +116,7 @@ public:
 		return extend_calls_;
 	}
 
-	auto get_reprocess_calls(void) -> std::vector<std::string>
+	auto get_reprocess_calls(void) -> std::vector<ReprocessRecord>
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		return reprocess_calls_;
@@ -150,11 +166,11 @@ public:
 		return { false, "mock ack failure" };
 	}
 
-	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t /*retry_limit*/ = -1)
+	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1, bool dlq_enabled = true)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		nack_calls_.push_back({ lease, reason, requeue });
+		nack_calls_.push_back({ lease, reason, requeue, retry_limit, dlq_enabled });
 		if (nack_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -228,11 +244,11 @@ public:
 		return { configured_dlq_messages, std::nullopt };
 	}
 
-	auto reprocess_dlq_message(const std::string& message_key)
+	auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		reprocess_calls_.push_back(message_key);
+		reprocess_calls_.push_back({ message_key, restart_ttl_sec });
 		if (reprocess_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -252,7 +268,7 @@ private:
 	std::vector<AckRecord> ack_calls_;
 	std::vector<NackRecord> nack_calls_;
 	std::vector<ExtendLeaseRecord> extend_calls_;
-	std::vector<std::string> reprocess_calls_;
+	std::vector<ReprocessRecord> reprocess_calls_;
 };
 
 // ---------------------------------------------------------------------------
@@ -411,6 +427,18 @@ TEST_F(MailboxHandlerTest, StartCreatesDirectories)
 	EXPECT_TRUE(fs::exists(config_.root + "/processing"));
 	EXPECT_TRUE(fs::exists(config_.root + "/responses"));
 	EXPECT_TRUE(fs::exists(config_.root + "/dead"));
+}
+
+// TC-MBX-36: create_directories() returns false without an error if another program makes the folder first. On macOS a
+// slash at the end of the path does the same. On Linux it does not, so there this test also passed before the fix.
+TEST_F(MailboxHandlerTest, StartAcceptsFolderNameWithSlash)
+{
+	config_.requests_dir = "requests/";
+	handler_ = std::make_unique<MailboxHandler>(mock_backend_, queue_manager_, config_);
+
+	auto [ok, err] = handler_->start();
+	EXPECT_TRUE(ok) << err.value_or("");
+	EXPECT_TRUE(fs::is_directory(config_.root + "/requests"));
 }
 
 TEST_F(MailboxHandlerTest, StartSetsRunning)
@@ -865,6 +893,29 @@ TEST_F(MailboxHandlerTest, NackWithoutRequeue)
 	EXPECT_FALSE(calls[0].requeue);
 }
 
+// TC-MBX-38
+TEST_F(MailboxHandlerTest, NackFollowsThePolicyOfTheQueue)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	QueuePolicy policy;
+	policy.retry.limit = 3;
+	policy.dlq.enabled = true;
+	queue_manager_->register_queue("dlq", policy);
+	policy.dlq.enabled = false;
+	queue_manager_->register_queue("no-dlq", policy);
+
+	for (const auto& [queue, retry_limit, dlq_enabled] : { std::tuple{ "dlq", 3, true }, std::tuple{ "no-dlq", 3, false }, std::tuple{ "other", -1, true } })
+	{
+		write_request(make_request_json(queue, "client-1", "nack", { { "messageKey", std::format("msg:{}:id", queue) }, { "requeue", true } }));
+		ASSERT_TRUE(wait_for_response("client-1", queue).has_value()) << queue;
+		const auto call = mock_backend_->get_nack_calls().back();
+		EXPECT_EQ(call.retry_limit, retry_limit) << queue;
+		EXPECT_EQ(call.dlq_enabled, dlq_enabled) << queue;
+	}
+}
+
 TEST_F(MailboxHandlerTest, NackMissingMessageKeyReturnsError)
 {
 	auto [ok, err] = handler_->start();
@@ -1087,7 +1138,34 @@ TEST_F(MailboxHandlerTest, ReprocessDlqCommand)
 
 	auto calls = mock_backend_->get_reprocess_calls();
 	ASSERT_GE(calls.size(), 1u);
-	EXPECT_EQ(calls[0], "msg:orders:msg-dead-001");
+	EXPECT_EQ(calls[0].message_key, "msg:orders:msg-dead-001");
+}
+
+// TC-MBX-37
+TEST_F(MailboxHandlerTest, ReprocessDlqFollowsThePolicyForTheTtl)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	QueuePolicy policy;
+	policy.ttl_sec = 60;
+	queue_manager_->register_queue("restarted", policy);
+	policy.dlq.restart_ttl_on_reprocess = false;
+	queue_manager_->register_queue("kept", policy);
+	policy.ttl_sec = 0;
+	policy.dlq.restart_ttl_on_reprocess = true;
+	queue_manager_->register_queue("unlimited", policy);
+
+	// A queue that is not registered publishes without a TTL as well.
+	for (const auto& [queue, restart_ttl_sec] : { std::pair{ "restarted", 60 }, std::pair{ "kept", -1 }, std::pair{ "unlimited", 0 }, std::pair{ "other", 0 } })
+	{
+		const auto message_key = std::format("msg:{}:id", queue);
+		write_request(make_request_json(queue, "client-1", "reprocess_dlq", { { "messageKey", message_key } }));
+		ASSERT_TRUE(wait_for_response("client-1", queue).has_value()) << queue;
+		const auto call = mock_backend_->get_reprocess_calls().back();
+		EXPECT_EQ(call.message_key, message_key);
+		EXPECT_EQ(call.restart_ttl_sec, restart_ttl_sec) << queue;
+	}
 }
 
 TEST_F(MailboxHandlerTest, ReprocessDlqMissingKeyReturnsError)
@@ -1358,26 +1436,330 @@ TEST_F(MailboxHandlerTest, UnreadableLinksDoNotStopCleanup)
 	EXPECT_EQ(old_files, std::vector<std::string>{});
 }
 
-TEST_F(MailboxHandlerTest, UnreadableRequestFileGoesToDead)
-{
-	if (!fs::exists(unreadable_file))
-	{
-		GTEST_SKIP() << "This system has no file that fails when it is read";
-	}
+// ---------------------------------------------------------------------------
+// Links under responses/ must not lead the daemon to files outside the IPC folder
+// ---------------------------------------------------------------------------
 
-	fs::create_directories(config_.root + "/requests");
-	fs::create_symlink(unreadable_file, config_.root + "/requests/bad-read.json");
+// TC-MBX-28: a refusal after the dispatch would run the publish and lose only its answer.
+TEST_F(MailboxHandlerTest, LinkedClientFolderIsRefusedBeforeDispatch)
+{
+	const auto outside = temp_dir_->path() + "/outside";
+	fs::create_directories(outside);
+	fs::create_directories(config_.root + "/responses");
+	fs::create_directory_symlink(outside, config_.root + "/responses/linked");
 
 	auto [ok, err] = handler_->start();
 	ASSERT_TRUE(ok);
 
-	// Files are taken in name order, so this answer means the worker outlived the unreadable request.
-	write_request(make_request_json("req-after-bad-read", "client-1", "health"));
-	ASSERT_TRUE(wait_for_response("client-1", "req-after-bad-read").has_value());
+	write_request(make_request_json("req-linked-1", "linked", "publish", { { "queue", "test" }, { "message", "{}" } }));
+	// Files are taken in name order, so this answer means the linked request is finished.
+	write_request(make_request_json("req-linked-2", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-linked-2").has_value());
 
-	std::ifstream reason_file(config_.root + "/dead/bad-read.json.reason");
-	auto reason = json::parse(reason_file)["reason"].get<std::string>();
-	EXPECT_TRUE(reason.starts_with("cannot read file")) << reason;
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+	EXPECT_TRUE(fs::is_empty(outside));
+	ASSERT_TRUE(fs::exists(config_.root + "/dead/req-linked-1.json"));
+	std::ifstream reason_file(config_.root + "/dead/req-linked-1.json.reason");
+	EXPECT_EQ(json::parse(reason_file)["reason"], "response folder of clientId is a link");
+}
+
+// TC-MBX-28: the folder can also become a link while the request is handled.
+TEST_F(MailboxHandlerTest, ClientFolderLinkedDuringDispatchIsNotWritten)
+{
+	const auto outside = temp_dir_->path() + "/outside";
+	fs::create_directories(outside);
+
+	handler_->register_custom_validator("add_link", [&](const std::string&)
+	{
+		fs::create_directory_symlink(outside, config_.root + "/responses/linked");
+		return true;
+	});
+	ValidationRule rule;
+	rule.field = "id";
+	rule.type = ValidationRuleType::Custom;
+	rule.custom_validator_name = "add_link";
+	MessageSchema schema;
+	schema.name = "link-schema";
+	schema.rules = { rule };
+	handler_->register_schema("test", schema);
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	write_request(make_request_json("req-linked-1", "linked", "publish", { { "queue", "test" }, { "message", R"({"id":"1"})" } }));
+	write_request(make_request_json("req-linked-2", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-linked-2").has_value());
+
+	EXPECT_EQ(mock_backend_->get_enqueue_calls().size(), 1u);
+	EXPECT_TRUE(fs::is_symlink(config_.root + "/responses/linked"));
+	EXPECT_TRUE(fs::is_empty(outside));
+}
+
+// TC-MBX-29
+TEST_F(MailboxHandlerTest, LinkedTempFileIsReplacedNotFollowed)
+{
+	const auto outside = temp_dir_->path() + "/outside.txt";
+	std::ofstream(outside) << "keep";
+	const auto response_path = config_.root + "/responses/client-1/req-temp-link.json";
+	fs::create_directories(fs::path(response_path).parent_path());
+	fs::create_symlink(outside, response_path + ".tmp");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	write_request(make_request_json("req-temp-link", "client-1", "health"));
+	auto response = wait_for_response("client-1", "req-temp-link");
+	ASSERT_TRUE(response.has_value());
+	EXPECT_TRUE((*response)["ok"].get<bool>());
+	EXPECT_FALSE(fs::is_symlink(response_path));
+
+	std::string content;
+	std::getline(std::ifstream(outside), content);
+	EXPECT_EQ(content, "keep");
+}
+
+// TC-MBX-30: operators may keep the IPC root or responses/ itself elsewhere, so those links are followed.
+TEST_F(MailboxHandlerTest, LinkedRootAndResponsesFolderStillWork)
+{
+	const auto real_root = temp_dir_->path() + "/real-ipc";
+	const auto real_responses = temp_dir_->path() + "/real-responses";
+	fs::create_directories(real_root);
+	fs::create_directories(real_responses + "/client-1");
+	fs::create_directory_symlink(real_root, config_.root);
+	fs::create_directory_symlink(real_responses, config_.root + "/responses");
+	const auto old_file = real_responses + "/client-1/old.json";
+	std::ofstream(old_file) << "{}";
+	fs::last_write_time(old_file, fs::file_time_type::clock::now() - std::chrono::hours(48));
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	for (const std::string client_id : { "client-1", "client-2" })
+	{
+		write_request(make_request_json("req-" + client_id, client_id, "health"));
+		ASSERT_TRUE(wait_for_response(client_id, "req-" + client_id).has_value()) << client_id;
+		EXPECT_TRUE(fs::exists(std::format("{}/{}/req-{}.json", real_responses, client_id, client_id)));
+	}
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fs::exists(old_file) && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	EXPECT_FALSE(fs::exists(old_file));
+}
+
+// TC-MBX-31
+TEST_F(MailboxHandlerTest, CleanupDoesNotFollowLinkedClientFolder)
+{
+	const auto outside_file = temp_dir_->path() + "/outside/old.json";
+	const auto client_file = config_.root + "/responses/client-1/old.json";
+	for (const auto& file_path : { outside_file, client_file })
+	{
+		fs::create_directories(fs::path(file_path).parent_path());
+		std::ofstream(file_path) << "{}";
+		fs::last_write_time(file_path, fs::file_time_type::clock::now() - std::chrono::hours(48));
+	}
+	fs::create_directory_symlink(temp_dir_->path() + "/outside", config_.root + "/responses/linked");
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fs::exists(client_file) && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	// Folders are read in no particular order. Stopping waits for the running pass, so the link has been visited too.
+	handler_->stop();
+	EXPECT_FALSE(fs::exists(client_file));
+	EXPECT_TRUE(fs::exists(outside_file));
+}
+
+// ---------------------------------------------------------------------------
+// Links in requests/ and dead/ must not lead the daemon to files outside the IPC folder
+// ---------------------------------------------------------------------------
+
+TEST_F(MailboxHandlerTest, LinkedRequestGoesToDeadUnread)
+{
+	// A parser error quotes an unfinished string, so reading the second file would put its text in the reason.
+	const std::map<std::string, std::string> outside_files = {
+		{ "link-1", make_request_json("req-outside", "client-1", "publish", { { "queue", "test" }, { "message", "{}" } }).dump() },
+		{ "link-2", "\"outside-secret" }
+	};
+	fs::create_directories(config_.root + "/requests");
+	for (const auto& [name, content] : outside_files)
+	{
+		const auto outside = temp_dir_->path() + "/" + name + ".txt";
+		std::ofstream(outside) << content;
+		fs::create_symlink(outside, config_.root + "/requests/" + name + ".json");
+	}
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	// Files are taken in name order, so this answer means both links are finished.
+	write_request(make_request_json("req-after-links", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-links").has_value());
+
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+	EXPECT_FALSE(fs::exists(config_.root + "/responses/client-1/req-outside.json"));
+	for (const auto& [name, content] : outside_files)
+	{
+		const auto outside = temp_dir_->path() + "/" + name + ".txt";
+		const auto dead_path = config_.root + "/dead/" + name + ".json";
+		ASSERT_TRUE(fs::is_symlink(dead_path)) << name;
+		EXPECT_EQ(fs::read_symlink(dead_path), outside);
+		std::ifstream reason_file(dead_path + ".reason");
+		EXPECT_EQ(json::parse(reason_file)["reason"], "request file is a link");
+
+		std::string kept;
+		std::getline(std::ifstream(outside), kept);
+		EXPECT_EQ(kept, content);
+	}
+}
+
+// TC-MBX-34: every client can write to requests/, and can put a FIFO in the place of a request that is listed already.
+TEST_F(MailboxHandlerTest, RequestSwappedForFifoGoesToDeadUnread)
+{
+	const auto fifo = temp_dir_->path() + "/swap.fifo";
+	ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+	handler_->register_custom_validator("swap", [&](const std::string&)
+	{
+		fs::rename(fifo, config_.root + "/requests/req-swap-2.json");
+		return true;
+	});
+	ValidationRule rule;
+	rule.field = "id";
+	rule.type = ValidationRuleType::Custom;
+	rule.custom_validator_name = "swap";
+	MessageSchema schema;
+	schema.name = "swap-schema";
+	schema.rules = { rule };
+	handler_->register_schema("test", schema);
+
+	// The first scan lists both requests, and handling the first one swaps the second.
+	write_request(make_request_json("req-swap-1", "client-1", "publish", { { "queue", "test" }, { "message", R"({"id":"1"})" } }));
+	write_request(make_request_json("req-swap-2", "client-1", "health"));
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+	ASSERT_TRUE(wait_for_response("client-1", "req-swap-1").has_value());
+
+	write_request(make_request_json("req-swap-3", "client-1", "health"));
+	const auto answered = wait_for_response("client-1", "req-swap-3").has_value();
+	EXPECT_TRUE(answered);
+	if (!answered)
+	{
+		// Releases a worker that waits for someone to write to the FIFO. stop() would wait for it forever.
+		::close(::open((config_.root + "/processing/req-swap-2.json").c_str(), O_WRONLY | O_NONBLOCK));
+		return;
+	}
+
+	EXPECT_FALSE(fs::exists(config_.root + "/responses/client-1/req-swap-2.json"));
+	EXPECT_TRUE(fs::is_fifo(config_.root + "/dead/req-swap-2.json"));
+	std::ifstream reason_file(config_.root + "/dead/req-swap-2.json.reason");
+	ASSERT_TRUE(reason_file.is_open());
+	EXPECT_EQ(json::parse(reason_file)["reason"], "request file is not a regular file");
+}
+
+// TC-MBX-35
+TEST_F(MailboxHandlerTest, ReasonFileIsNotLeftCutShort)
+{
+	fs::create_directories(config_.root + "/requests");
+	std::ofstream(config_.root + "/requests/bad.json") << "{";
+
+	// Like a full disk, this lets a write begin and then fail.
+	rlimit limit{};
+	ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &limit), 0);
+	const rlimit small{ 20, limit.rlim_max };
+	const auto old_signal_handler = std::signal(SIGXFSZ, SIG_IGN);
+	ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &small), 0);
+
+	const auto started = std::get<0>(handler_->start());
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!fs::exists(config_.root + "/dead/bad.json") && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	// Stopping waits for the request, so its reason has been written or given up.
+	handler_->stop();
+	::setrlimit(RLIMIT_FSIZE, &limit);
+	std::signal(SIGXFSZ, old_signal_handler);
+
+	ASSERT_TRUE(started);
+	EXPECT_TRUE(fs::exists(config_.root + "/dead/bad.json"));
+	EXPECT_EQ(std::distance(fs::directory_iterator(config_.root + "/dead"), fs::directory_iterator()), 1);
+}
+
+TEST_F(MailboxHandlerTest, LinkedReasonFileIsReplacedNotFollowed)
+{
+	const auto outside = temp_dir_->path() + "/outside.txt";
+	std::ofstream(outside) << "keep";
+	const auto reason_path = config_.root + "/dead/bad-link.json.reason";
+	fs::create_directories(config_.root + "/dead");
+	fs::create_symlink(outside, reason_path);
+	fs::create_directories(config_.root + "/requests");
+	std::ofstream(config_.root + "/requests/bad-link.json") << "{";
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	// Files are taken in name order, so this answer means the bad request is finished.
+	write_request(make_request_json("req-after-bad-link", "client-1", "health"));
+	ASSERT_TRUE(wait_for_response("client-1", "req-after-bad-link").has_value());
+
+	std::string content;
+	std::getline(std::ifstream(outside), content);
+	EXPECT_EQ(content, "keep");
+	EXPECT_TRUE(fs::exists(config_.root + "/dead/bad-link.json"));
+	ASSERT_FALSE(fs::is_symlink(reason_path));
+	std::ifstream reason_file(reason_path);
+	EXPECT_TRUE(json::parse(reason_file)["reason"].get<std::string>().starts_with("JSON parse error"));
+}
+
+TEST_F(MailboxHandlerTest, DeadLinksExpireByTheirOwnAge)
+{
+	const auto old_target = temp_dir_->path() + "/old-target.txt";
+	const auto new_target = temp_dir_->path() + "/new-target.txt";
+	for (const auto& target : { old_target, new_target })
+	{
+		std::ofstream(target) << "keep";
+	}
+	fs::last_write_time(old_target, fs::file_time_type::clock::now() - std::chrono::hours(48));
+
+	const auto dead_dir = config_.root + "/dead/";
+	fs::create_directories(dead_dir + "old-folder.json");
+	ASSERT_EQ(::mkfifo((dead_dir + "old-fifo.json").c_str(), 0600), 0);
+	ASSERT_EQ(::mkfifo((dead_dir + "new-fifo.json").c_str(), 0600), 0);
+	fs::create_symlink(old_target, dead_dir + "new-link.json");
+	fs::create_symlink(new_target, dead_dir + "old-link.json");
+	fs::create_symlink(temp_dir_->path() + "/missing.txt", dead_dir + "old-broken-link.json");
+	std::ofstream(dead_dir + "old-file.json") << "{}";
+	for (const std::string name : { "old-link.json", "old-broken-link.json", "old-fifo.json", "old-folder.json", "old-file.json" })
+	{
+		const timespec long_ago[2] = { { std::time(nullptr) - 48 * 3600, 0 }, { std::time(nullptr) - 48 * 3600, 0 } };
+		ASSERT_EQ(utimensat(AT_FDCWD, (dead_dir + name).c_str(), long_ago, AT_SYMLINK_NOFOLLOW), 0) << name;
+	}
+
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (fs::exists(dead_dir + "old-file.json") && std::chrono::steady_clock::now() < deadline)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	}
+	// Folders are read in no particular order. Stopping waits for the running pass, so the others have been visited too.
+	handler_->stop();
+	EXPECT_FALSE(fs::exists(dead_dir + "old-file.json"));
+	EXPECT_FALSE(fs::exists(dead_dir + "old-fifo.json"));
+	EXPECT_TRUE(fs::exists(dead_dir + "new-fifo.json"));
+	EXPECT_TRUE(fs::exists(dead_dir + "old-folder.json"));
+	EXPECT_FALSE(fs::is_symlink(dead_dir + "old-link.json"));
+	EXPECT_FALSE(fs::is_symlink(dead_dir + "old-broken-link.json"));
+	EXPECT_TRUE(fs::is_symlink(dead_dir + "new-link.json"));
+	EXPECT_TRUE(fs::exists(old_target));
+	EXPECT_TRUE(fs::exists(new_target));
 }
 
 TEST_F(MailboxHandlerTest, MissingRequestIdGoesToDead)

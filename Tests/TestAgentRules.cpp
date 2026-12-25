@@ -26,6 +26,45 @@ auto has(const std::vector<AgentEvent>& events, std::string kind, std::string sc
 		events,
 		[&](const auto& e) { return e.at("kind") == kind && e.at("scope") == scope && e.at("severity") == severity; });
 }
+
+// Feeds the DLQ keys of each queue cycle by cycle, like the watcher; a queue left out did not answer.
+struct DlqCycles
+{
+	RuleSettings rules;
+	RuleState state;
+	std::optional<Snapshot> previous;
+
+	auto next(int64_t ts, const std::map<std::string, std::set<std::string>>& dlq) -> std::vector<AgentEvent>
+	{
+		auto now = sample();
+		now.ts = ts;
+		const auto answered = now.queues.at("q");
+		now.queues.clear();
+		for (const auto& [name, keys] : dlq)
+		{
+			auto& queue = now.queues[name] = answered;
+			queue.metrics["dlq"] = keys.size();
+			queue.keys = keys;
+		}
+		auto events = evaluate(previous, now, state, rules);
+		std::erase_if(events, [](const auto& e) { return e.at("kind") != "dlq.increased"; });
+		if (previous)
+		{
+			now.queues.merge(previous->queues);
+		}
+		previous = std::move(now);
+		return events;
+	}
+};
+
+auto dlq_payload(int previous, int current, const std::vector<std::string>& keys) -> Json
+{
+	return {{"previous", previous},
+			{"current", current},
+			{"newKeys", keys},
+			{"partialKeys", false},
+			{"dlqEnabled", false}};
+}
 } // namespace
 
 TEST(AgentRulesTest, ThresholdsAndDeltas)
@@ -178,4 +217,105 @@ TEST(AgentRulesTest, RestartIsDetectedWithoutCounterDecrease)
 	auto events = evaluate(before, now, state, rules);
 	ASSERT_EQ(events.size(), 1u);
 	EXPECT_EQ(events.front()["kind"], "dlq.increased");
+}
+
+// TC-AGT-20: growth hidden by the cooldown is reported once, as a whole, when the cooldown ends.
+TEST(AgentRulesTest, SuppressedDlqIncreaseIsReportedOnceAfterCooldown)
+{
+	DlqCycles cycles;
+	cycles.rules.cooldown_ms = 100;
+	EXPECT_TRUE(cycles.next(0, {{"q", {}}}).empty());
+	auto events = cycles.next(10, {{"q", {"a"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["payload"], dlq_payload(0, 1, {"a"}));
+	// The growth comes in two steps and then stops, so only the first step still knows the reported count.
+	EXPECT_TRUE(cycles.next(20, {{"q", {"a", "b"}}}).empty());
+	EXPECT_TRUE(cycles.next(30, {{"q", {"a", "b", "c", "d"}}}).empty());
+	EXPECT_TRUE(cycles.next(109, {{"q", {"a", "b", "c", "d"}}}).empty());
+	events = cycles.next(110, {{"q", {"a", "b", "c", "d"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["ts"], 110);
+	EXPECT_EQ(events.front()["payload"], dlq_payload(1, 4, {"b", "c", "d"}));
+	EXPECT_EQ(events.front()["relatedIssues"], Json::array({"INC-24"}));
+	for (const int64_t ts : {120, 210, 310})
+	{
+		EXPECT_TRUE(cycles.next(ts, {{"q", {"a", "b", "c", "d"}}}).empty()) << ts;
+	}
+}
+
+// TC-AGT-20: growth that is gone before the cooldown ends is not reported and leaves no baseline behind.
+TEST(AgentRulesTest, DrainedDlqForgetsSuppressedIncrease)
+{
+	DlqCycles cycles;
+	cycles.rules.cooldown_ms = 100;
+	cycles.next(0, {{"q", {}}});
+	EXPECT_EQ(cycles.next(10, {{"q", {"a"}}}).size(), 1u);
+	EXPECT_TRUE(cycles.next(20, {{"q", {"a", "b", "c", "d"}}}).empty());
+	EXPECT_TRUE(cycles.next(30, {{"q", {"d"}}}).empty());
+	EXPECT_TRUE(cycles.next(110, {{"q", {"d"}}}).empty());
+
+	auto events = cycles.next(120, {{"q", {"b", "d"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["payload"], dlq_payload(1, 2, {"b"}));
+	EXPECT_TRUE(cycles.next(130, {{"q", {"b", "c", "d"}}}).empty());
+	EXPECT_TRUE(cycles.next(140, {{"q", {}}}).empty());
+	EXPECT_TRUE(cycles.next(150, {{"q", {"e", "f"}}}).empty());
+	events = cycles.next(220, {{"q", {"e", "f"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["payload"], dlq_payload(0, 2, {"e", "f"}));
+}
+
+// TC-AGT-20
+TEST(AgentRulesTest, PartlyDrainedDlqReportsRemainingIncrease)
+{
+	DlqCycles cycles;
+	cycles.rules.cooldown_ms = 100;
+	cycles.next(0, {{"q", {}}});
+	EXPECT_EQ(cycles.next(10, {{"q", {"a"}}}).size(), 1u);
+	EXPECT_TRUE(cycles.next(20, {{"q", {"a", "b", "c", "d"}}}).empty());
+	EXPECT_TRUE(cycles.next(30, {{"q", {"a", "b"}}}).empty());
+	const auto events = cycles.next(110, {{"q", {"a", "b"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["payload"], dlq_payload(1, 2, {"b"}));
+}
+
+// TC-AGT-20: a missed reply resets the streaks but not the suppressed growth.
+TEST(AgentRulesTest, MissedReplyKeepsSuppressedIncrease)
+{
+	DlqCycles cycles;
+	cycles.rules.cooldown_ms = 100;
+	cycles.next(0, {{"q", {}}});
+	EXPECT_EQ(cycles.next(10, {{"q", {"a"}}}).size(), 1u);
+	EXPECT_TRUE(cycles.next(20, {{"q", {"a", "b", "c", "d"}}}).empty());
+	EXPECT_TRUE(cycles.next(30, {}).empty());
+	EXPECT_TRUE(cycles.next(40, {{"q", {"a", "b", "c", "d"}}}).empty());
+	cycles.previous->queues.at("q").keys.reset();
+	EXPECT_TRUE(cycles.next(110, {}).empty());
+	const auto events = cycles.next(120, {{"q", {"a", "b", "c", "d"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["payload"], dlq_payload(1, 4, {"b", "c", "d"}));
+}
+
+// TC-AGT-20
+TEST(AgentRulesTest, SuppressedDlqIncreaseIsPerQueue)
+{
+	DlqCycles cycles;
+	cycles.rules.cooldown_ms = 100;
+	cycles.next(0, {{"q", {}}, {"other", {}}});
+	EXPECT_EQ(cycles.next(10, {{"q", {"a"}}, {"other", {"x", "y"}}}).size(), 2u);
+	EXPECT_TRUE(cycles.next(20, {{"q", {"a", "b"}}, {"other", {"x", "y", "z"}}}).empty());
+	auto events = cycles.next(110, {{"q", {"a", "b"}}, {"other", {"x", "y", "z"}}});
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_EQ(events[0]["queue"], "other");
+	EXPECT_EQ(events[0]["payload"], dlq_payload(2, 3, {"z"}));
+	EXPECT_EQ(events[1]["queue"], "q");
+	EXPECT_EQ(events[1]["payload"], dlq_payload(1, 2, {"b"}));
+
+	// Draining one queue must not drop what the other still has to report.
+	EXPECT_TRUE(cycles.next(120, {{"q", {"a", "b", "c"}}, {"other", {"w", "x", "y", "z"}}}).empty());
+	EXPECT_TRUE(cycles.next(130, {{"q", {}}, {"other", {"w", "x", "y", "z"}}}).empty());
+	events = cycles.next(210, {{"q", {}}, {"other", {"w", "x", "y", "z"}}});
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front()["queue"], "other");
+	EXPECT_EQ(events.front()["payload"], dlq_payload(3, 4, {"w"}));
 }

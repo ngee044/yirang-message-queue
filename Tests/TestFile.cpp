@@ -1,4 +1,5 @@
 #include "File.h"
+#include "FileLock.h"
 
 #include "TestHelpers.h"
 
@@ -13,6 +14,12 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace Utilities;
 
@@ -151,6 +158,86 @@ TEST_F(FileTest, WriteFileDurableReportsFailureInsteadOfSilentSuccess)
 	auto write_result = write_file_durable(bad_path, "payload");
 	EXPECT_FALSE(write_result.has_value()) << "a write that cannot complete must not report success";
 }
+
+TEST_F(FileTest, WriteFileDurableDoesNotFollowALink)
+{
+	const auto target = path_for("target");
+	ASSERT_TRUE(write_file_durable(target, "old").has_value());
+	// A file left by a killed process must not block the next write.
+	ASSERT_TRUE(write_file_durable(target, "keep").has_value());
+
+	for (const std::string name : { "target", "missing" })
+	{
+		const auto link = path_for("link-to-" + name);
+		std::filesystem::create_symlink(path_for(name), link);
+		EXPECT_FALSE(write_file_durable(link, "changed").has_value()) << name;
+	}
+
+	std::string content;
+	std::getline(std::ifstream(target), content);
+	EXPECT_EQ(content, "keep");
+	EXPECT_FALSE(std::filesystem::exists(path_for("missing")));
+}
+
+#ifndef _WIN32
+TEST_F(FileTest, WriteFileDurableDoesNotWriteToAFifo)
+{
+	const auto path = path_for("fifo");
+	ASSERT_EQ(::mkfifo(path.c_str(), 0600), 0);
+
+	// With a reader the FIFO can be opened. Without this check first, the second write would wait for one forever.
+	const int reader = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+	ASSERT_GE(reader, 0);
+	const auto with_reader = write_file_durable(path, "content");
+	char byte = 0;
+	const auto received = ::read(reader, &byte, 1);
+	::close(reader);
+	ASSERT_FALSE(with_reader.has_value());
+	ASSERT_EQ(received, 0);
+
+	EXPECT_FALSE(write_file_durable(path, "content").has_value());
+	EXPECT_TRUE(std::filesystem::is_fifo(path));
+}
+#endif
+
+// The daemon keeps a second one from starting with these locks. A lock belongs to an open file, so two objects in one
+// process stand for two daemons.
+#ifndef _WIN32
+TEST_F(FileTest, FileLockIsRefusedUntilItIsReleased)
+{
+	const auto path = path_for("new/folder/.lock");
+	auto first = std::make_unique<FileLock>();
+	ASSERT_EQ(first->try_lock(path), true);
+	EXPECT_EQ(std::filesystem::status(path).permissions(),
+		std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+
+	FileLock second;
+	EXPECT_EQ(second.try_lock(path), false);
+	FileLock other;
+	EXPECT_EQ(other.try_lock(path_for("other.lock")), true);
+
+	first.reset();
+	EXPECT_EQ(second.try_lock(path), true);
+}
+
+TEST_F(FileTest, FileLockReportsPathsThatCannotBeLocked)
+{
+	std::ofstream(path_for("file")) << "not a folder";
+	std::filesystem::create_symlink(path_for("missing"), path_for("link"));
+
+	for (const std::string name : { "file/.lock", "link" })
+	{
+		FileLock lock;
+		EXPECT_FALSE(lock.try_lock(path_for(name)).has_value()) << name;
+	}
+	EXPECT_FALSE(std::filesystem::exists(path_for("missing")));
+
+	// Whether a FIFO can be locked depends on the system, but trying it must not wait for a writer.
+	ASSERT_EQ(::mkfifo(path_for("fifo").c_str(), 0600), 0);
+	FileLock lock;
+	(void)lock.try_lock(path_for("fifo"));
+}
+#endif
 
 TEST_F(FileTest, FsyncFileReturnsFalseForMissingFileTrueForReal)
 {

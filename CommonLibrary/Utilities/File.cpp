@@ -13,7 +13,12 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
 #endif
 
 namespace Utilities
@@ -60,10 +65,18 @@ namespace Utilities
 	auto write_file_durable(const std::string& path, const std::string& content) -> std::expected<void, std::string>
 	{
 #if defined(__unix__) || defined(__APPLE__)
-		int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		// Without O_NONBLOCK, opening a FIFO waits until another process reads from it. With a reader it still opens.
+		int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK, 0644);
 		if (fd < 0)
 		{
 			return std::unexpected(std::format("open failed for '{}': {}", path, std::strerror(errno)));
+		}
+
+		struct stat status;
+		if (::fstat(fd, &status) != 0 || !S_ISREG(status.st_mode))
+		{
+			::close(fd);
+			return std::unexpected(std::format("not a regular file: '{}'", path));
 		}
 
 		const char* data = content.data();

@@ -20,7 +20,9 @@ retry a denied tool call. In unattended watch mode they are denied by policy.
 - `policy.visibilityTimeoutSec` is not the actual lease deadline of a message (INC-23).
 - An explicit `nack` with requeue returns the message to `ready` immediately without backoff, so NACK retry loops
   do not show up in `delayed` (INC-16).
-- With DLQ disabled, messages that reach the retry limit through lease expiry can stay in `inflight` (INC-24).
+- With DLQ disabled, messages that reach the retry limit are saved as `<dataRoot>/failed/<queue>/<messageId>.json`
+  and leave the queue. If `inflight` does not go down there, saving them may be failing (INC-24). `dlq` can still
+  grow through an explicit `nack` without requeue and through damaged messages.
 - On the FileSystem backend, a queue named like `filesystem.metaDir` over-reports `delayed` (INC-26).
 - A failed `reprocess_dlq` reports `ERR_DLQ_NOT_FOUND` for any cause; read the error message.
 

@@ -57,7 +57,7 @@ namespace
 			sqlite_config_.message_index_table = "msg_index";
 			sqlite_config_.busy_timeout_ms = 5000;
 			sqlite_config_.journal_mode = "WAL";
-			sqlite_config_.synchronous = "NORMAL";
+			sqlite_config_.synchronous = "FULL";
 
 			// FileSystem defaults
 			filesystem_config_.root = "./data/fs";
@@ -86,6 +86,7 @@ namespace
 			policy_defaults_.dlq.enabled = true;
 			policy_defaults_.dlq.queue = "";
 			policy_defaults_.dlq.retention_days = 14;
+			policy_defaults_.dlq.restart_ttl_on_reprocess = true;
 
 			root_path_ = arguments.program_folder();
 
@@ -134,7 +135,23 @@ namespace
 			config.type = backend_type_;
 			config.sqlite = sqlite_config_;
 			config.filesystem = filesystem_config_;
+			config.failed_root = (std::filesystem::path(data_root_) / "failed").string();
 			return config;
+		}
+
+		auto Configurations::store_lock_path(void) -> std::string
+		{
+			if (backend_type_ == BackendType::FileSystem)
+			{
+				return (std::filesystem::path(filesystem_config_.root) / ".lock").string();
+			}
+			// Not "<dbPath>.lock": where files cannot be locked, SQLite itself locks the database with a folder of that name.
+			return sqlite_config_.db_path + ".daemon.lock";
+		}
+
+		auto Configurations::mailbox_lock_path(void) -> std::string
+		{
+			return (std::filesystem::path(mailbox_config_.root) / ".lock").string();
 		}
 
 		auto Configurations::load() -> void
@@ -479,6 +496,7 @@ namespace
 			policy.enabled = policy_defaults_.dlq.enabled;
 			policy.queue = policy_defaults_.dlq.queue;
 			policy.retention_days = policy_defaults_.dlq.retention_days;
+			policy.restart_ttl_on_reprocess = policy_defaults_.dlq.restart_ttl_on_reprocess;
 
 			const json& obj = *static_cast<const json*>(json_obj);
 
@@ -493,6 +511,11 @@ namespace
 			if (obj.contains("retentionDays") && obj["retentionDays"].is_number())
 			{
 				policy.retention_days = obj["retentionDays"].get<int32_t>();
+			}
+
+			if (obj.contains("restartTtlOnReprocess") && obj["restartTtlOnReprocess"].is_boolean())
+			{
+				policy.restart_ttl_on_reprocess = obj["restartTtlOnReprocess"].get<bool>();
 			}
 
 			return policy;

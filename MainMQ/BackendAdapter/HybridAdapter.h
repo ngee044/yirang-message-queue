@@ -3,6 +3,7 @@
 #include "BackendAdapter.h"
 
 #include "SQLite.h"
+#include "StoredMessage.h"
 
 #include <mutex>
 #include <string>
@@ -21,8 +22,8 @@ public:
 	auto lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override;
 	auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> override;
-	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1)
-		-> std::tuple<bool, std::optional<std::string>> override;
+	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
+		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> override;
 	auto extend_lease(const LeaseToken& lease, const int32_t& visibility_timeout_sec)
 		-> std::tuple<bool, std::optional<std::string>> override;
 
@@ -37,9 +38,10 @@ public:
 	auto get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> override;
 	auto delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>> override;
 	auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
+	auto move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
 
 	auto list_dlq_messages(const std::string& queue, int32_t limit) -> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override;
-	auto reprocess_dlq_message(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>> override;
+	auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1) -> std::tuple<bool, std::optional<std::string>> override;
 
 	auto purge_expired_messages(void) -> std::tuple<int32_t, std::optional<std::string>> override;
 	auto purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>> override;
@@ -51,6 +53,22 @@ public:
 		-> std::tuple<int32_t, std::optional<std::string>> override;
 
 private:
+	// The functions below expect db_mutex_ to be held.
+
+	// Also returns the key of a message that is damaged. The error of the result tells the cause.
+	auto lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
+		-> std::tuple<LeaseResult, std::optional<std::string>>;
+	// Finishes an ACK instead if the payload is in archive/ already. Moves only the rows if the payload is certainly gone.
+	auto move_message_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>;
+	// Finishes the request instead that was cut short after it had moved the payload.
+	auto move_damaged_message(const std::string& queue, const std::string& message_key, const std::string& cause)
+		-> std::tuple<bool, std::optional<std::string>>;
+	// Ends the open transaction, in which the caller has checked the lease.
+	auto move_message_to_file(const std::string& queue, const std::string& message_key, const std::string& reason)
+		-> std::tuple<bool, std::optional<std::string>>;
+	// Needs an open transaction.
+	auto delete_rows(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
+
 	// Database operations
 	auto apply_pragmas(void) -> std::tuple<bool, std::optional<std::string>>;
 	auto ensure_schema(void) -> std::tuple<bool, std::optional<std::string>>;
@@ -64,9 +82,20 @@ private:
 
 	auto write_payload(const std::string& queue, const std::string& message_id, const std::string& payload) -> std::tuple<bool, std::optional<std::string>>;
 	auto read_message(const std::string& queue, const std::string& message_key, const std::string& payload_path)
-		-> std::tuple<std::optional<MessageEnvelope>, std::optional<std::string>>;
-	auto move_payload_to_archive(const std::string& queue, const std::string& message_id) -> std::tuple<bool, std::optional<std::string>>;
-	auto move_payload_to_dlq(const std::string& queue, const std::string& message_id) -> std::tuple<bool, std::optional<std::string>>;
+		-> std::tuple<std::optional<MessageEnvelope>, std::optional<ReadError>>;
+	// Finds the payload in archive/ or dlq/ too, where an interrupted request can have left it.
+	auto move_payload(const std::string& queue, const std::string& message_id, const std::string& target_path)
+		-> std::tuple<bool, std::optional<std::string>>;
+	// Ends the open transaction of a consumer's request. If it fails, the payload is back in active/ to be delivered again.
+	auto move_payload_and_commit(const std::string& queue, const std::string& message_id, const std::string& target_path)
+		-> std::tuple<bool, std::optional<std::string>>;
+
+	struct PurgeTarget
+	{
+		std::string message_key;
+		std::string payload_path;
+	};
+	auto purge_messages(const std::vector<PurgeTarget>& targets) -> std::tuple<int32_t, std::optional<std::string>>;
 
 	auto atomic_write(const std::string& target_path, const std::string& content) -> std::tuple<bool, std::optional<std::string>>;
 
@@ -87,6 +116,7 @@ private:
 	std::string schema_path_;
 	std::string payload_root_;
 	SQLiteConfig sqlite_config_;
+	std::string failed_root_;
 	DataBase::SQLite db_;
 	mutable std::mutex db_mutex_;
 };

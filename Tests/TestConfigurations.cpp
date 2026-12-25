@@ -76,15 +76,18 @@ public:
 		}
 	}
 
-	auto make_configurations() -> std::unique_ptr<Configurations>
+	auto make_configurations(std::vector<std::string> arguments = {}) -> std::unique_ptr<Configurations>
 	{
 		std::string fake_exe = exe_dir_ + "/fake_exe";
 		std::vector<char> exe_buf(fake_exe.begin(), fake_exe.end());
 		exe_buf.push_back('\0');
-		char* argv[] = { exe_buf.data() };
-		int argc = 1;
+		std::vector<char*> argv = { exe_buf.data() };
+		for (auto& argument : arguments)
+		{
+			argv.push_back(argument.data());
+		}
 
-		ArgumentParser args(argc, argv);
+		ArgumentParser args(static_cast<int32_t>(argv.size()), argv.data());
 		return std::make_unique<Configurations>(std::move(args));
 	}
 
@@ -133,6 +136,7 @@ TEST_F(ConfigurationsTest, DefaultValues)
 	EXPECT_EQ(policy.retry.max_delay_sec, 60);
 	EXPECT_TRUE(policy.dlq.enabled);
 	EXPECT_EQ(policy.dlq.retention_days, 14);
+	EXPECT_TRUE(policy.dlq.restart_ttl_on_reprocess);
 
 	// Mailbox defaults
 	auto mailbox = cfg->mailbox_config();
@@ -151,7 +155,7 @@ TEST_F(ConfigurationsTest, DefaultValues)
 	EXPECT_EQ(sqlite.message_index_table, "msg_index");
 	EXPECT_EQ(sqlite.busy_timeout_ms, 5000);
 	EXPECT_EQ(sqlite.journal_mode, "WAL");
-	EXPECT_EQ(sqlite.synchronous, "NORMAL");
+	EXPECT_EQ(sqlite.synchronous, "FULL");
 
 	// FileSystem defaults
 	auto fsc = cfg->filesystem_config();
@@ -284,7 +288,7 @@ TEST_F(ConfigurationsTest, SqliteConfigParsing)
 			{"messageIndexTable", "custom_idx"},
 			{"busyTimeoutMs", 10000},
 			{"journalMode", "DELETE"},
-			{"synchronous", "FULL"}
+			{"synchronous", "NORMAL"}
 		}}
 	};
 
@@ -297,7 +301,30 @@ TEST_F(ConfigurationsTest, SqliteConfigParsing)
 	EXPECT_EQ(sqlite.message_index_table, "custom_idx");
 	EXPECT_EQ(sqlite.busy_timeout_ms, 10000);
 	EXPECT_EQ(sqlite.journal_mode, "DELETE");
-	EXPECT_EQ(sqlite.synchronous, "FULL");
+	EXPECT_EQ(sqlite.synchronous, "NORMAL");
+}
+
+// =============================================================================
+// Lock paths
+// =============================================================================
+
+TEST_F(ConfigurationsTest, LockPathsFollowTheBackend)
+{
+	for (const auto& [backend, store_lock] : {
+		std::pair{ "sqlite", "/mnt/mq/mq.db.daemon.lock" },
+		std::pair{ "hybrid", "/mnt/mq/mq.db.daemon.lock" },
+		std::pair{ "filesystem", "/mnt/mq/fs/.lock" } })
+	{
+		ConfigFileGuard guard({
+			{"backend", backend},
+			{"sqlite", {{"dbPath", "/mnt/mq/mq.db"}}},
+			{"filesystem", {{"root", "/mnt/mq/fs"}}},
+			{"ipc", {{"root", "/run/mq"}}}
+		});
+		auto cfg = guard.make_configurations();
+		EXPECT_EQ(cfg->store_lock_path(), store_lock) << backend;
+		EXPECT_EQ(cfg->mailbox_lock_path(), "/run/mq/.lock") << backend;
+	}
 }
 
 // =============================================================================
@@ -564,6 +591,24 @@ TEST_F(ConfigurationsTest, QueuePolicyInheritsTtlFromDefaults)
 	ASSERT_EQ(queues.size(), 1u);
 	EXPECT_EQ(queues[0].policy.ttl_sec, 3600)
 		<< "queue omitting ttlSec must inherit policyDefaults.ttlSec";
+}
+
+// TC-CFG-13
+TEST_F(ConfigurationsTest, QueuePolicyInheritsRestartTtlFromDefaults)
+{
+	const auto load = [](const json& policy_defaults, const json& policy) -> bool
+	{
+		ConfigFileGuard guard({ { "policyDefaults", policy_defaults }, { "queues", json::array({ { { "name", "q" }, { "policy", policy } } }) } });
+		return guard.make_configurations()->queues().at(0).policy.dlq.restart_ttl_on_reprocess;
+	};
+	const auto dlq = [](const json& value) -> json { return { { "dlq", { { "restartTtlOnReprocess", value } } } }; };
+
+	EXPECT_TRUE(load(json::object(), json::object()));
+	EXPECT_FALSE(load(dlq(false), json::object()));
+	EXPECT_FALSE(load(dlq(false), { { "dlq", { { "enabled", true } } } }));
+	EXPECT_TRUE(load(dlq(false), dlq(true)));
+	EXPECT_FALSE(load(json::object(), dlq(false)));
+	EXPECT_TRUE(load(json::object(), dlq("false")));
 }
 
 // =============================================================================
@@ -866,6 +911,17 @@ TEST_F(ConfigurationsTest, BackendConfigComposition)
 	EXPECT_EQ(bc.sqlite.kv_table, "kv_store");
 	EXPECT_EQ(bc.filesystem.root, "/tmp/payload");
 	EXPECT_EQ(bc.filesystem.inbox_dir, "in");
+}
+
+// TC-CFG-14
+TEST_F(ConfigurationsTest, FailedMessagesAreKeptBelowDataRoot)
+{
+	ConfigFileGuard default_guard(json::object());
+	EXPECT_EQ(default_guard.make_configurations()->backend_config().failed_root, "./data/failed");
+
+	ConfigFileGuard guard({ { "paths", { { "dataRoot", "/tmp/mq/" } } } });
+	EXPECT_EQ(guard.make_configurations()->backend_config().failed_root, "/tmp/mq/failed");
+	EXPECT_EQ(guard.make_configurations({ "--data-root", "/tmp/other" })->backend_config().failed_root, "/tmp/other/failed");
 }
 
 // =============================================================================

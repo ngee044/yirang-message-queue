@@ -1,8 +1,11 @@
 #include "SQLiteAdapter.h"
 
 #include "Converter.h"
+#include "FailedMessage.h"
 #include "File.h"
 #include "Generator.h"
+#include "Logger.h"
+#include "MessagePurge.h"
 
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
@@ -84,6 +87,24 @@ namespace
 		if (state == "archived") return MessageState::Archived;
 		return MessageState::Ready;
 	}
+
+	// Throws json::exception if the envelope cannot be delivered.
+	auto read_envelope(const json& envelope, const std::string& queue) -> MessageEnvelope
+	{
+		MessageEnvelope message;
+		message.message_id = envelope.value("messageId", "");
+		message.queue = envelope.value("queue", queue);
+		message.payload_json = envelope.at("payload").get<std::string>();
+		message.attributes_json = envelope.value("attributes", "");
+		message.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
+		return message;
+	}
+
+	// The text of the exception quotes the stored value, and with it the payload.
+	auto parse_error(const std::string& what, const json::exception& exception) -> std::string
+	{
+		return std::format("failed to parse {}: json error {}", what, exception.id);
+	}
 } // namespace
 
 SQLiteAdapter::SQLiteAdapter(const std::string& schema_path)
@@ -101,6 +122,7 @@ auto SQLiteAdapter::open(const BackendConfig& config) -> std::tuple<bool, std::o
 	}
 
 	sqlite_config_ = config.sqlite;
+	failed_root_ = config.failed_root;
 	if (sqlite_config_.kv_table.empty())
 	{
 		sqlite_config_.kv_table = "kv";
@@ -262,13 +284,44 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
 
-	LeaseResult result;
-
 	if (!db_.is_open())
 	{
+		LeaseResult result;
 		result.error = "database is not open";
 		return result;
 	}
+
+	std::optional<std::string> moved_key;
+	for (int32_t moved = 0;; ++moved)
+	{
+		auto [result, damaged_key] = lease_first_ready(queue, consumer_id, visibility_timeout_sec);
+
+		// A message that is still the first one after it was moved would be picked forever, for example with a damaged index.
+		if (!damaged_key.has_value() || damaged_key == moved_key)
+		{
+			return result;
+		}
+
+		if (moved == max_moves_per_lease)
+		{
+			result.error = std::format("moved {} messages out of the way, consume again to go on", moved);
+			return result;
+		}
+
+		auto [ok, move_error] = move_damaged_message(*damaged_key, result.error.value_or("unknown"));
+		if (!ok)
+		{
+			result.error = move_error;
+			return result;
+		}
+		moved_key = damaged_key;
+	}
+}
+
+auto SQLiteAdapter::lease_first_ready(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
+	-> std::tuple<LeaseResult, std::optional<std::string>>
+{
+	LeaseResult result;
 
 	auto now = current_time_ms();
 	auto lease_until = now + (static_cast<int64_t>(visibility_timeout_sec) * 1000);
@@ -277,7 +330,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	if (!tx_result)
 	{
 		result.error = tx_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	// Find next ready message (priority DESC, available_at ASC)
@@ -297,7 +350,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = select_stmt_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	auto select_stmt = *select_stmt_result;
@@ -315,7 +368,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 		{
 			result.error = step_error(step_result);
 		}
-		return result;
+		return { result, std::nullopt };
 	}
 
 	std::string message_key = select_stmt->column_text(0);
@@ -333,7 +386,7 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = update_stmt_result.error();
-		return result;
+		return { result, std::nullopt };
 	}
 
 	auto update_stmt = *update_stmt_result;
@@ -347,75 +400,72 @@ auto SQLiteAdapter::lease_next(const std::string& queue, const std::string& cons
 	{
 		db_.rollback();
 		result.error = "failed to update message state";
-		return result;
+		return { result, std::nullopt };
 	}
 
-	// Fetch message content from kv table
-	std::string kv_sql = std::format(
-		"SELECT value FROM {} WHERE key = ?;",
-		sqlite_config_.kv_table
-	);
-
-	auto kv_stmt_result = db_.prepare(kv_sql);
-	if (!kv_stmt_result)
+	auto [message, read_error] = read_message(queue, message_key);
+	if (!message.has_value())
 	{
 		db_.rollback();
-		result.error = kv_stmt_result.error();
-		return result;
+		result.error = read_error->message;
+		return { result, read_error->damaged ? std::optional(message_key) : std::nullopt };
 	}
 
-	auto kv_stmt = *kv_stmt_result;
-	kv_stmt->bind_text(1, message_key);
-
-	if (kv_stmt->step() != SQLITE_ROW)
+	auto commit_result = db_.commit();
+	if (!commit_result)
 	{
 		db_.rollback();
-		result.error = "message not found in kv table";
-		return result;
+		result.error = commit_result.error();
+		return { result, std::nullopt };
 	}
 
-	std::string value_json = kv_stmt->column_text(0);
+	LeaseToken lease;
+	lease.lease_id = lease_id;
+	lease.message_key = message_key;
+	lease.consumer_id = consumer_id;
+	lease.lease_until_ms = lease_until;
 
-	// Parse message envelope
+	message->priority = priority;
+	message->attempt = attempt + 1;
+	result.leased = true;
+	result.message = message;
+	result.lease = lease;
+
+	return { result, std::nullopt };
+}
+
+auto SQLiteAdapter::read_message(const std::string& queue, const std::string& message_key)
+	-> std::tuple<std::optional<MessageEnvelope>, std::optional<ReadError>>
+{
+	auto stmt_result = db_.prepare(std::format("SELECT value FROM {} WHERE key = ?;", sqlite_config_.kv_table));
+	if (!stmt_result)
+	{
+		return { std::nullopt, ReadError{ stmt_result.error() } };
+	}
+
+	auto stmt = *stmt_result;
+	stmt->bind_text(1, message_key);
+
+	int step_result = stmt->step();
+	if (step_result == SQLITE_DONE)
+	{
+		return { std::nullopt, ReadError{ "message not found in kv table", true } };
+	}
+	if (step_result != SQLITE_ROW)
+	{
+		return { std::nullopt, ReadError{ step_error(step_result) } };
+	}
+
 	try
 	{
-		json envelope = json::parse(value_json);
-
-		MessageEnvelope msg;
-		msg.key = message_key;
-		msg.message_id = envelope.value("messageId", "");
-		msg.queue = envelope.value("queue", queue);
-		msg.payload_json = envelope.at("payload").get<std::string>();
-		msg.attributes_json = envelope.value("attributes", "");
-		msg.priority = priority;
-		msg.attempt = attempt + 1;
-		msg.created_at_ms = envelope.value("createdAt", static_cast<int64_t>(0));
-
-		auto commit_result = db_.commit();
-		if (!commit_result)
-		{
-			db_.rollback();
-			result.error = commit_result.error();
-			return result;
-		}
-
-		LeaseToken lease;
-		lease.lease_id = lease_id;
-		lease.message_key = message_key;
-		lease.consumer_id = consumer_id;
-		lease.lease_until_ms = lease_until;
-
-		result.leased = true;
-		result.message = msg;
-		result.lease = lease;
+		auto message = read_envelope(json::parse(stmt->column_text(0)), queue);
+		message.key = message_key;
+		return { message, std::nullopt };
 	}
 	catch (const json::exception& e)
 	{
-		db_.rollback();
-		result.error = std::format("failed to parse message: {}", e.what());
+		return { std::nullopt, ReadError{ parse_error("message", e), true } };
 	}
-
-	return result;
 }
 
 auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>>
@@ -497,7 +547,7 @@ auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	return { true, std::nullopt };
 }
 
-auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit)
+auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit, bool dlq_enabled)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
@@ -510,7 +560,7 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	auto now = current_time_ms();
 
 	// Cap explicit requeue: if the message has already reached the retry limit, route it to
-	// DLQ instead of ready to prevent an infinite nack-requeue loop on a poison message. (D-06)
+	// DLQ (to a file if the DLQ is off) instead of ready to prevent an infinite nack-requeue loop on a poison message. (D-06)
 	bool effective_requeue = requeue;
 	if (requeue && retry_limit >= 0)
 	{
@@ -586,6 +636,41 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 			db_.rollback();
 			return { false, commit_result.error() };
 		}
+	}
+	else if (requeue && !dlq_enabled)
+	{
+		auto tx_result = db_.begin_transaction();
+		if (!tx_result)
+		{
+			return { false, tx_result.error() };
+		}
+
+		auto stmt_result = db_.prepare(std::format(
+			"SELECT 1 FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?;",
+			sqlite_config_.message_index_table
+		));
+		if (!stmt_result)
+		{
+			db_.rollback();
+			return { false, stmt_result.error() };
+		}
+
+		auto stmt = *stmt_result;
+		stmt->bind_text(1, lease.message_key);
+		stmt->bind_text(2, lease.lease_id);
+		stmt->bind_text(3, lease.lease_id);
+		stmt->bind_text(4, lease.consumer_id);
+		stmt->bind_int64(5, now);
+
+		int step_result = stmt->step();
+		if (step_result != SQLITE_ROW)
+		{
+			db_.rollback();
+			return { false, step_result == SQLITE_DONE
+				? "nack rejected: lease not held, already expired, or held by another consumer" : step_error(step_result) };
+		}
+
+		return move_message_to_file(lease.message_key, reason);
 	}
 	else
 	{
@@ -807,13 +892,14 @@ auto SQLiteAdapter::load_policy(const std::string& queue) -> std::tuple<std::opt
 			policy.dlq.enabled = dlq.value("enabled", true);
 			policy.dlq.queue = dlq.value("queue", "");
 			policy.dlq.retention_days = dlq.value("retentionDays", 14);
+			policy.dlq.restart_ttl_on_reprocess = dlq.value("restartTtlOnReprocess", true);
 		}
 
 		return { policy, std::nullopt };
 	}
 	catch (const json::exception& e)
 	{
-		return { std::nullopt, std::format("failed to parse policy: {}", e.what()) };
+		return { std::nullopt, parse_error("policy", e) };
 	}
 }
 
@@ -838,6 +924,7 @@ auto SQLiteAdapter::save_policy(const std::string& queue, const QueuePolicy& pol
 	policy_json["dlq"]["enabled"] = policy.dlq.enabled;
 	policy_json["dlq"]["queue"] = policy.dlq.queue;
 	policy_json["dlq"]["retentionDays"] = policy.dlq.retention_days;
+	policy_json["dlq"]["restartTtlOnReprocess"] = policy.dlq.restart_ttl_on_reprocess;
 
 	auto now = current_time_ms();
 	std::string policy_key = "policy:" + queue;
@@ -1156,6 +1243,142 @@ auto SQLiteAdapter::move_to_dlq(const std::string& message_key, const std::strin
 		return { false, "database is not open" };
 	}
 
+	return move_message_to_dlq(message_key, reason);
+}
+
+auto SQLiteAdapter::move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(db_mutex_);
+
+	if (!db_.is_open())
+	{
+		return { false, "database is not open" };
+	}
+
+	auto tx_result = db_.begin_transaction();
+	if (!tx_result)
+	{
+		return { false, tx_result.error() };
+	}
+
+	auto stmt_result = db_.prepare(std::format(
+		"SELECT 1 FROM {} WHERE message_key = ? AND state = 'inflight' AND lease_until <= ?;",
+		sqlite_config_.message_index_table
+	));
+	if (!stmt_result)
+	{
+		db_.rollback();
+		return { false, stmt_result.error() };
+	}
+
+	auto stmt = *stmt_result;
+	stmt->bind_text(1, message_key);
+	stmt->bind_int64(2, current_time_ms());
+
+	int step_result = stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_result == SQLITE_DONE ? "message has no expired lease" : step_error(step_result) };
+	}
+
+	return move_message_to_file(message_key, reason);
+}
+
+auto SQLiteAdapter::move_message_to_file(const std::string& message_key, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	auto index_stmt_result = db_.prepare(std::format(
+		"SELECT queue, priority, attempt, target_consumer_id FROM {} WHERE message_key = ?;",
+		sqlite_config_.message_index_table
+	));
+	if (!index_stmt_result)
+	{
+		db_.rollback();
+		return { false, index_stmt_result.error() };
+	}
+
+	auto index_stmt = *index_stmt_result;
+	index_stmt->bind_text(1, message_key);
+
+	int step_result = index_stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_error(step_result) };
+	}
+
+	const auto queue = index_stmt->column_text(0);
+	auto [message, read_error] = read_message(queue, message_key);
+	if (!message.has_value())
+	{
+		db_.rollback();
+		if (read_error->damaged)
+		{
+			return move_damaged_message(message_key, read_error->message);
+		}
+		return { false, read_error->message };
+	}
+
+	message->message_id = message_key.substr(message_key.rfind(':') + 1);
+	message->queue = queue;
+	message->priority = index_stmt->column_int(1);
+	message->attempt = index_stmt->column_int(2);
+	message->target_consumer_id = index_stmt->column_text(3);
+
+	auto [saved, save_error] = save_failed_message(failed_root_, *message, reason);
+	if (!saved)
+	{
+		db_.rollback();
+		return { false, save_error };
+	}
+
+	for (const auto& sql : { std::format("DELETE FROM {} WHERE message_key = ?;", sqlite_config_.message_index_table),
+			 std::format("DELETE FROM {} WHERE key = ?;", sqlite_config_.kv_table) })
+	{
+		auto stmt_result = db_.prepare(sql);
+		if (!stmt_result)
+		{
+			db_.rollback();
+			return { false, stmt_result.error() };
+		}
+
+		auto stmt = *stmt_result;
+		stmt->bind_text(1, message_key);
+		if (stmt->step() != SQLITE_DONE)
+		{
+			db_.rollback();
+			return { false, "failed to delete the saved message" };
+		}
+	}
+
+	auto commit_result = db_.commit();
+	if (!commit_result)
+	{
+		db_.rollback();
+		return { false, commit_result.error() };
+	}
+
+	return { true, std::nullopt };
+}
+
+auto SQLiteAdapter::move_damaged_message(const std::string& message_key, const std::string& cause)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	const auto reason = std::format("damaged message: {}", cause);
+	auto [moved, move_error] = move_message_to_dlq(message_key, reason);
+	if (!moved)
+	{
+		return { false, move_error };
+	}
+
+	Logger::handle().write(LogTypes::Error, std::format("Moved message {} to the DLQ: {}", message_key, reason));
+	return { true, std::nullopt };
+}
+
+auto SQLiteAdapter::move_message_to_dlq(const std::string& message_key, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
 	auto tx_result = db_.begin_transaction();
 	if (!tx_result)
 	{
@@ -1396,7 +1619,7 @@ auto SQLiteAdapter::list_dlq_messages(const std::string& queue, int32_t limit)
 	return { dlq_list, std::nullopt };
 }
 
-auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
+auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
@@ -1417,7 +1640,8 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 	// Reset state to ready, clear DLQ fields, reset attempt
 	std::string sql = std::format(
 		"UPDATE {} SET state = 'ready', lease_until = NULL, available_at = ?, "
-		"attempt = 0, dlq_reason = NULL, dlq_at = NULL WHERE message_key = ? AND state = 'dlq';",
+		"attempt = 0, dlq_reason = NULL, dlq_at = NULL, expired_at = CASE WHEN ? < 0 THEN expired_at ELSE ? END "
+		"WHERE message_key = ? AND state = 'dlq';",
 		sqlite_config_.message_index_table
 	);
 
@@ -1430,7 +1654,9 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 
 	auto stmt = *stmt_result;
 	stmt->bind_int64(1, now);
-	stmt->bind_text(2, message_key);
+	stmt->bind_int64(2, restart_ttl_sec);
+	stmt->bind_int64(3, restart_ttl_sec > 0 ? now + static_cast<int64_t>(restart_ttl_sec) * 1000 : 0);
+	stmt->bind_text(4, message_key);
 
 	if (stmt->step() != SQLITE_DONE)
 	{
@@ -1446,46 +1672,71 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 
 	// Also update kv to remove dlq fields
 	std::string kv_select_sql = std::format(
-		"SELECT value FROM {} WHERE key = ?;",
-		sqlite_config_.kv_table
+		"SELECT value, (SELECT expired_at FROM {} WHERE message_key = key) FROM {} WHERE key = ?;",
+		sqlite_config_.message_index_table, sqlite_config_.kv_table
 	);
 
 	auto kv_select_stmt_result = db_.prepare(kv_select_sql);
-	auto kv_select_stmt = kv_select_stmt_result.value_or(nullptr);
-	if (kv_select_stmt)
+	if (!kv_select_stmt_result)
 	{
-		kv_select_stmt->bind_text(1, message_key);
+		db_.rollback();
+		return { false, kv_select_stmt_result.error() };
+	}
 
-		if (kv_select_stmt->step() == SQLITE_ROW)
+	auto kv_select_stmt = *kv_select_stmt_result;
+	kv_select_stmt->bind_text(1, message_key);
+
+	int step_result = kv_select_stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_result == SQLITE_DONE ? "message not found in kv table" : step_error(step_result) };
+	}
+
+	const auto expired_at = kv_select_stmt->column_int64(1);
+	if (expired_at > 0 && expired_at <= now)
+	{
+		db_.rollback();
+		return { false, "DLQ message has expired" };
+	}
+
+	std::string value_json = kv_select_stmt->column_text(0);
+	try
+	{
+		// The next consume would only move a damaged message back to the DLQ.
+		json envelope = json::parse(value_json);
+		read_envelope(envelope, "");
+
+		envelope.erase("dlqReason");
+		envelope.erase("dlqAt");
+		envelope["attempt"] = 0;
+
+		std::string kv_update_sql = std::format(
+			"UPDATE {} SET value = ?, updated_at = ? WHERE key = ?;",
+			sqlite_config_.kv_table
+		);
+
+		auto kv_update_stmt_result = db_.prepare(kv_update_sql);
+		if (!kv_update_stmt_result)
 		{
-			std::string value_json = kv_select_stmt->column_text(0);
-			try
-			{
-				json envelope = json::parse(value_json);
-				envelope.erase("dlqReason");
-				envelope.erase("dlqAt");
-				envelope["attempt"] = 0;
-
-				std::string kv_update_sql = std::format(
-					"UPDATE {} SET value = ?, updated_at = ? WHERE key = ?;",
-					sqlite_config_.kv_table
-				);
-
-				auto kv_update_stmt_result = db_.prepare(kv_update_sql);
-				auto kv_update_stmt = kv_update_stmt_result.value_or(nullptr);
-				if (kv_update_stmt)
-				{
-					kv_update_stmt->bind_text(1, envelope.dump());
-					kv_update_stmt->bind_int64(2, now);
-					kv_update_stmt->bind_text(3, message_key);
-					kv_update_stmt->step();
-				}
-			}
-			catch (const json::exception&)
-			{
-				// Continue anyway
-			}
+			db_.rollback();
+			return { false, kv_update_stmt_result.error() };
 		}
+
+		auto kv_update_stmt = *kv_update_stmt_result;
+		kv_update_stmt->bind_text(1, envelope.dump());
+		kv_update_stmt->bind_int64(2, now);
+		kv_update_stmt->bind_text(3, message_key);
+		if (kv_update_stmt->step() != SQLITE_DONE)
+		{
+			db_.rollback();
+			return { false, "failed to update message for reprocess" };
+		}
+	}
+	catch (const json::exception& e)
+	{
+		db_.rollback();
+		return { false, parse_error("message", e) };
 	}
 
 	auto commit_result = db_.commit();
@@ -1509,12 +1760,6 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 
 	auto now = current_time_ms();
 
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { 0, tx_result.error() };
-	}
-
 	// Get expired message keys for kv table cleanup
 	std::string select_sql = std::format(
 		"SELECT message_key FROM {} WHERE expired_at > 0 AND expired_at <= ? AND state IN ('ready', 'delayed');",
@@ -1524,7 +1769,6 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 	auto select_stmt_result = db_.prepare(select_sql);
 	if (!select_stmt_result)
 	{
-		db_.rollback();
 		return { 0, select_stmt_result.error() };
 	}
 
@@ -1539,63 +1783,10 @@ auto SQLiteAdapter::purge_expired_messages(void) -> std::tuple<int32_t, std::opt
 	}
 	if (step_result != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { 0, step_error(step_result) };
 	}
 
-	if (expired_keys.empty())
-	{
-		db_.rollback();
-		return { 0, std::nullopt };
-	}
-
-	// Delete from msg_index
-	std::string delete_idx_sql = std::format(
-		"DELETE FROM {} WHERE expired_at > 0 AND expired_at <= ? AND state IN ('ready', 'delayed');",
-		sqlite_config_.message_index_table
-	);
-
-	auto del_idx_stmt_result = db_.prepare(delete_idx_sql);
-	if (!del_idx_stmt_result)
-	{
-		db_.rollback();
-		return { 0, del_idx_stmt_result.error() };
-	}
-
-	auto del_idx_stmt = *del_idx_stmt_result;
-	del_idx_stmt->bind_int64(1, now);
-
-	if (del_idx_stmt->step() != SQLITE_DONE)
-	{
-		db_.rollback();
-		return { 0, "failed to delete expired messages from index" };
-	}
-
-	// Delete from kv table
-	for (const auto& key : expired_keys)
-	{
-		std::string delete_kv_sql = std::format(
-			"DELETE FROM {} WHERE key = ?;",
-			sqlite_config_.kv_table
-		);
-
-		auto kv_stmt_result = db_.prepare(delete_kv_sql);
-		auto kv_stmt = kv_stmt_result.value_or(nullptr);
-		if (kv_stmt)
-		{
-			kv_stmt->bind_text(1, key);
-			kv_stmt->step();
-		}
-	}
-
-	auto commit_result2 = db_.commit();
-	if (!commit_result2)
-	{
-		db_.rollback();
-		return { 0, commit_result2.error() };
-	}
-
-	return { static_cast<int32_t>(expired_keys.size()), std::nullopt };
+	return purge_message_rows(db_, sqlite_config_, expired_keys);
 }
 
 auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>>
@@ -1607,12 +1798,6 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 		return { 0, "database is not open" };
 	}
 
-	auto tx_result = db_.begin_transaction();
-	if (!tx_result)
-	{
-		return { 0, tx_result.error() };
-	}
-
 	// DLQ entries with a recorded dlq_at at or before the cutoff are past retention. (D-07)
 	std::string select_sql = std::format(
 		"SELECT message_key FROM {} WHERE queue = ? AND state = 'dlq' AND dlq_at > 0 AND dlq_at <= ?;",
@@ -1622,7 +1807,6 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 	auto select_stmt_result = db_.prepare(select_sql);
 	if (!select_stmt_result)
 	{
-		db_.rollback();
 		return { 0, select_stmt_result.error() };
 	}
 
@@ -1638,60 +1822,8 @@ auto SQLiteAdapter::purge_dlq_messages(const std::string& queue, int64_t older_t
 	}
 	if (step_result != SQLITE_DONE)
 	{
-		db_.rollback();
 		return { 0, step_error(step_result) };
 	}
 
-	if (keys.empty())
-	{
-		db_.rollback();
-		return { 0, std::nullopt };
-	}
-
-	std::string delete_idx_sql = std::format(
-		"DELETE FROM {} WHERE queue = ? AND state = 'dlq' AND dlq_at > 0 AND dlq_at <= ?;",
-		sqlite_config_.message_index_table
-	);
-
-	auto del_stmt_result = db_.prepare(delete_idx_sql);
-	if (!del_stmt_result)
-	{
-		db_.rollback();
-		return { 0, del_stmt_result.error() };
-	}
-
-	auto del_stmt = *del_stmt_result;
-	del_stmt->bind_text(1, queue);
-	del_stmt->bind_int64(2, older_than_ms);
-
-	if (del_stmt->step() != SQLITE_DONE)
-	{
-		db_.rollback();
-		return { 0, "failed to delete dlq messages from index" };
-	}
-
-	for (const auto& key : keys)
-	{
-		std::string delete_kv_sql = std::format(
-			"DELETE FROM {} WHERE key = ?;",
-			sqlite_config_.kv_table
-		);
-
-		auto kv_stmt_result = db_.prepare(delete_kv_sql);
-		auto kv_stmt = kv_stmt_result.value_or(nullptr);
-		if (kv_stmt)
-		{
-			kv_stmt->bind_text(1, key);
-			kv_stmt->step();
-		}
-	}
-
-	auto commit_result = db_.commit();
-	if (!commit_result)
-	{
-		db_.rollback();
-		return { 0, commit_result.error() };
-	}
-
-	return { static_cast<int32_t>(keys.size()), std::nullopt };
+	return purge_message_rows(db_, sqlite_config_, keys);
 }

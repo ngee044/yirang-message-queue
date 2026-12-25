@@ -5,11 +5,18 @@
 #include "SQLiteAdapter.h"
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -107,6 +114,57 @@ protected:
 		{
 			std::filesystem::current_path(original_cwd_);
 		}
+	}
+
+	auto enqueue_and_lease(const MessageEnvelope& envelope, int32_t visibility_timeout_sec) -> LeaseToken
+	{
+		EXPECT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		const auto result = backend_->lease_next(envelope.queue, "worker", visibility_timeout_sec);
+		EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		return result.lease.value_or(LeaseToken{});
+	}
+
+	auto expect_messages(uint64_t ready, uint64_t inflight, uint64_t dlq) -> void
+	{
+		const auto [metrics, error] = backend_->metrics("contract-q");
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.ready, ready);
+		EXPECT_EQ(metrics.inflight, inflight);
+		EXPECT_EQ(metrics.delayed, 0u);
+		EXPECT_EQ(metrics.dlq, dlq);
+	}
+
+	// All files in the folder for failed messages, also temporary ones
+	auto failed_files(void) -> std::vector<std::filesystem::path>
+	{
+		std::vector<std::filesystem::path> files;
+		for (std::error_code ec; const auto& entry : std::filesystem::recursive_directory_iterator(config_.failed_root, ec))
+		{
+			if (!entry.is_directory())
+			{
+				files.push_back(entry.path());
+			}
+		}
+		return files;
+	}
+
+	auto failed_file(const MessageEnvelope& envelope) -> std::filesystem::path
+	{
+		return std::filesystem::path(config_.failed_root) / envelope.queue / (envelope.message_id + ".json");
+	}
+
+	auto expect_saved(const MessageEnvelope& envelope, int32_t attempt, const std::string& reason) -> void
+	{
+		ASSERT_EQ(failed_files(), std::vector{ failed_file(envelope) });
+		std::ifstream file(failed_file(envelope));
+		auto saved = nlohmann::json::parse(file);
+		EXPECT_LE(std::abs(make_envelope().created_at_ms - saved["savedAt"].get<int64_t>()), 60000);
+		saved.erase("savedAt");
+		EXPECT_EQ(saved, nlohmann::json({ { "messageKey", envelope.key }, { "messageId", envelope.message_id }, { "queue", envelope.queue },
+			{ "payload", envelope.payload_json }, { "attributes", envelope.attributes_json }, { "priority", envelope.priority },
+			{ "attempt", attempt }, { "createdAt", envelope.created_at_ms }, { "targetConsumerId", envelope.target_consumer_id },
+			{ "reason", reason } }));
+		std::filesystem::remove(failed_file(envelope));
 	}
 
 	std::filesystem::path original_cwd_;
@@ -347,6 +405,7 @@ TEST_P(BackendContractTest, PolicySaveLoad)
 	policy.dlq.enabled = true;
 	policy.dlq.queue = "test-dlq";
 	policy.dlq.retention_days = 7;
+	policy.dlq.restart_ttl_on_reprocess = false;
 
 	auto [save_ok, save_error] = backend_->save_policy("contract-q", policy);
 	ASSERT_TRUE(save_ok) << save_error.value_or("");
@@ -359,6 +418,46 @@ TEST_P(BackendContractTest, PolicySaveLoad)
 	EXPECT_EQ(loaded->retry.limit, 3);
 	EXPECT_EQ(loaded->retry.backoff, "exponential");
 	EXPECT_EQ(loaded->dlq.enabled, true);
+	EXPECT_FALSE(loaded->dlq.restart_ttl_on_reprocess);
+}
+
+// TC-CONTRACT-21
+TEST_P(BackendContractTest, RestartTtlSettingSurvivesReopen)
+{
+	const auto reload = [this]() -> std::optional<QueuePolicy>
+	{
+		backend_->close();
+		EXPECT_TRUE(std::get<0>(backend_->open(config_)));
+		return std::get<0>(backend_->load_policy("contract-q"));
+	};
+
+	QueuePolicy policy;
+	policy.dlq.restart_ttl_on_reprocess = false;
+	ASSERT_TRUE(std::get<0>(backend_->save_policy("contract-q", policy)));
+	const auto saved = reload();
+	ASSERT_TRUE(saved.has_value());
+	EXPECT_FALSE(saved->dlq.restart_ttl_on_reprocess);
+
+	// A policy that was saved before the setting existed
+	const std::string setting = "restartTtlOnReprocess";
+	if (GetParam() == TestBackendType::FileSystem)
+	{
+		const auto path = std::filesystem::path(config_.filesystem.root) / "meta/policy_contract-q.json";
+		std::ifstream file(path);
+		std::string content(std::istreambuf_iterator<char>(file), {});
+		const auto position = content.find(setting);
+		ASSERT_NE(position, std::string::npos);
+		std::ofstream(path) << content.replace(position, setting.size(), "removed");
+	}
+	else
+	{
+		DataBase::SQLite database;
+		ASSERT_TRUE(database.open(config_.sqlite.db_path));
+		ASSERT_TRUE(database.execute(std::format("UPDATE kv SET value = replace(value, '{}', 'removed');", setting)));
+	}
+	const auto old = reload();
+	ASSERT_TRUE(old.has_value());
+	EXPECT_TRUE(old->dlq.restart_ttl_on_reprocess);
 }
 
 // ============================================================
@@ -516,6 +615,275 @@ TEST_P(BackendContractTest, RejectExpiredLeaseBeforeSweep)
 	EXPECT_EQ(expired.front().attempt, 1);
 }
 
+// TC-CONTRACT-20: Redrive must not report success for a message that the next TTL purge deletes
+TEST_P(BackendContractTest, ReprocessRefusesExpiredMessage)
+{
+	const auto now_ms = []() { return make_envelope().created_at_ms; };
+	const auto move_to_dlq = [&](int64_t expired_at_ms) -> std::string
+	{
+		auto envelope = make_envelope("contract-q");
+		envelope.expired_at_ms = expired_at_ms;
+		EXPECT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		const auto result = backend_->lease_next(envelope.queue, "worker", 30);
+		EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_TRUE(std::get<0>(backend_->nack(result.lease.value_or(LeaseToken{}), "failed", false)));
+		return envelope.key;
+	};
+	const auto expect_messages = [&](uint64_t dlq, uint64_t ready)
+	{
+		const auto [metrics, error] = backend_->metrics("contract-q");
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.dlq, dlq);
+		EXPECT_EQ(metrics.ready, ready);
+	};
+
+	// An expired message is not delivered, so the time has to run out in the DLQ.
+	const auto expires_at = now_ms() + 500;
+	const auto expired_key = move_to_dlq(expires_at);
+	while (now_ms() < expires_at)
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	const auto [expired_ok, expired_error] = backend_->reprocess_dlq_message(expired_key);
+	EXPECT_FALSE(expired_ok);
+	EXPECT_EQ(expired_error, "DLQ message has expired");
+	expect_messages(1, 0);
+	const auto [listed, list_error] = backend_->list_dlq_messages("contract-q", 10);
+	ASSERT_EQ(listed.size(), 1u) << list_error.value_or("");
+	EXPECT_EQ(listed.front().reason, "failed");
+	EXPECT_EQ(listed.front().attempt, 1);
+
+	for (const auto expired_at_ms : { int64_t{ 0 }, now_ms() + 60000 })
+	{
+		const auto key = move_to_dlq(expired_at_ms);
+		const auto [ok, error] = backend_->reprocess_dlq_message(key);
+		EXPECT_TRUE(ok) << error.value_or("");
+		expect_messages(1, 1);
+		const auto result = backend_->lease_next("contract-q", "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.lease->message_key, key);
+		EXPECT_TRUE(std::get<0>(backend_->ack(*result.lease)));
+	}
+}
+
+// TC-CONTRACT-22
+TEST_P(BackendContractTest, ReprocessRestartsTtl)
+{
+	const auto now_ms = []() { return make_envelope().created_at_ms; };
+	std::vector<std::string> keys;
+	const auto expires_at = now_ms() + 1500;
+	for (const auto expired_at_ms : { expires_at, expires_at, expires_at, int64_t{ 0 } })
+	{
+		auto envelope = make_envelope("contract-q");
+		envelope.expired_at_ms = expired_at_ms;
+		ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		const auto result = backend_->lease_next(envelope.queue, "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		ASSERT_TRUE(std::get<0>(backend_->nack(*result.lease, "failed", false)));
+		keys.push_back(envelope.key);
+	}
+	const auto reprocess = [&](const std::string& key, int32_t restart_ttl_sec)
+	{
+		const auto [ok, error] = backend_->reprocess_dlq_message(key, restart_ttl_sec);
+		EXPECT_TRUE(ok) << error.value_or("");
+	};
+	const auto expect_delivery = [&](const std::string& key)
+	{
+		const auto result = backend_->lease_next("contract-q", "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.lease->message_key, key);
+		EXPECT_EQ(result.message->attempt, 1);
+		EXPECT_TRUE(std::get<0>(backend_->ack(*result.lease)));
+	};
+	const auto wait_until = [&](int64_t time_ms)
+	{
+		while (now_ms() <= time_ms)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	};
+
+	wait_until(expires_at);
+	reprocess(keys[0], 60);
+	expect_delivery(keys[0]);
+
+	// The new TTL applies to a message that expired before as well as to one that had none. With 0 there is none.
+	reprocess(keys[1], 1);
+	reprocess(keys[3], 1);
+	reprocess(keys[2], 0);
+	wait_until(now_ms() + 1000);
+	const auto [purged, error] = backend_->purge_expired_messages();
+	EXPECT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(purged, 2);
+	expect_delivery(keys[2]);
+	EXPECT_FALSE(backend_->lease_next("contract-q", "worker", 30).leased);
+}
+
+// TC-CONTRACT-23
+TEST_P(BackendContractTest, MoveToFileSavesMessageAndRemovesIt)
+{
+	auto envelope = make_envelope("contract-q", R"({"text":"온도 \"높음\"\n","path":"C:\\"})", 5, "worker");
+	envelope.attributes_json = R"({"source":"라인-2"})";
+	const auto lease = enqueue_and_lease(envelope, 0);
+
+	const auto [ok, error] = backend_->move_to_file(envelope.key, "retry limit exceeded (attempt 1)");
+	EXPECT_TRUE(ok) << error.value_or("");
+	expect_saved(envelope, 1, "retry limit exceeded (attempt 1)");
+	expect_messages(0, 0, 0);
+
+	// The store keeps nothing of the message, neither a file nor a row.
+	for (const auto& entry : std::filesystem::recursive_directory_iterator(temp_dir_->path()))
+	{
+		EXPECT_EQ(entry.path().filename().string().find(envelope.message_id), std::string::npos) << entry.path();
+	}
+	if (GetParam() != TestBackendType::FileSystem)
+	{
+		DataBase::SQLite database;
+		ASSERT_TRUE(database.open(config_.sqlite.db_path));
+		EXPECT_EQ(database.query("SELECT (SELECT COUNT(*) FROM kv) + (SELECT COUNT(*) FROM msg_index);")->rows.at(0).at(0), "0");
+	}
+
+	EXPECT_FALSE(std::get<0>(backend_->ack(lease)));
+	EXPECT_FALSE(std::get<0>(backend_->nack(lease, "late", true)));
+	EXPECT_FALSE(std::get<0>(backend_->move_to_file(envelope.key, "again")));
+	EXPECT_TRUE(failed_files().empty());
+}
+
+// TC-CONTRACT-24
+TEST_P(BackendContractTest, NackAtRetryLimitWithoutDlqSavesMessage)
+{
+	const auto envelope = make_envelope("contract-q");
+	const auto first = enqueue_and_lease(envelope, 30);
+	EXPECT_TRUE(std::get<0>(backend_->nack(first, "first", true, 2, false)));
+	expect_messages(1, 0, 0);
+
+	const auto result = backend_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+	auto foreign = *result.lease;
+	foreign.consumer_id = "other";
+	EXPECT_FALSE(std::get<0>(backend_->nack(first, "stale", true, 2, false)));
+	EXPECT_FALSE(std::get<0>(backend_->nack(foreign, "foreign", true, 2, false)));
+	EXPECT_TRUE(failed_files().empty());
+	expect_messages(0, 1, 0);
+
+	const auto [ok, error] = backend_->nack(*result.lease, "second", true, 2, false);
+	EXPECT_TRUE(ok) << error.value_or("");
+	expect_saved(envelope, 2, "second");
+	expect_messages(0, 0, 0);
+
+	const auto late = make_envelope("contract-q");
+	EXPECT_FALSE(std::get<0>(backend_->nack(enqueue_and_lease(late, 0), "late", true, 1, false)));
+	EXPECT_TRUE(failed_files().empty());
+	expect_messages(0, 1, 0);
+
+	// An explicit rejection goes to the DLQ even if it is disabled, and so does every message at its limit if it is not.
+	EXPECT_TRUE(std::get<0>(backend_->nack(enqueue_and_lease(make_envelope("contract-q"), 30), "rejected", false, 1, false)));
+	EXPECT_TRUE(std::get<0>(backend_->nack(enqueue_and_lease(make_envelope("contract-q"), 30), "limit", true, 1, true)));
+	EXPECT_TRUE(failed_files().empty());
+	expect_messages(0, 1, 2);
+}
+
+// TC-CONTRACT-25
+TEST_P(BackendContractTest, MessageThatCannotBeSavedStays)
+{
+	const auto expired = make_envelope("contract-q");
+	enqueue_and_lease(expired, 0);
+	const auto held = make_envelope("contract-q");
+	const auto lease = enqueue_and_lease(held, 30);
+	const auto expect_kept = [&](const std::string& problem)
+	{
+		SCOPED_TRACE(problem);
+		const auto [swept, sweep_error] = backend_->move_to_file(expired.key, "swept");
+		EXPECT_FALSE(swept);
+		EXPECT_TRUE(sweep_error.has_value());
+		const auto [ok, error] = backend_->nack(lease, "failed", true, 1, false);
+		EXPECT_FALSE(ok);
+		EXPECT_TRUE(error.has_value());
+		expect_messages(0, 2, 0);
+		EXPECT_TRUE(std::ranges::none_of(failed_files(), [](const auto& path) { return path.extension() == ".tmp"; }));
+	};
+
+	std::ofstream(config_.failed_root) << "not a folder";
+	expect_kept("file in place of the folder");
+	std::filesystem::remove(config_.failed_root);
+
+	for (const auto& envelope : { expired, held })
+	{
+		std::filesystem::create_directories(failed_file(envelope) / "kept");
+	}
+	expect_kept("folder in place of the file");
+	std::filesystem::remove_all(config_.failed_root);
+
+	const auto folder = std::exchange(config_.failed_root, "");
+	backend_->close();
+	ASSERT_TRUE(std::get<0>(backend_->open(config_)));
+	expect_kept("no folder configured");
+	config_.failed_root = folder;
+	backend_->close();
+	ASSERT_TRUE(std::get<0>(backend_->open(config_)));
+
+	EXPECT_TRUE(std::get<0>(backend_->move_to_file(expired.key, "swept")));
+	expect_saved(expired, 1, "swept");
+	EXPECT_TRUE(std::get<0>(backend_->nack(lease, "failed", true, 1, false)));
+	expect_saved(held, 1, "failed");
+	expect_messages(0, 0, 0);
+}
+
+// TC-CONTRACT-26: the consumer may have extended its lease, or got a new one, since the sweep listed the expired ones.
+TEST_P(BackendContractTest, MoveToFileRefusesMessageWithoutExpiredLease)
+{
+	const auto envelope = make_envelope("contract-q");
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+	EXPECT_FALSE(std::get<0>(backend_->move_to_file(envelope.key, "ready")));
+	expect_messages(1, 0, 0);
+
+	const auto result = backend_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+	EXPECT_FALSE(std::get<0>(backend_->move_to_file(envelope.key, "held")));
+	EXPECT_TRUE(failed_files().empty());
+	EXPECT_TRUE(std::get<0>(backend_->ack(*result.lease)));
+}
+
+// TC-CONTRACT-27: saving it would fail at every interval.
+TEST_P(BackendContractTest, DamagedMessageAtRetryLimitGoesToDlq)
+{
+	const auto damage = [this](const MessageEnvelope& envelope)
+	{
+		if (GetParam() == TestBackendType::SQLite)
+		{
+			DataBase::SQLite database;
+			ASSERT_TRUE(database.open(config_.sqlite.db_path));
+			ASSERT_TRUE(database.execute(std::format("UPDATE kv SET value = '{{}}' WHERE key = '{}';", envelope.key)));
+			return;
+		}
+		const auto folder = GetParam() == TestBackendType::Hybrid ? std::filesystem::path("data/payloads/contract-q/active")
+																  : std::filesystem::path(config_.filesystem.root) / "contract-q/processing";
+		std::ofstream(folder / (envelope.message_id + ".json")) << "{}";
+	};
+
+	const auto expired = make_envelope("contract-q");
+	enqueue_and_lease(expired, 0);
+	damage(expired);
+	const auto [swept, sweep_error] = backend_->move_to_file(expired.key, "swept");
+	EXPECT_TRUE(swept) << sweep_error.value_or("");
+	expect_messages(0, 0, 1);
+
+	const auto held = make_envelope("contract-q");
+	const auto lease = enqueue_and_lease(held, 30);
+	damage(held);
+	const auto [ok, error] = backend_->nack(lease, "failed", true, 1, false);
+	EXPECT_TRUE(ok) << error.value_or("");
+	expect_messages(0, 0, 2);
+	EXPECT_TRUE(failed_files().empty());
+
+	const auto [dlq, dlq_error] = backend_->list_dlq_messages("contract-q", 10);
+	ASSERT_EQ(dlq.size(), 2u) << dlq_error.value_or("");
+	for (const auto& message : dlq)
+	{
+		EXPECT_TRUE(message.reason.starts_with("damaged message: ")) << message.reason;
+	}
+}
+
 // The FileSystem backend has no database.
 using DatabaseContractTest = BackendContractTest;
 
@@ -542,6 +910,7 @@ TEST_P(DatabaseContractTest, DamagedDatabaseIsReported)
 	EXPECT_TRUE(std::get<1>(backend_->purge_expired_messages()).has_value());
 	EXPECT_TRUE(std::get<1>(backend_->purge_dlq_messages(envelope.queue, envelope.created_at_ms)).has_value());
 	EXPECT_TRUE(std::get<1>(backend_->load_policy(envelope.queue)).has_value());
+	EXPECT_TRUE(std::get<1>(backend_->move_to_file(envelope.key, "swept")).has_value());
 	// A transaction that a failed purge left open would fail this one with another error.
 	EXPECT_EQ(backend_->lease_next(envelope.queue, "worker", 30).error, "cannot read database : database disk image is malformed");
 }

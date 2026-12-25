@@ -3,6 +3,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 import json
 import os
@@ -12,6 +13,7 @@ import resource
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -74,13 +76,18 @@ class Daemon:
                 {"field": "deviceId", "type": "pattern", "value": "^[^ ]+$"},
             ],
         }
-        names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
-                 "delay", "ttl", "concurrent", "batch", "damaged", "restart", "background"]
+        names = ["cli", "invalid", "owner", "route", "retry", "no-dlq", "expiry", "extension",
+                 "delay", "ttl", "ttl-kept", "concurrent", "batch", "damaged", "restart", "background"]
         names.extend(extra_queues)
         config["queues"] = []
         for name in names:
             queue_policy = copy.deepcopy(policy)
-            queue_policy["ttlSec"] = 1 if name == "ttl" else 0
+            queue_policy["ttlSec"] = 1 if name in ("ttl", "ttl-kept") else 0
+            if name == "ttl-kept":
+                queue_policy["dlq"]["restartTtlOnReprocess"] = False
+            if name == "no-dlq":
+                queue_policy["dlq"]["enabled"] = False
+                queue_policy["retry"]["limit"] = 1
             config["queues"].append({"name": name, "policy": queue_policy, "messageSchema": schema})
         (root / "main_mq_configuration.json").write_text(json.dumps(config))
         (root / "ipc/requests").mkdir(parents=True)
@@ -126,6 +133,11 @@ class Daemon:
             raise AssertionError("daemon did not stop within 5 seconds") from None
         self.process = None
         check(code == 0, f"daemon shutdown exit code: {code}")
+
+    def kill(self):
+        self.process.kill()
+        self.process.wait(timeout=5)
+        self.process = None
 
     def cleanup(self):
         if self.process is not None and self.process.poll() is None:
@@ -308,6 +320,28 @@ def nack_dlq(mq):
     mq.settle("ack", result)
     mq.reject("reprocess", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
     mq.empty("retry")
+    # Without a DLQ, the message is saved as a file. An explicit rejection is still kept in the store.
+    key = mq.publish("no-dlq", marker, attributes=json.dumps(attributes))
+    mq.settle("nack", mq.lease("no-dlq", key), requeue=True, reason="재시도 한도")
+    saved = take_failed_message(mq, "no-dlq", key)
+    check(saved["reason"] == "재시도 한도" and json.loads(saved["attributes"]) == attributes, f"wrong saved message: {saved}")
+    check(json.loads(saved["payload"]) == {"deviceId": marker}, f"payload changed in the file: {saved}")
+    mq.empty("no-dlq")
+    key = mq.publish("no-dlq")
+    mq.settle("nack", mq.lease("no-dlq", key), requeue=False)
+    check(mq.state("no-dlq", dlq=1), "rejected message not in the DLQ")
+    mq.ok("reprocess", {"messageKey": key})
+    mq.settle("ack", mq.lease("no-dlq", key))
+    mq.empty("no-dlq")
+
+
+def take_failed_message(mq, queue, key):
+    path = mq.root / "data/failed" / queue / f"{key.rsplit(':', 1)[1]}.json"
+    check(list(path.parent.iterdir()) == [path], "message not saved alone")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    check(saved["messageKey"] == key and saved["queue"] == queue and saved["attempt"] == 1, f"wrong saved message: {saved}")
+    path.unlink()
+    return saved
 
 
 def expired_lease(mq):
@@ -322,6 +356,12 @@ def expired_lease(mq):
     check(mq.state("expiry", inflight=1), "stale token changed current lease")
     mq.settle("ack", current)
     mq.empty("expiry")
+    key = mq.publish("no-dlq")
+    old = mq.lease("no-dlq", key, visibility=1)
+    eventually(lambda: mq.state("no-dlq"), "message at its retry limit leaves the store")
+    check("retry limit exceeded" in take_failed_message(mq, "no-dlq", key)["reason"], "wrong reason in the file")
+    mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
+    mq.empty("no-dlq")
 
 
 def extended_lease(mq):
@@ -346,6 +386,27 @@ def delay_ttl(mq):
     mq.publish("ttl", "expires-delayed", delayMs=60000)
     eventually(lambda: mq.state("ttl"), "TTL purge of ready and delayed", timeout=8)
     mq.empty("ttl")
+    # The TTL of a message in the DLQ runs out as well. Reprocessing starts it again, unless the policy says otherwise.
+    dead = {queue: mq.publish(queue, "dead") for queue in ("ttl", "ttl-kept")}
+    for queue, key in dead.items():
+        mq.settle("nack", mq.lease(queue, key), requeue=False)
+    time.sleep(1.1)
+    mq.ok("reprocess_dlq", {"messageKey": dead["ttl"]})
+    mq.settle("ack", mq.lease("ttl", dead["ttl"]))
+    mq.empty("ttl")
+    key = dead["ttl-kept"]
+    mq.reject("reprocess_dlq", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
+    check(mq.state("ttl-kept", dlq=1), "refused message left the DLQ")
+    # No command deletes a message from the DLQ, so its expiry is removed to empty the queue.
+    stored = next((mq.root / "data/fs").rglob(key.rsplit(":", 1)[1] + ".json"), None)
+    if stored:
+        stored.write_text(json.dumps({**json.loads(stored.read_text()), "expiredAt": 0}))
+    else:
+        with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+            database.execute("UPDATE msg_index SET expired_at = 0 WHERE message_key = ?", (key,))
+    mq.ok("reprocess_dlq", {"messageKey": key})
+    mq.settle("ack", mq.lease("ttl-kept", key))
+    mq.empty("ttl-kept")
 
 
 def concurrent_consumers(mq):
@@ -398,13 +459,55 @@ def malformed_stale(mq):
     if stored and UNREADABLE.exists():
         kept = stored.rename(stored.with_suffix(".kept"))
         stored.symlink_to(UNREADABLE)
-        mq.reject("consume", {"queue": "damaged", "consumerId": "worker"}, "ERR_INTERNAL_ERROR")
-        kept.replace(stored)
+        if stored.parent.name == "active":
+            check(mq.consume("damaged")["message"] is None, "unreadable message delivered")
+            kept.replace(stored.parent.with_name("dlq") / stored.name)
+            mq.ok("reprocess_dlq", {"messageKey": key})
+        else:
+            mq.reject("consume", {"queue": "damaged", "consumerId": "worker"}, "ERR_INTERNAL_ERROR")
+            kept.replace(stored)
     check(mq.state("damaged", ready=1), "message lost beside links")
     mq.settle("ack", mq.lease("damaged", key))
     mq.empty("damaged")
     for link in links:
         link.unlink()
+    damaged_message(mq)
+
+
+def damaged_message(mq):
+    """A damaged message must not hold up the one behind it, and is delivered once it has been repaired."""
+    key = mq.publish("damaged", "first", priority=1)
+    after = mq.publish("damaged", "second")
+    name = key.rsplit(":", 1)[1] + ".json"
+    stored = next((mq.root / "data").rglob(name), None)
+    if stored:
+        content = stored.read_bytes()
+        stored.write_text("{")
+    else:
+        with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+            content = database.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()[0]
+            database.execute("UPDATE kv SET value = '{' WHERE key = ?", (key,))
+    mq.settle("ack", mq.lease("damaged", after))
+    if stored and stored.exists():
+        # The FileSystem store passes over the file, which stays where it is.
+        check(mq.state("damaged", ready=1), "damaged message lost")
+        stored.write_bytes(content)
+    else:
+        check(mq.state("damaged", dlq=1), "damaged message not in the DLQ")
+        entry = mq.ok("list_dlq", {"queue": "damaged"})["messages"][0]
+        check(entry["messageKey"] == key and entry["reason"].startswith("damaged message: "), f"wrong DLQ entry: {entry}")
+        mq.reject("reprocess_dlq", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
+        if stored:
+            (stored.parent.with_name("dlq") / name).write_bytes(content)
+        else:
+            with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+                database.execute("UPDATE kv SET value = ? WHERE key = ?", (content, key))
+        mq.ok("reprocess_dlq", {"messageKey": key})
+    result = mq.lease("damaged", key)
+    check(result["message"]["attempt"] == 1, "damaged message counted as delivered")
+    check(result["message"]["payload"] == {"deviceId": "first"}, "payload lost with the repair")
+    mq.settle("ack", result)
+    mq.empty("damaged")
 
 
 def restart(mq):
@@ -418,6 +521,24 @@ def restart(mq):
     mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
     mq.settle("ack", current)
     mq.empty("restart")
+
+
+def stop_during_start(mq):
+    """Send SIGTERM as soon as the daemon has made its last mailbox folder, before it answers requests."""
+    dead = mq.root / "ipc/dead"
+    shutil.rmtree(dead)
+    with subprocess.Popen([str(mq.root / "MainMQ")], cwd=mq.root, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            deadline = time.monotonic() + 5
+            # Do not sleep here, or the daemon has finished starting before the signal is sent.
+            while not dead.exists():
+                check(process.poll() is None and time.monotonic() < deadline, "daemon did not make its mailbox folders")
+            process.terminate()
+            output = process.communicate(timeout=10)[0]
+        finally:
+            process.kill()
+    check(process.returncode == 0 and "Yi-Rang MQ stopped." in output,
+          f"daemon stopped during startup ended with {process.returncode}: {output}")
 
 
 def client_timeout(mq):
@@ -442,14 +563,22 @@ def client_timeout(mq):
     done = subprocess.run([str(mq.root / "MainMQ")], **gone(mq.root), capture_output=True, text=True, timeout=5)
     check(done.returncode == 1 and "Failed to initialize backend" in done.stdout,
           f"daemon without a working folder ended with {done.returncode}: {done.stdout}{done.stderr}")
+    # A file in place of the mailbox folder: the daemon must still say why it ends.
+    mailbox = mq.root / "ipc"
+    kept = mailbox.rename(mq.root / "ipc.kept")
+    mailbox.touch()
+    done = subprocess.run([str(mq.root / "MainMQ")], cwd=mq.root, capture_output=True, text=True, timeout=5)
+    check(done.returncode == 1 and "Failed to start MailboxHandler: failed to create directory" in done.stdout,
+          f"daemon without a mailbox folder ended with {done.returncode}: {done.stdout}{done.stderr}")
+    mailbox.unlink()
+    kept.rename(mailbox)
+    stop_during_start(mq)
     # A configuration that cannot be read leaves the daemon with its defaults.
     config = mq.root / "main_mq_configuration.json"
     kept = config.rename(config.with_suffix(".kept"))
     for target in (config.name, UNREADABLE):
         config.symlink_to(target)
         mq.start()
-        # The daemon may answer just before it handles SIGTERM, so do not stop it at once.
-        mq.cli("yirangmq-cli-publisher", "health")
         mq.stop()
         config.unlink()
     kept.replace(config)
@@ -910,8 +1039,159 @@ def agent_scenarios(binary_dir, backends):
     return failed
 
 
+def take(mq, queue, key):
+    """Consume the message, which was published with the name of its queue as the marker, and acknowledge it."""
+    result = mq.lease(queue, key)
+    check(result["message"]["payload"] == {"deviceId": queue}, f"payload changed: {result}")
+    mq.settle("ack", result)
+
+
+def lost_commits(mq):
+    """A power cut can take back the last commits of the database but not the file moves that belong to them."""
+    keys = {queue: mq.publish(queue, queue) for queue in ("acked", "nacked", "reprocessed")}
+    mq.settle("nack", mq.lease("reprocessed", keys["reprocessed"]), requeue=False)
+    leases = {queue: mq.lease(queue, keys[queue], visibility=2) for queue in ("acked", "nacked")}
+    database = {path: path.read_bytes() for path in (mq.root / "data").glob("test.db*")}
+    mq.settle("ack", leases["acked"])
+    mq.settle("nack", leases["nacked"], requeue=False)
+    mq.ok("reprocess", {"messageKey": keys["reprocessed"]})
+    mq.kill()
+    for path, content in database.items():
+        path.write_bytes(content)
+
+    def reprocessed():
+        check(mq.state("reprocessed", dlq=1), "the commit of the reprocess was not lost")
+        mq.ok("reprocess", {"messageKey": keys["reprocessed"]})
+        take(mq, "reprocessed", keys["reprocessed"])
+        mq.empty("reprocessed")
+
+    def acked():
+        eventually(lambda: mq.state("acked", ready=1), "end of the lease whose ACK was lost")
+        take(mq, "acked", mq.publish("acked", "acked"))
+        mq.empty("acked")
+
+    def nacked():
+        eventually(lambda: mq.state("nacked", ready=1), "end of the lease whose NACK was lost")
+        take(mq, "nacked", mq.publish("nacked", "nacked"))
+        check(mq.state("nacked", dlq=1), "message not in the DLQ")
+        mq.ok("reprocess", {"messageKey": keys["nacked"]})
+        take(mq, "nacked", keys["nacked"])
+        mq.empty("nacked")
+
+    return [reprocessed, acked, nacked, mq.stop]
+
+
+def misplaced_leases(mq):
+    """A message is moved before its lease file is written, and again before that file is deleted."""
+    keys = {queue: mq.publish(queue, queue) for queue in ("unleased", "acked")}
+    leases = {queue: mq.lease(queue, key, visibility=2) for queue, key in keys.items()}
+    unwritten, undeleted = (mq.root / "data/fs/meta/leases" / f"{key.replace(':', '_')}.json" for key in keys.values())
+    content = undeleted.read_bytes()
+    mq.settle("ack", leases["acked"])
+    mq.kill()
+    unwritten.unlink()
+    undeleted.write_bytes(content)
+
+    def unleased():
+        eventually(lambda: mq.state("unleased", ready=1), "return of the message without a lease")
+        take(mq, "unleased", keys["unleased"])
+        mq.empty("unleased")
+
+    def acked():
+        eventually(lambda: not undeleted.exists(), "removal of the lease without a message")
+        mq.empty("acked")
+
+    def log():  # The daemon writes the last part of its log when it ends.
+        check("move failed" not in (mq.root / "daemon.log").read_text(errors="replace"), "a move was tried in vain")
+
+    return [unleased, acked, mq.stop, log]
+
+
+def interrupted_moves(mq, interrupt):
+    """Kill the daemon between two writes that belong together and check each message after one restart."""
+    mq.start()
+    steps = interrupt(mq)
+    mq.start()
+    failures = []
+    for step in steps:
+        try:
+            step()
+        except (AssertionError, OSError) as error:  # The other messages are checked all the same.
+            failures.append(f"{step.__name__}: {error}")
+    check(not failures, "; ".join(failures))
+
+
+def second_daemon(mq):
+    """A daemon must not start on the store or the mailbox of another one, but at once when that one is gone."""
+    mq.start()
+    path = mq.root / "main_mq_configuration.json"
+    config = json.loads(path.read_text())
+    store_lock = "./data/fs/.lock" if config["backend"] == "filesystem" else "./data/test.db.daemon.lock"
+    held = mq.lease("restart", mq.publish("restart"))
+
+    def refused(folder, lock):
+        done = subprocess.run([str(folder / "MainMQ")], cwd=folder, capture_output=True, text=True, timeout=5)
+        check(done.returncode == 1 and f"another daemon has locked {lock}\n" in done.stdout,
+              f"second daemon in {folder.name} ended with {done.returncode}: {done.stdout}{done.stderr}")
+        check(mq.state("restart", inflight=1), "second daemon changed the leased message")
+
+    def shared(name, *settings):
+        """The folder of a daemon that has only these settings in common with the first one. Its other paths are relative."""
+        folder = mq.root / name
+        folder.mkdir()
+        for file in ("MainMQ", "sqlite_schema.sql"):
+            shutil.copy2(mq.root / file, folder / file)
+        changed = copy.deepcopy(config)
+        for section, key in settings:
+            changed[section][key] = str(mq.root / config[section][key])
+        (folder / path.name).write_text(json.dumps(changed))
+        return folder
+
+    refused(mq.root, store_lock)
+    refused(shared("same-mailbox", ("ipc", "root")), mq.root / "ipc/.lock")
+    refused(shared("same-store", ("sqlite", "dbPath"), ("filesystem", "root")), mq.root / store_lock)
+    mq.settle("ack", held)
+    mq.empty("restart")
+    mq.kill()
+    mq.start()
+    mq.stop()
+    mq.start()
+    mq.stop()
+    # The FileSystem store may be in the folder of the mailbox. The daemon must not take its own lock for another one.
+    config["filesystem"]["root"] = config["ipc"]["root"]
+    path.write_text(json.dumps(config))
+    mq.start()
+    mq.stop()
+
+
+def recovery_scenarios(binary_dir, backends):
+    passed = failed = 0
+    for backend, number, scenario, *arguments in (
+            ("hybrid", "IT-17", interrupted_moves, lost_commits),
+            ("filesystem", "IT-17", interrupted_moves, misplaced_leases),
+            *((backend, "IT-18", second_daemon) for backend in backends)):
+        if backend not in backends:
+            continue
+        label = f"{backend}/{number}/{scenario.__name__}"
+        with tempfile.TemporaryDirectory(prefix="yirangmq-recovery-") as directory:
+            mq = Daemon(binary_dir, Path(directory), backend, "poll",
+                        extra_queues=("acked", "nacked", "reprocessed", "unleased"))
+            try:
+                scenario(mq, *arguments)
+                passed += 1
+                print(f"PASS {label}", flush=True)
+            except (AssertionError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                failed += 1
+                print(f"FAIL {label}: {error}", flush=True)
+                print((mq.root / "daemon.log").read_text(errors="replace")[-8000:], flush=True)
+            finally:
+                mq.cleanup()
+    print(f"Recovery and second daemon scenarios: {passed} passed, {failed} failed", flush=True)
+    return failed
+
+
 def main():
-    check(len(CASES) == 13, "IT-14 and later are reserved for agent scenarios")
+    check(len(CASES) == 13, "IT-14 and later are run separately")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("/app"))
     parser.add_argument("--backend", choices=["all", "sqlite", "filesystem", "hybrid"], default="all")
@@ -954,6 +1234,7 @@ def main():
                 finally:
                     mq.cleanup()
     print(f"Operational scenarios: {passed} passed, {failed} failed", flush=True)
+    failed += recovery_scenarios(binary_dir, backends)
     failed += agent_scenarios(binary_dir, backends)
     return 1 if failed else 0
 

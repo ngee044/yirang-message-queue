@@ -1241,3 +1241,49 @@ TEST_F(FileSystemAdapterTest, SavedMessageThatCannotBeRemovedKeepsItsLease)
 	EXPECT_TRUE(fs::is_empty(processing));
 	EXPECT_TRUE(fs::exists(temp_dir_->path_obj() / "failed/stuck" / (envelope.message_id + ".json")));
 }
+
+// TC-FS-32: the message is on a disk that is away for a while, so its lease must not be taken for a stale one.
+TEST_F(FileSystemAdapterTest, LeaseStaysWhileProcessingFolderCannotBeReached)
+{
+	using settle_callback = std::function<std::tuple<bool, std::optional<std::string>>(const std::string&)>;
+	const std::vector<std::pair<std::string, settle_callback>> settles = {
+		{ "retry now", [this](const std::string& key) { return adapter_->delay_message(key, 0); } },
+		{ "retry later", [this](const std::string& key) { return adapter_->delay_message(key, 60000); } },
+		{ "dlq", [this](const std::string& key) { return adapter_->move_to_dlq(key, "swept"); } },
+		{ "file", [this](const std::string& key) { return adapter_->move_to_file(key, "swept"); } }
+	};
+	const auto processing = temp_dir_->path_obj() / "fs/away/processing";
+	const auto backup = processing.string() + ".backup";
+	for (const auto& [name, settle] : settles)
+	{
+		const auto envelope = make_envelope("away");
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		ASSERT_TRUE(adapter_->lease_next(envelope.queue, "worker", 0).leased) << name;
+
+		fs::rename(processing, backup);
+		fs::create_symlink("nowhere", processing);
+		EXPECT_FALSE(std::get<0>(settle(envelope.key))) << name;
+		EXPECT_TRUE(fs::exists(lease_path(envelope))) << name;
+		fs::remove(processing);
+		std::ofstream(processing) << "not a folder";
+		EXPECT_FALSE(std::get<0>(settle(envelope.key))) << name;
+		EXPECT_TRUE(fs::exists(lease_path(envelope))) << name;
+		fs::remove(processing);
+		fs::rename(backup, processing);
+
+		auto [ok, error] = settle(envelope.key);
+		EXPECT_TRUE(ok) << name << ": " << error.value_or("");
+		EXPECT_FALSE(fs::exists(lease_path(envelope))) << name;
+		EXPECT_TRUE(fs::is_empty(processing)) << name;
+		if (name == "retry now")
+		{
+			const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+			ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+			EXPECT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+		}
+	}
+	const auto metrics = std::get<0>(adapter_->metrics("away"));
+	EXPECT_EQ(metrics.delayed, 1u);
+	EXPECT_EQ(metrics.dlq, 1u);
+	EXPECT_EQ(metrics.inflight, 0u);
+}

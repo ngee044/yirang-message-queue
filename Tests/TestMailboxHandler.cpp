@@ -116,6 +116,12 @@ public:
 		return extend_calls_;
 	}
 
+	auto get_lease_visibilities(void) -> std::vector<int32_t>
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return lease_visibilities_;
+	}
+
 	auto get_reprocess_calls(void) -> std::vector<ReprocessRecord>
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -142,10 +148,11 @@ public:
 		return { false, "mock enqueue failure" };
 	}
 
-	auto lease_next(const std::string& /*queue*/, const std::string& /*consumer_id*/, const int32_t& /*visibility_timeout_sec*/)
+	auto lease_next(const std::string& /*queue*/, const std::string& /*consumer_id*/, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
+		lease_visibilities_.push_back(visibility_timeout_sec);
 		if (!lease_results.empty())
 		{
 			auto result = lease_results.front();
@@ -268,6 +275,7 @@ private:
 	std::vector<AckRecord> ack_calls_;
 	std::vector<NackRecord> nack_calls_;
 	std::vector<ExtendLeaseRecord> extend_calls_;
+	std::vector<int32_t> lease_visibilities_;
 	std::vector<ReprocessRecord> reprocess_calls_;
 };
 
@@ -965,6 +973,43 @@ TEST_F(MailboxHandlerTest, ExtendLeaseCommand)
 	EXPECT_EQ(calls[0].visibility_timeout_sec, 120);
 	// Ownership fencing depends on this reaching the backend. (D-55)
 	EXPECT_EQ(calls[0].lease.consumer_id, "worker-01");
+}
+
+// TC-MBX-39
+TEST_F(MailboxHandlerTest, VisibilityTimeoutLeftOutComesFromTheConfiguration)
+{
+	config_.visibility_timeout_sec = 75;
+	handler_ = std::make_unique<MailboxHandler>(mock_backend_, queue_manager_, config_);
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	QueuePolicy policy;
+	policy.visibility_timeout_sec = 45;
+	queue_manager_->register_queue("registered", policy);
+
+	for (const std::string command : { "consume_next", "extend_lease", "batchConsume" })
+	{
+		for (const auto& [queue, requested, expected] : {
+			std::tuple{ "registered", 0, 45 },
+			std::tuple{ "registered", 600, 600 },
+			std::tuple{ "other", 0, 75 },
+			std::tuple{ "other", 600, 600 } })
+		{
+			const auto name = std::format("{}-{}-{}", command, queue, requested);
+			json payload = { { "queue", queue }, { "messageKey", std::format("msg:{}:id", queue) } };
+			if (requested > 0)
+			{
+				payload["visibilityTimeoutSec"] = requested;
+			}
+			write_request(make_request_json(name, "client-1", command, payload));
+			const auto response = wait_for_response("client-1", name);
+			ASSERT_TRUE(response.has_value()) << name;
+			ASSERT_TRUE((*response)["ok"].get<bool>()) << name;
+			const auto used = command == "extend_lease" ? mock_backend_->get_extend_calls().back().visibility_timeout_sec
+														: mock_backend_->get_lease_visibilities().back();
+			EXPECT_EQ(used, expected) << name;
+		}
+	}
 }
 
 TEST_F(MailboxHandlerTest, ExtendLeaseMissingMessageKeyReturnsError)

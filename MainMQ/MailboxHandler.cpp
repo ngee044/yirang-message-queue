@@ -948,7 +948,8 @@ auto MailboxHandler::handle_consume_next(const MailboxRequest& request) -> Mailb
 
 		std::string queue = payload["queue"].get<std::string>();
 		std::string consumer_id = payload.value("consumerId", request.client_id);
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", 30);
+		const auto policy = queue_manager_ ? queue_manager_->get_policy(queue) : std::nullopt;
+		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(policy));
 
 		auto result = backend_->lease_next(queue, consumer_id, visibility_timeout);
 
@@ -1051,6 +1052,11 @@ auto MailboxHandler::find_policy(const std::string& message_key) -> std::optiona
 	return queue_manager_->get_policy(message_key.substr(first + 1, last - first - 1));
 }
 
+auto MailboxHandler::default_visibility_timeout(const std::optional<QueuePolicy>& policy) -> int32_t
+{
+	return policy.has_value() ? policy->visibility_timeout_sec : config_.visibility_timeout_sec;
+}
+
 auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxResponse
 {
 	try
@@ -1107,7 +1113,7 @@ auto MailboxHandler::handle_extend_lease(const MailboxRequest& request) -> Mailb
 		lease.message_key = payload["messageKey"].get<std::string>();
 		lease.consumer_id = payload.value("consumerId", request.client_id);
 
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", 30);
+		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(find_policy(lease.message_key)));
 
 		auto [ok, error] = backend_->extend_lease(lease, visibility_timeout);
 		if (!ok)
@@ -1689,7 +1695,8 @@ auto MailboxHandler::handle_batch_consume(const MailboxRequest& request) -> Mail
 		// Default to the requesting client's id, matching single consume, so the lease owner
 		// is consistent between consume and batch-consume flows. (Defect D-30)
 		std::string consumer_id = payload.value("consumerId", request.client_id);
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", 30);
+		const auto policy = queue_manager_ ? queue_manager_->get_policy(queue) : std::nullopt;
+		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(policy));
 		int32_t max_messages = payload.value("maxMessages", 10);
 
 		if (max_messages <= 0)

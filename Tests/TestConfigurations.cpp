@@ -457,6 +457,22 @@ TEST_F(ConfigurationsTest, LeaseConfigParsing)
 	EXPECT_EQ(cfg->lease_sweep_interval_ms(), 5000);
 }
 
+// TC-CFG-16
+TEST_F(ConfigurationsTest, MailboxGetsTheVisibilityTimeoutOfTheDaemon)
+{
+	ConfigFileGuard default_guard(json::object());
+	EXPECT_EQ(default_guard.make_configurations()->mailbox_config().visibility_timeout_sec, 30);
+	EXPECT_EQ(default_guard.make_configurations({ "--visibility-timeout", "60" })->mailbox_config().visibility_timeout_sec, 60);
+
+	// A policy is for registered queues only.
+	ConfigFileGuard guard({
+		{"lease", {{"visibilityTimeoutSec", 120}}},
+		{"policyDefaults", {{"visibilityTimeoutSec", 45}}}
+	});
+	EXPECT_EQ(guard.make_configurations()->mailbox_config().visibility_timeout_sec, 120);
+	EXPECT_EQ(guard.make_configurations({ "--visibility-timeout", "60" })->mailbox_config().visibility_timeout_sec, 60);
+}
+
 // =============================================================================
 // PolicyDefaultsParsing
 // =============================================================================

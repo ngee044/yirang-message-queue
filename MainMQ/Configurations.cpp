@@ -109,7 +109,12 @@ namespace
 		auto Configurations::backend_type() -> BackendType { return backend_type_; }
 		auto Configurations::operation_mode() -> OperationMode { return operation_mode_; }
 
-		auto Configurations::mailbox_config() -> MailboxConfig { return mailbox_config_; }
+		auto Configurations::mailbox_config() -> MailboxConfig
+		{
+			MailboxConfig config = mailbox_config_;
+			config.visibility_timeout_sec = lease_visibility_timeout_sec_;
+			return config;
+		}
 
 		auto Configurations::sqlite_config() -> SQLiteConfig { return sqlite_config_; }
 		auto Configurations::sqlite_db_path() -> std::string { return sqlite_config_.db_path; }

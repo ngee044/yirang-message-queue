@@ -94,6 +94,7 @@ private:
 	auto generate_uuid(void) -> std::string;
 	auto list_files(const std::string& dir_path) -> std::vector<std::string>;
 	auto find_policy(const std::string& message_key) -> std::optional<QueuePolicy>;
+	auto default_visibility_timeout(const std::optional<QueuePolicy>& policy) -> int32_t;
 
 	// Metrics helpers
 	auto record_request_start(void) -> int64_t;

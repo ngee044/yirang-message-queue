@@ -230,6 +230,15 @@ def health_cli(mq):
     mq.cli("yirangmq-cli-publisher", "health", **gone(mq.root))
     mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli",
            "--message", '{"deviceId":"cli-marker","note":"a{b}c"}')
+    # Whoever asks for help must not consume or publish anything.
+    for binary, *args in (("consumer", "consume", "--queue", "cli", "--help"), ("consumer", "consume", "-h", "--queue", "cli"),
+                          ("publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}', "--help"),
+                          ("publisher", "--queue", "cli", "--message", '{"deviceId":"x"}', "--help"),
+                          ("publisher", "publish", "-h", "--queue", "cli", "--message", '{"deviceId":"x"}')):
+        check("Usage: yirangmq-cli-" in mq.cli(f"yirangmq-cli-{binary}", *args), f"{binary} {args} shows no help")
+        check(mq.state("cli", ready=1), f"{binary} {args} changed the queue")
+    # Here -h is the message, which the daemon refuses.
+    mq.cli("yirangmq-cli-publisher", "--message", "-h", "--queue", "cli", success=False)
     result = mq.consume("cli")
     check(result["message"]["payload"] == {"deviceId": "cli-marker", "note": "a{b}c"},
           "CLI payload did not round-trip intact")

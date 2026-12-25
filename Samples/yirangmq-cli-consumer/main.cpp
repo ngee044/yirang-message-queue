@@ -440,7 +440,8 @@ auto main(int argc, char* argv[]) -> int
 	std::string command = (argc >= 2) ? argv[1] : "consume";
 	int result = 0;
 
-	if (command == "help" || command == "--help" || command == "-h")
+	const bool help_requested = cmd_args.to_string("--help").has_value() || (argc >= 3 && std::string(argv[2]) == "-h");
+	if (help_requested || command == "help" || command == "-h")
 	{
 		print_usage();
 	}

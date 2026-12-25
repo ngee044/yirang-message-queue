@@ -293,6 +293,7 @@ auto main(int argc, char* argv[]) -> int
 
 	// Determine command: check if first arg is a known command or default to "publish"
 	std::string command = "publish";
+	bool help_requested = cmd_args.to_string("--help").has_value();
 	if (argc >= 2)
 	{
 		std::string first_arg = argv[1];
@@ -300,13 +301,15 @@ auto main(int argc, char* argv[]) -> int
 		    first_arg == "metrics" || first_arg == "help" || first_arg == "--help" || first_arg == "-h")
 		{
 			command = first_arg;
+			// Only after a command: in "--message -h" it is the message.
+			help_requested = help_requested || (argc >= 3 && std::string(argv[2]) == "-h");
 		}
 		// Otherwise, assume it's an option like --message and default to publish
 	}
 
 	int result = 0;
 
-	if (command == "help" || command == "--help" || command == "-h")
+	if (help_requested || command == "help" || command == "-h")
 	{
 		print_usage();
 	}

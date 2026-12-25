@@ -9,6 +9,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -349,6 +350,7 @@ TEST_P(BackendContractTest, PolicySaveLoad)
 	policy.dlq.enabled = true;
 	policy.dlq.queue = "test-dlq";
 	policy.dlq.retention_days = 7;
+	policy.dlq.restart_ttl_on_reprocess = false;
 
 	auto [save_ok, save_error] = backend_->save_policy("contract-q", policy);
 	ASSERT_TRUE(save_ok) << save_error.value_or("");
@@ -361,6 +363,46 @@ TEST_P(BackendContractTest, PolicySaveLoad)
 	EXPECT_EQ(loaded->retry.limit, 3);
 	EXPECT_EQ(loaded->retry.backoff, "exponential");
 	EXPECT_EQ(loaded->dlq.enabled, true);
+	EXPECT_FALSE(loaded->dlq.restart_ttl_on_reprocess);
+}
+
+// TC-CONTRACT-21
+TEST_P(BackendContractTest, RestartTtlSettingSurvivesReopen)
+{
+	const auto reload = [this]() -> std::optional<QueuePolicy>
+	{
+		backend_->close();
+		EXPECT_TRUE(std::get<0>(backend_->open(config_)));
+		return std::get<0>(backend_->load_policy("contract-q"));
+	};
+
+	QueuePolicy policy;
+	policy.dlq.restart_ttl_on_reprocess = false;
+	ASSERT_TRUE(std::get<0>(backend_->save_policy("contract-q", policy)));
+	const auto saved = reload();
+	ASSERT_TRUE(saved.has_value());
+	EXPECT_FALSE(saved->dlq.restart_ttl_on_reprocess);
+
+	// A policy that was saved before the setting existed
+	const std::string setting = "restartTtlOnReprocess";
+	if (GetParam() == TestBackendType::FileSystem)
+	{
+		const auto path = std::filesystem::path(config_.filesystem.root) / "meta/policy_contract-q.json";
+		std::ifstream file(path);
+		std::string content(std::istreambuf_iterator<char>(file), {});
+		const auto position = content.find(setting);
+		ASSERT_NE(position, std::string::npos);
+		std::ofstream(path) << content.replace(position, setting.size(), "removed");
+	}
+	else
+	{
+		DataBase::SQLite database;
+		ASSERT_TRUE(database.open(config_.sqlite.db_path));
+		ASSERT_TRUE(database.execute(std::format("UPDATE kv SET value = replace(value, '{}', 'removed');", setting)));
+	}
+	const auto old = reload();
+	ASSERT_TRUE(old.has_value());
+	EXPECT_TRUE(old->dlq.restart_ttl_on_reprocess);
 }
 
 // ============================================================
@@ -567,6 +609,59 @@ TEST_P(BackendContractTest, ReprocessRefusesExpiredMessage)
 		EXPECT_EQ(result.lease->message_key, key);
 		EXPECT_TRUE(std::get<0>(backend_->ack(*result.lease)));
 	}
+}
+
+// TC-CONTRACT-22
+TEST_P(BackendContractTest, ReprocessRestartsTtl)
+{
+	const auto now_ms = []() { return make_envelope().created_at_ms; };
+	std::vector<std::string> keys;
+	const auto expires_at = now_ms() + 1500;
+	for (const auto expired_at_ms : { expires_at, expires_at, expires_at, int64_t{ 0 } })
+	{
+		auto envelope = make_envelope("contract-q");
+		envelope.expired_at_ms = expired_at_ms;
+		ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		const auto result = backend_->lease_next(envelope.queue, "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		ASSERT_TRUE(std::get<0>(backend_->nack(*result.lease, "failed", false)));
+		keys.push_back(envelope.key);
+	}
+	const auto reprocess = [&](const std::string& key, int32_t restart_ttl_sec)
+	{
+		const auto [ok, error] = backend_->reprocess_dlq_message(key, restart_ttl_sec);
+		EXPECT_TRUE(ok) << error.value_or("");
+	};
+	const auto expect_delivery = [&](const std::string& key)
+	{
+		const auto result = backend_->lease_next("contract-q", "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.lease->message_key, key);
+		EXPECT_EQ(result.message->attempt, 1);
+		EXPECT_TRUE(std::get<0>(backend_->ack(*result.lease)));
+	};
+	const auto wait_until = [&](int64_t time_ms)
+	{
+		while (now_ms() <= time_ms)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	};
+
+	wait_until(expires_at);
+	reprocess(keys[0], 60);
+	expect_delivery(keys[0]);
+
+	// The new TTL applies to a message that expired before as well as to one that had none. With 0 there is none.
+	reprocess(keys[1], 1);
+	reprocess(keys[3], 1);
+	reprocess(keys[2], 0);
+	wait_until(now_ms() + 1000);
+	const auto [purged, error] = backend_->purge_expired_messages();
+	EXPECT_FALSE(error.has_value()) << error.value_or("");
+	EXPECT_EQ(purged, 2);
+	expect_delivery(keys[2]);
+	EXPECT_FALSE(backend_->lease_next("contract-q", "worker", 30).leased);
 }
 
 // The FileSystem backend has no database.

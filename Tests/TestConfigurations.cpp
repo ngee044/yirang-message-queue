@@ -133,6 +133,7 @@ TEST_F(ConfigurationsTest, DefaultValues)
 	EXPECT_EQ(policy.retry.max_delay_sec, 60);
 	EXPECT_TRUE(policy.dlq.enabled);
 	EXPECT_EQ(policy.dlq.retention_days, 14);
+	EXPECT_TRUE(policy.dlq.restart_ttl_on_reprocess);
 
 	// Mailbox defaults
 	auto mailbox = cfg->mailbox_config();
@@ -564,6 +565,24 @@ TEST_F(ConfigurationsTest, QueuePolicyInheritsTtlFromDefaults)
 	ASSERT_EQ(queues.size(), 1u);
 	EXPECT_EQ(queues[0].policy.ttl_sec, 3600)
 		<< "queue omitting ttlSec must inherit policyDefaults.ttlSec";
+}
+
+// TC-CFG-13
+TEST_F(ConfigurationsTest, QueuePolicyInheritsRestartTtlFromDefaults)
+{
+	const auto load = [](const json& policy_defaults, const json& policy) -> bool
+	{
+		ConfigFileGuard guard({ { "policyDefaults", policy_defaults }, { "queues", json::array({ { { "name", "q" }, { "policy", policy } } }) } });
+		return guard.make_configurations()->queues().at(0).policy.dlq.restart_ttl_on_reprocess;
+	};
+	const auto dlq = [](const json& value) -> json { return { { "dlq", { { "restartTtlOnReprocess", value } } } }; };
+
+	EXPECT_TRUE(load(json::object(), json::object()));
+	EXPECT_FALSE(load(dlq(false), json::object()));
+	EXPECT_FALSE(load(dlq(false), { { "dlq", { { "enabled", true } } } }));
+	EXPECT_TRUE(load(dlq(false), dlq(true)));
+	EXPECT_FALSE(load(json::object(), dlq(false)));
+	EXPECT_TRUE(load(json::object(), dlq("false")));
 }
 
 // =============================================================================

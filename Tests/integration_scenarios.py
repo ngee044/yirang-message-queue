@@ -77,12 +77,14 @@ class Daemon:
             ],
         }
         names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
-                 "delay", "ttl", "concurrent", "batch", "damaged", "restart", "background"]
+                 "delay", "ttl", "ttl-kept", "concurrent", "batch", "damaged", "restart", "background"]
         names.extend(extra_queues)
         config["queues"] = []
         for name in names:
             queue_policy = copy.deepcopy(policy)
-            queue_policy["ttlSec"] = 1 if name == "ttl" else 0
+            queue_policy["ttlSec"] = 1 if name in ("ttl", "ttl-kept") else 0
+            if name == "ttl-kept":
+                queue_policy["dlq"]["restartTtlOnReprocess"] = False
             config["queues"].append({"name": name, "policy": queue_policy, "messageSchema": schema})
         (root / "main_mq_configuration.json").write_text(json.dumps(config))
         (root / "ipc/requests").mkdir(parents=True)
@@ -353,6 +355,27 @@ def delay_ttl(mq):
     mq.publish("ttl", "expires-delayed", delayMs=60000)
     eventually(lambda: mq.state("ttl"), "TTL purge of ready and delayed", timeout=8)
     mq.empty("ttl")
+    # The TTL of a message in the DLQ runs out as well. Reprocessing starts it again, unless the policy says otherwise.
+    dead = {queue: mq.publish(queue, "dead") for queue in ("ttl", "ttl-kept")}
+    for queue, key in dead.items():
+        mq.settle("nack", mq.lease(queue, key), requeue=False)
+    time.sleep(1.1)
+    mq.ok("reprocess_dlq", {"messageKey": dead["ttl"]})
+    mq.settle("ack", mq.lease("ttl", dead["ttl"]))
+    mq.empty("ttl")
+    key = dead["ttl-kept"]
+    mq.reject("reprocess_dlq", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
+    check(mq.state("ttl-kept", dlq=1), "refused message left the DLQ")
+    # No command deletes a message from the DLQ, so its expiry is removed to empty the queue.
+    stored = next((mq.root / "data/fs").rglob(key.rsplit(":", 1)[1] + ".json"), None)
+    if stored:
+        stored.write_text(json.dumps({**json.loads(stored.read_text()), "expiredAt": 0}))
+    else:
+        with closing(sqlite3.connect(mq.root / "data/test.db")) as database, database:
+            database.execute("UPDATE msg_index SET expired_at = 0 WHERE message_key = ?", (key,))
+    mq.ok("reprocess_dlq", {"messageKey": key})
+    mq.settle("ack", mq.lease("ttl-kept", key))
+    mq.empty("ttl-kept")
 
 
 def concurrent_consumers(mq):

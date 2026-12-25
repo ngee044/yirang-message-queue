@@ -35,6 +35,7 @@ struct DlqPolicy
 	bool enabled = false;
 	std::string queue;
 	int32_t retention_days = 0;
+	bool restart_ttl_on_reprocess = true;
 };
 
 struct QueuePolicy
@@ -189,7 +190,10 @@ public:
 
 	// DLQ management
 	virtual auto list_dlq_messages(const std::string& queue, int32_t limit) -> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> = 0;
-	virtual auto reprocess_dlq_message(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>> = 0;
+	// restart_ttl_sec >= 0 restarts the TTL of the message with this many seconds (0 = no TTL). -1 keeps its expiry, and a
+	// message that has expired is refused.
+	virtual auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1)
+		-> std::tuple<bool, std::optional<std::string>> = 0;
 
 	// TTL: purge expired messages (ready/delayed only, not inflight)
 	virtual auto purge_expired_messages(void) -> std::tuple<int32_t, std::optional<std::string>> = 0;

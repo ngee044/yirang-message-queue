@@ -93,6 +93,7 @@ private:
 	auto current_time_ms(void) -> int64_t;
 	auto generate_uuid(void) -> std::string;
 	auto list_files(const std::string& dir_path) -> std::vector<std::string>;
+	auto find_policy(const std::string& message_key) -> std::optional<QueuePolicy>;
 
 	// Metrics helpers
 	auto record_request_start(void) -> int64_t;

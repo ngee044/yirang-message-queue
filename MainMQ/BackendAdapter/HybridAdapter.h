@@ -40,7 +40,7 @@ public:
 	auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
 
 	auto list_dlq_messages(const std::string& queue, int32_t limit) -> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override;
-	auto reprocess_dlq_message(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>> override;
+	auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1) -> std::tuple<bool, std::optional<std::string>> override;
 
 	auto purge_expired_messages(void) -> std::tuple<int32_t, std::optional<std::string>> override;
 	auto purge_dlq_messages(const std::string& queue, int64_t older_than_ms) -> std::tuple<int32_t, std::optional<std::string>> override;

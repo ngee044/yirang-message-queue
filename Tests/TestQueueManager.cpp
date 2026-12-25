@@ -194,7 +194,7 @@ public:
 		return { std::vector<DlqMessageInfo>{}, std::nullopt };
 	}
 
-	auto reprocess_dlq_message(const std::string& /*message_key*/)
+	auto reprocess_dlq_message(const std::string& /*message_key*/, int32_t /*restart_ttl_sec*/ = -1)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		return { true, std::nullopt };

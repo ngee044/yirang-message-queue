@@ -855,6 +855,7 @@ auto SQLiteAdapter::load_policy(const std::string& queue) -> std::tuple<std::opt
 			policy.dlq.enabled = dlq.value("enabled", true);
 			policy.dlq.queue = dlq.value("queue", "");
 			policy.dlq.retention_days = dlq.value("retentionDays", 14);
+			policy.dlq.restart_ttl_on_reprocess = dlq.value("restartTtlOnReprocess", true);
 		}
 
 		return { policy, std::nullopt };
@@ -886,6 +887,7 @@ auto SQLiteAdapter::save_policy(const std::string& queue, const QueuePolicy& pol
 	policy_json["dlq"]["enabled"] = policy.dlq.enabled;
 	policy_json["dlq"]["queue"] = policy.dlq.queue;
 	policy_json["dlq"]["retentionDays"] = policy.dlq.retention_days;
+	policy_json["dlq"]["restartTtlOnReprocess"] = policy.dlq.restart_ttl_on_reprocess;
 
 	auto now = current_time_ms();
 	std::string policy_key = "policy:" + queue;
@@ -1464,7 +1466,7 @@ auto SQLiteAdapter::list_dlq_messages(const std::string& queue, int32_t limit)
 	return { dlq_list, std::nullopt };
 }
 
-auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
+auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
@@ -1485,7 +1487,8 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 	// Reset state to ready, clear DLQ fields, reset attempt
 	std::string sql = std::format(
 		"UPDATE {} SET state = 'ready', lease_until = NULL, available_at = ?, "
-		"attempt = 0, dlq_reason = NULL, dlq_at = NULL WHERE message_key = ? AND state = 'dlq';",
+		"attempt = 0, dlq_reason = NULL, dlq_at = NULL, expired_at = CASE WHEN ? < 0 THEN expired_at ELSE ? END "
+		"WHERE message_key = ? AND state = 'dlq';",
 		sqlite_config_.message_index_table
 	);
 
@@ -1498,7 +1501,9 @@ auto SQLiteAdapter::reprocess_dlq_message(const std::string& message_key)
 
 	auto stmt = *stmt_result;
 	stmt->bind_int64(1, now);
-	stmt->bind_text(2, message_key);
+	stmt->bind_int64(2, restart_ttl_sec);
+	stmt->bind_int64(3, restart_ttl_sec > 0 ? now + static_cast<int64_t>(restart_ttl_sec) * 1000 : 0);
+	stmt->bind_text(4, message_key);
 
 	if (stmt->step() != SQLITE_DONE)
 	{

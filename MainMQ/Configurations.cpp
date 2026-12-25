@@ -86,6 +86,7 @@ namespace
 			policy_defaults_.dlq.enabled = true;
 			policy_defaults_.dlq.queue = "";
 			policy_defaults_.dlq.retention_days = 14;
+			policy_defaults_.dlq.restart_ttl_on_reprocess = true;
 
 			root_path_ = arguments.program_folder();
 
@@ -479,6 +480,7 @@ namespace
 			policy.enabled = policy_defaults_.dlq.enabled;
 			policy.queue = policy_defaults_.dlq.queue;
 			policy.retention_days = policy_defaults_.dlq.retention_days;
+			policy.restart_ttl_on_reprocess = policy_defaults_.dlq.restart_ttl_on_reprocess;
 
 			const json& obj = *static_cast<const json*>(json_obj);
 
@@ -493,6 +495,11 @@ namespace
 			if (obj.contains("retentionDays") && obj["retentionDays"].is_number())
 			{
 				policy.retention_days = obj["retentionDays"].get<int32_t>();
+			}
+
+			if (obj.contains("restartTtlOnReprocess") && obj["restartTtlOnReprocess"].is_boolean())
+			{
+				policy.restart_ttl_on_reprocess = obj["restartTtlOnReprocess"].get<bool>();
 			}
 
 			return policy;

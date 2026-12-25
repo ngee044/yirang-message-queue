@@ -592,6 +592,7 @@ auto FileSystemAdapter::load_policy(const std::string& queue) -> std::tuple<std:
 			policy.dlq.enabled = d.value("enabled", true);
 			policy.dlq.queue = d.value("queue", "");
 			policy.dlq.retention_days = d.value("retentionDays", 14);
+			policy.dlq.restart_ttl_on_reprocess = d.value("restartTtlOnReprocess", true);
 		}
 
 		policies_[queue] = policy;
@@ -624,7 +625,8 @@ auto FileSystemAdapter::save_policy(const std::string& queue, const QueuePolicy&
 	j["dlq"] = {
 		{ "enabled", policy.dlq.enabled },
 		{ "queue", policy.dlq.queue },
-		{ "retentionDays", policy.dlq.retention_days }
+		{ "retentionDays", policy.dlq.retention_days },
+		{ "restartTtlOnReprocess", policy.dlq.restart_ttl_on_reprocess }
 	};
 
 	auto policy_file = build_meta_path(std::format("policy_{}.json", queue));
@@ -1472,7 +1474,7 @@ auto FileSystemAdapter::list_dlq_messages(const std::string& queue, int32_t limi
 	return { dlq_list, std::nullopt };
 }
 
-auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
+auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -1510,6 +1512,11 @@ auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key)
 	{
 		json envelope = json::parse(content.value());
 		const auto now = current_time_ms();
+		if (restart_ttl_sec >= 0)
+		{
+			envelope["expiredAt"] = restart_ttl_sec > 0 ? now + static_cast<int64_t>(restart_ttl_sec) * 1000 : 0;
+		}
+
 		const auto expired_at = envelope.value("expiredAt", static_cast<int64_t>(0));
 		if (expired_at > 0 && expired_at <= now)
 		{

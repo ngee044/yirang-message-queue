@@ -1038,6 +1038,19 @@ auto MailboxHandler::handle_ack(const MailboxRequest& request) -> MailboxRespons
 	}
 }
 
+auto MailboxHandler::find_policy(const std::string& message_key) -> std::optional<QueuePolicy>
+{
+	// message_key is "msg:{queue}:{id}"
+	const auto first = message_key.find(':');
+	const auto last = message_key.rfind(':');
+	if (!queue_manager_ || first == last)
+	{
+		return std::nullopt;
+	}
+
+	return queue_manager_->get_policy(message_key.substr(first + 1, last - first - 1));
+}
+
 auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxResponse
 {
 	try
@@ -1058,22 +1071,9 @@ auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxRespon
 		bool requeue = payload.value("requeue", false);
 
 		// Pass the queue's retry limit so the backend caps requeue at it (poison-loop guard).
-		// message_key is "msg:{queue}:{id}"; -1 (no policy) leaves the legacy uncapped behavior. (D-06)
-		int32_t retry_limit = -1;
-		if (queue_manager_)
-		{
-			auto first = lease.message_key.find(':');
-			auto last = lease.message_key.rfind(':');
-			if (first != std::string::npos && last != std::string::npos && last > first)
-			{
-				auto queue = lease.message_key.substr(first + 1, last - first - 1);
-				auto policy = queue_manager_->get_policy(queue);
-				if (policy.has_value())
-				{
-					retry_limit = policy->retry.limit;
-				}
-			}
-		}
+		// -1 (no policy) leaves the legacy uncapped behavior. (D-06)
+		const auto policy = find_policy(lease.message_key);
+		const int32_t retry_limit = policy.has_value() ? policy->retry.limit : -1;
 
 		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit);
 		if (!ok)
@@ -1422,7 +1422,14 @@ auto MailboxHandler::handle_reprocess_dlq(const MailboxRequest& request) -> Mail
 
 		std::string message_key = payload["messageKey"].get<std::string>();
 
-		auto [ok, error] = backend_->reprocess_dlq_message(message_key);
+		// Without a policy, a message is published without a TTL as well.
+		int32_t restart_ttl_sec = 0;
+		if (const auto policy = find_policy(message_key); policy.has_value())
+		{
+			restart_ttl_sec = policy->dlq.restart_ttl_on_reprocess ? policy->ttl_sec : -1;
+		}
+
+		auto [ok, error] = backend_->reprocess_dlq_message(message_key, restart_ttl_sec);
 
 		if (!ok)
 		{

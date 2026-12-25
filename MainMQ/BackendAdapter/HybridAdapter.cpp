@@ -845,6 +845,7 @@ auto HybridAdapter::load_policy(const std::string& queue)
 			policy.dlq.enabled = d.value("enabled", true);
 			policy.dlq.queue = d.value("queue", "");
 			policy.dlq.retention_days = d.value("retentionDays", 14);
+			policy.dlq.restart_ttl_on_reprocess = d.value("restartTtlOnReprocess", true);
 		}
 
 		return { policy, std::nullopt };
@@ -882,7 +883,8 @@ auto HybridAdapter::save_policy(const std::string& queue, const QueuePolicy& pol
 	j["dlq"] = {
 		{ "enabled", policy.dlq.enabled },
 		{ "queue", policy.dlq.queue },
-		{ "retentionDays", policy.dlq.retention_days }
+		{ "retentionDays", policy.dlq.retention_days },
+		{ "restartTtlOnReprocess", policy.dlq.restart_ttl_on_reprocess }
 	};
 
 	std::string upsert_sql = std::format(
@@ -1551,7 +1553,7 @@ auto HybridAdapter::list_dlq_messages(const std::string& queue, int32_t limit)
 	return { dlq_list, std::nullopt };
 }
 
-auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
+auto HybridAdapter::reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
@@ -1591,7 +1593,11 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	}
 
 	std::string queue = check_stmt->column_text(0);
-	const auto expired_at = check_stmt->column_int64(1);
+	auto expired_at = check_stmt->column_int64(1);
+	if (restart_ttl_sec >= 0)
+	{
+		expired_at = restart_ttl_sec > 0 ? now + static_cast<int64_t>(restart_ttl_sec) * 1000 : 0;
+	}
 	if (expired_at > 0 && expired_at <= now)
 	{
 		db_.rollback();
@@ -1613,7 +1619,7 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	// Reset state to ready
 	std::string update_idx_sql = std::format(
 		"UPDATE {} SET state = 'ready', lease_until = NULL, available_at = ?, "
-		"attempt = 0, dlq_reason = NULL, dlq_at = NULL WHERE message_key = ?",
+		"attempt = 0, dlq_reason = NULL, dlq_at = NULL, expired_at = ? WHERE message_key = ?",
 		sqlite_config_.message_index_table
 	);
 
@@ -1625,7 +1631,8 @@ auto HybridAdapter::reprocess_dlq_message(const std::string& message_key)
 	}
 	auto idx_stmt = *idx_stmt_result;
 	idx_stmt->bind_int64(1, now);
-	idx_stmt->bind_text(2, message_key);
+	idx_stmt->bind_int64(2, expired_at);
+	idx_stmt->bind_text(3, message_key);
 
 	if (idx_stmt->step() != SQLITE_DONE)
 	{

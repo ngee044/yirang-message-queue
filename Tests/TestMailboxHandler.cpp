@@ -57,6 +57,12 @@ public:
 		int32_t visibility_timeout_sec = 0;
 	};
 
+	struct ReprocessRecord
+	{
+		std::string message_key;
+		int32_t restart_ttl_sec = 0;
+	};
+
 	// Configurable return for lease_next
 	LeaseResult next_lease_result = { false, std::nullopt, std::nullopt, std::nullopt };
 	std::deque<LeaseResult> lease_results;
@@ -108,7 +114,7 @@ public:
 		return extend_calls_;
 	}
 
-	auto get_reprocess_calls(void) -> std::vector<std::string>
+	auto get_reprocess_calls(void) -> std::vector<ReprocessRecord>
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		return reprocess_calls_;
@@ -236,11 +242,11 @@ public:
 		return { configured_dlq_messages, std::nullopt };
 	}
 
-	auto reprocess_dlq_message(const std::string& message_key)
+	auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		reprocess_calls_.push_back(message_key);
+		reprocess_calls_.push_back({ message_key, restart_ttl_sec });
 		if (reprocess_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -260,7 +266,7 @@ private:
 	std::vector<AckRecord> ack_calls_;
 	std::vector<NackRecord> nack_calls_;
 	std::vector<ExtendLeaseRecord> extend_calls_;
-	std::vector<std::string> reprocess_calls_;
+	std::vector<ReprocessRecord> reprocess_calls_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1107,7 +1113,34 @@ TEST_F(MailboxHandlerTest, ReprocessDlqCommand)
 
 	auto calls = mock_backend_->get_reprocess_calls();
 	ASSERT_GE(calls.size(), 1u);
-	EXPECT_EQ(calls[0], "msg:orders:msg-dead-001");
+	EXPECT_EQ(calls[0].message_key, "msg:orders:msg-dead-001");
+}
+
+// TC-MBX-37
+TEST_F(MailboxHandlerTest, ReprocessDlqFollowsThePolicyForTheTtl)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	QueuePolicy policy;
+	policy.ttl_sec = 60;
+	queue_manager_->register_queue("restarted", policy);
+	policy.dlq.restart_ttl_on_reprocess = false;
+	queue_manager_->register_queue("kept", policy);
+	policy.ttl_sec = 0;
+	policy.dlq.restart_ttl_on_reprocess = true;
+	queue_manager_->register_queue("unlimited", policy);
+
+	// A queue that is not registered publishes without a TTL as well.
+	for (const auto& [queue, restart_ttl_sec] : { std::pair{ "restarted", 60 }, std::pair{ "kept", -1 }, std::pair{ "unlimited", 0 }, std::pair{ "other", 0 } })
+	{
+		const auto message_key = std::format("msg:{}:id", queue);
+		write_request(make_request_json(queue, "client-1", "reprocess_dlq", { { "messageKey", message_key } }));
+		ASSERT_TRUE(wait_for_response("client-1", queue).has_value()) << queue;
+		const auto call = mock_backend_->get_reprocess_calls().back();
+		EXPECT_EQ(call.message_key, message_key);
+		EXPECT_EQ(call.restart_ttl_sec, restart_ttl_sec) << queue;
+	}
 }
 
 TEST_F(MailboxHandlerTest, ReprocessDlqMissingKeyReturnsError)

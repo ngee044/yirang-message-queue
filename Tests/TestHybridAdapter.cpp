@@ -616,6 +616,30 @@ TEST_F(HybridAdapterTest, MissingPayloadFolderIsNotMadeAnew)
 	EXPECT_TRUE(adapter_->lease_next(queue, "worker", 30).leased);
 }
 
+// TC-HYB-40: such a folder is not missing, so the advice to create it would be wrong.
+TEST_F(HybridAdapterTest, PayloadFolderThatCannotBeCheckedIsReported)
+{
+	const auto envelope = make_envelope("telemetry");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto active = fs::path(active_dir(envelope.queue));
+	const auto backup = active.string() + ".backup";
+
+	// Unlike closed permissions, a link to itself stops root as well.
+	fs::rename(active, backup);
+	fs::create_symlink(active.filename(), active);
+	const auto [enqueued, error] = adapter_->enqueue(make_envelope(envelope.queue));
+	EXPECT_FALSE(enqueued);
+	EXPECT_TRUE(error.value_or("").starts_with("cannot check ")) << error.value_or("no error");
+	EXPECT_TRUE(fs::is_symlink(active));
+	fs::remove(active);
+	fs::rename(backup, active);
+
+	const auto result = adapter_->lease_next(envelope.queue, "worker", 30);
+	ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+	EXPECT_EQ(result.message->key, envelope.key);
+	EXPECT_EQ(result.message->attempt, 1);
+}
+
 // ---------------------------------------------------------------------------
 // AckDeletesPayload: ack removes payload from active, moves to archive
 // ---------------------------------------------------------------------------

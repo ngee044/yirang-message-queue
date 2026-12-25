@@ -235,7 +235,12 @@ auto HybridAdapter::ensure_payload_directories(const std::string& queue) -> std:
 
 	// In a new and empty active/, every message whose payload may still come back would look damaged.
 	std::error_code ec;
-	if (!std::filesystem::exists(dirs.front(), ec))
+	const bool active_exists = std::filesystem::exists(dirs.front(), ec);
+	if (ec)
+	{
+		return { false, std::format("cannot check {}: {}", dirs.front(), ec.message()) };
+	}
+	if (!active_exists)
 	{
 		auto stmt_result = db_.prepare(std::format("SELECT 1 FROM {} WHERE queue = ? AND state != 'dlq' LIMIT 1", sqlite_config_.message_index_table));
 		if (!stmt_result)

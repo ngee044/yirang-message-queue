@@ -6,7 +6,9 @@
 
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <string>
+#include <vector>
 
 // Helper: create a MessageEnvelope for testing
 inline auto make_envelope(
@@ -108,4 +110,29 @@ inline auto init_test_logger() -> void
 		Utilities::Logger::handle().file_mode(Utilities::LogTypes::None);
 		initialized = true;
 	}
+}
+
+// Helper: return what was logged meanwhile. The logger is not running, so the records wait until it is started here.
+inline auto records_of(const std::function<void(void)>& action) -> std::string
+{
+	TempDir log_root("test_records_");
+	std::string records;
+	auto& log = Utilities::Logger::handle();
+	log.log_root(log_root.path());
+	log.database_mode(true);
+	log.set_notification_for_database(
+		[&records](const std::string&, const std::vector<std::string>& messages) -> bool
+		{
+			for (const auto& message : messages)
+			{
+				records += message + "\n";
+			}
+			return true;
+		});
+	action();
+	log.start("records");
+	log.stop();
+	log.set_notification_for_database(nullptr);
+	log.database_mode(false);
+	return records;
 }

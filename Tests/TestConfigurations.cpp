@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <sstream>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -107,34 +108,20 @@ protected:
 		init_test_logger();
 	}
 
-	// Returns what was logged about invalid values meanwhile. The logger is not running, so the records wait until it is started here.
+	// Returns what was logged about invalid values meanwhile.
 	auto invalid_values(const std::function<void(void)>& action) -> std::vector<std::string>
 	{
-		TempDir log_root("configurations_test_");
-		std::vector<std::string> records;
-		auto& log = Logger::handle();
-		log.log_root(log_root.path());
-		log.database_mode(true);
-		log.set_notification_for_database(
-			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
+		std::vector<std::string> values;
+		std::istringstream lines(records_of(action));
+		for (std::string line; std::getline(lines, line);)
+		{
+			const auto record = json::parse(line);
+			if (const auto text = record.value("message", ""); text.starts_with("Invalid "))
 			{
-				for (const auto& message : messages)
-				{
-					const auto record = json::parse(message);
-					const auto text = record.value("message", "");
-					if (text.starts_with("Invalid "))
-					{
-						records.push_back(std::format("{}: {}", record.value("message_type", ""), text));
-					}
-				}
-				return true;
-			});
-		action();
-		log.start("records");
-		log.stop();
-		log.set_notification_for_database(nullptr);
-		log.database_mode(false);
-		return records;
+				values.push_back(std::format("{}: {}", record.value("message_type", ""), text));
+			}
+		}
+		return values;
 	}
 };
 

@@ -76,30 +76,6 @@ protected:
 	{
 		return temp_dir_->path_obj() / "fs/meta/leases" / std::format("msg_{}_{}.json", envelope.queue, envelope.message_id);
 	}
-
-	// Returns what was logged meanwhile. The logger is not running, so the records wait until it is started here.
-	auto records_of(const std::function<void(void)>& action) -> std::string
-	{
-		std::string records;
-		auto& log = Utilities::Logger::handle();
-		log.log_root(temp_dir_->path());
-		log.database_mode(true);
-		log.set_notification_for_database(
-			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
-			{
-				for (const auto& message : messages)
-				{
-					records += message + "\n";
-				}
-				return true;
-			});
-		action();
-		log.start("records");
-		log.stop();
-		log.set_notification_for_database(nullptr);
-		log.database_mode(false);
-		return records;
-	}
 };
 
 // ---------------------------------------------------------------------------

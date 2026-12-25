@@ -1517,3 +1517,25 @@ TEST_F(FileSystemAdapterTest, MessageIsRefusedIfItsIdCannotBeChecked)
 	const auto [ok, error] = adapter_->enqueue(envelope);
 	EXPECT_TRUE(ok) << error.value_or("");
 }
+
+// TC-FS-38: a message in inbox can be due in the future if the clock was set back after it had become due.
+TEST_F(FileSystemAdapterTest, MessageInInboxWaitsUntilItIsDue)
+{
+	const auto envelope = make_envelope("early");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto path = temp_dir_->path_obj() / "fs/early/inbox" / (envelope.message_id + ".json");
+	auto stored = nlohmann::json::parse(std::ifstream(path));
+	stored["availableAt"] = envelope.available_at_ms + 60000;
+	std::ofstream(path) << stored.dump();
+
+	const auto single = adapter_->lease_next(envelope.queue, "worker", 30);
+	EXPECT_FALSE(single.leased);
+	EXPECT_EQ(single.error, std::nullopt);
+	const auto [batch, error] = adapter_->batch_lease_next(envelope.queue, "worker", 30, 10);
+	EXPECT_TRUE(batch.empty());
+	EXPECT_EQ(error, std::nullopt);
+
+	stored["availableAt"] = envelope.available_at_ms;
+	std::ofstream(path) << stored.dump();
+	EXPECT_TRUE(adapter_->lease_next(envelope.queue, "worker", 30).leased);
+}

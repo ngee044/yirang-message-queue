@@ -218,6 +218,10 @@ namespace
 					{
 						backend_type_ = BackendType::Hybrid;
 					}
+					else
+					{
+						invalid_backends_.push_back(std::format("backend ({})", backend));
+					}
 				}
 
 				// Operation mode
@@ -420,6 +424,10 @@ namespace
 				{
 					backend_type_ = BackendType::FileSystem;
 				}
+				else
+				{
+					invalid_backends_.push_back(std::format("--backend ({})", string_target.value()));
+				}
 			}
 
 			string_target = arguments.to_string("--db-path");
@@ -564,6 +572,13 @@ namespace
 
 		auto Configurations::validate() -> void
 		{
+			// Only now, because the command line can replace the backend that the file has set.
+			const std::string backend = backend_type_ == BackendType::SQLite ? "sqlite" : backend_type_ == BackendType::FileSystem ? "filesystem" : "hybrid";
+			for (const auto& invalid_backend : invalid_backends_)
+			{
+				Logger::handle().write(LogTypes::Information, std::format("Invalid {}, using {}", invalid_backend, backend));
+			}
+
 			if (mailbox_config_.poll_interval_ms <= 0)
 			{
 				Logger::handle().write(LogTypes::Information,

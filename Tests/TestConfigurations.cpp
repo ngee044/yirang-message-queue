@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <nlohmann/json.hpp>
 
 #if defined(__APPLE__)
@@ -104,6 +105,36 @@ protected:
 	void SetUp() override
 	{
 		init_test_logger();
+	}
+
+	// Returns what was logged about invalid values meanwhile. The logger is not running, so the records wait until it is started here.
+	auto invalid_values(const std::function<void(void)>& action) -> std::vector<std::string>
+	{
+		TempDir log_root("configurations_test_");
+		std::vector<std::string> records;
+		auto& log = Logger::handle();
+		log.log_root(log_root.path());
+		log.database_mode(true);
+		log.set_notification_for_database(
+			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
+			{
+				for (const auto& message : messages)
+				{
+					const auto record = json::parse(message);
+					const auto text = record.value("message", "");
+					if (text.starts_with("Invalid "))
+					{
+						records.push_back(std::format("{}: {}", record.value("message_type", ""), text));
+					}
+				}
+				return true;
+			});
+		action();
+		log.start("records");
+		log.stop();
+		log.set_notification_for_database(nullptr);
+		log.database_mode(false);
+		return records;
 	}
 };
 
@@ -222,6 +253,39 @@ TEST_F(ConfigurationsTest, BackendTypeHybrid)
 	ConfigFileGuard guard(json({{"backend", "hybrid"}}));
 	auto cfg = guard.make_configurations();
 	EXPECT_EQ(cfg->backend_type(), BackendType::Hybrid);
+}
+
+// TC-CFG-17: the daemon starts with a store that nobody asked for. The operator can only see that in the log.
+TEST_F(ConfigurationsTest, UnknownBackendIsLogged)
+{
+	using records = std::vector<std::string>;
+	const auto expect = [this](const std::string& file, const std::vector<std::string>& arguments, BackendType used, const records& expected) -> void
+	{
+		SCOPED_TRACE(file + (arguments.empty() ? "" : " " + arguments.back()));
+		ConfigFileGuard guard(json({{"backend", file}}));
+		std::unique_ptr<Configurations> cfg;
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(arguments); }), expected);
+		EXPECT_EQ(cfg->backend_type(), used);
+	};
+
+	expect("FileSystem", {}, BackendType::SQLite, { "INFORMATION: Invalid backend (FileSystem), using sqlite" });
+	expect("fs", { "--backend", "hybrid" }, BackendType::FileSystem, { "INFORMATION: Invalid --backend (hybrid), using filesystem" });
+	expect("hybrid", { "--backend", "SQLite" }, BackendType::Hybrid, { "INFORMATION: Invalid --backend (SQLite), using hybrid" });
+	// The command line has the last word, also about what the log says.
+	expect("FileSystem", { "--backend", "filesystem" }, BackendType::FileSystem, { "INFORMATION: Invalid backend (FileSystem), using filesystem" });
+	expect("mysql", { "--backend", "redis" }, BackendType::SQLite,
+		{ "INFORMATION: Invalid backend (mysql), using sqlite", "INFORMATION: Invalid --backend (redis), using sqlite" });
+
+	for (const std::string backend : { "sqlite", "filesystem", "fs", "hybrid" })
+	{
+		ConfigFileGuard guard(json({{"backend", backend}}));
+		EXPECT_EQ(invalid_values([&]() -> void { guard.make_configurations(); }), records()) << backend;
+	}
+	for (const std::string backend : { "sqlite", "filesystem", "fs" })
+	{
+		ConfigFileGuard guard(json({{"backend", "hybrid"}}));
+		EXPECT_EQ(invalid_values([&]() -> void { guard.make_configurations({ "--backend", backend }); }), records()) << backend;
+	}
 }
 
 // =============================================================================

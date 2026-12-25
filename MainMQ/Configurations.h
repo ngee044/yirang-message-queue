@@ -109,6 +109,7 @@ struct QueueConfig
 			std::string schema_version_;
 			std::string node_id_;
 			BackendType backend_type_;
+			std::vector<std::string> invalid_backends_;
 			OperationMode operation_mode_;
 
 			// IPC (Mailbox)

@@ -542,6 +542,16 @@ TEST_F(FileSystemAdapterTest, ReprocessDlqMessageMovesBackToReady)
 	EXPECT_EQ(m1.dlq, 1u);
 	EXPECT_EQ(m1.ready, 0u);
 
+	// Someone may have moved the folder away for a while, and the message with it.
+	const auto dlq = temp_dir_->path_obj() / "fs/reprocess_q/dlq";
+	const auto backup = dlq.string() + ".backup";
+	fs::rename(dlq, backup);
+	EXPECT_EQ(std::get<1>(adapter_->reprocess_dlq_message(msg_key)), "cannot read DLQ message: message file missing");
+	fs::create_directories(dlq / (env.message_id + ".json"));
+	EXPECT_EQ(std::get<1>(adapter_->reprocess_dlq_message(msg_key)), "cannot read DLQ message: message file is not a regular file");
+	fs::remove_all(dlq);
+	fs::rename(backup, dlq);
+
 	// Reprocess: move from DLQ back to inbox
 	auto [reprocess_ok, reprocess_err] = adapter_->reprocess_dlq_message(msg_key);
 	EXPECT_TRUE(reprocess_ok) << "reprocess_dlq_message failed: " << reprocess_err.value_or("unknown");
@@ -1330,18 +1340,26 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
 	const auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
 	ASSERT_TRUE(leased.lease.has_value()) << leased.error.value_or("no message");
-	const auto expect_error = [&](const std::string& problem)
-	{
-		for (const auto& [ok, error] : { adapter_->ack(*leased.lease), adapter_->extend_lease(*leased.lease, 30),
-				 adapter_->nack(*leased.lease, "failed", true), adapter_->nack(*leased.lease, "failed", false) })
-		{
-			EXPECT_FALSE(ok) << problem;
-			EXPECT_NE(error.value_or(lease_not_held), lease_not_held) << problem;
-		}
-	};
-
 	const auto file = lease_path(envelope);
 	const auto folder = file.parent_path();
+	// Only the log says which file it is and what is wrong with it.
+	const auto expect_logged = [&](const std::string& problem, const std::string& cause) -> void
+	{
+		const auto records = records_of([&]() -> void
+			{
+				for (const auto& [ok, error] : { adapter_->ack(*leased.lease), adapter_->extend_lease(*leased.lease, 30),
+						 adapter_->nack(*leased.lease, "failed", true), adapter_->nack(*leased.lease, "failed", false) })
+				{
+					EXPECT_FALSE(ok) << problem;
+					EXPECT_EQ(error.value_or("no error"), "cannot read lease") << problem;
+				}
+			});
+		const auto expected = std::format(R"("Cannot read the lease of message {}: {}","message_type":"ERROR")", envelope.key, cause);
+		EXPECT_NE(records.find(expected), std::string::npos) << problem << ": " << records;
+		EXPECT_EQ(records.find(leased.lease->lease_id.substr(0, 8)), std::string::npos) << problem << ": " << records;
+	};
+	const auto expect_error = [&](const std::string& problem) -> void { expect_logged(problem, std::format("cannot open file: {}", file.string())); };
+
 	fs::rename(folder, folder.string() + ".backup");
 	expect_error("missing folder");
 	const auto processing = temp_dir_->path_obj() / "fs" / envelope.queue / "processing";
@@ -1366,8 +1384,12 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	fs::create_symlink(file.filename(), file);
 	expect_error("link to itself");
 	fs::remove(file);
-	std::ofstream(file) << "{";
-	expect_error("damaged file");
+	std::string content;
+	std::getline(std::ifstream(file.string() + ".backup"), content, '\0');
+	const auto lease_id = content.find(leased.lease->lease_id);
+	ASSERT_NE(lease_id, std::string::npos);
+	std::ofstream(file) << content.substr(0, lease_id + 8);
+	expect_logged("damaged file", std::format("lease meta parse error: {}: json error 101", file.string()));
 	fs::rename(file.string() + ".backup", file);
 
 	const auto [ok, error] = adapter_->ack(*leased.lease);

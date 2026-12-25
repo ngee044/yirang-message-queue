@@ -1378,7 +1378,8 @@ auto FileSystemAdapter::read_lease_meta(const std::string& message_key)
 	}
 	catch (const json::exception& e)
 	{
-		return { std::nullopt, std::format("lease meta parse error: {}", e.what()) };
+		// The text of the exception quotes the lease record.
+		return { std::nullopt, std::format("lease meta parse error: {}: json error {}", meta_file, e.id) };
 	}
 }
 
@@ -1397,7 +1398,13 @@ auto FileSystemAdapter::read_held_lease_meta(const LeaseToken& lease)
 		{
 			return { std::nullopt, lease_not_held };
 		}
-		return { std::nullopt, std::format("cannot read lease: {}", read_error.value_or("unknown")) };
+
+		// The answer goes to the client, which must not see the path.
+		Logger::handle().write(
+			LogTypes::Error,
+			std::format("Cannot read the lease of message {}: {}", lease.message_key, read_error.value_or("unknown"))
+		);
+		return { std::nullopt, "cannot read lease" };
 	}
 
 	// Without this fence, a timed-out holder could settle a message now owned by another
@@ -1598,11 +1605,16 @@ auto FileSystemAdapter::reprocess_dlq_message(const std::string& message_key, in
 	auto dlq_path = build_queue_path(queue, fs_config_.dlq_dir, filename);
 	auto inbox_path = build_queue_path(queue, fs_config_.inbox_dir, filename);
 
+	if (is_message_file_missing(dlq_path))
+	{
+		return { false, "DLQ message not found" };
+	}
+
 	// Read and update message
-	auto [content, read_error] = read_file(dlq_path);
+	auto [content, read_error] = read_message_file(dlq_path);
 	if (!content.has_value())
 	{
-		return { false, std::format("DLQ message not found: {}", read_error.value_or("unknown")) };
+		return { false, std::format("cannot read DLQ message: {}", read_error->message) };
 	}
 
 	try

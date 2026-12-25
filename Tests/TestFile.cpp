@@ -1,4 +1,5 @@
 #include "File.h"
+#include "FileLock.h"
 
 #include "TestHelpers.h"
 
@@ -13,6 +14,10 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace Utilities;
 
@@ -171,6 +176,45 @@ TEST_F(FileTest, WriteFileDurableDoesNotFollowALink)
 	EXPECT_EQ(content, "keep");
 	EXPECT_FALSE(std::filesystem::exists(path_for("missing")));
 }
+
+// The daemon keeps a second one from starting with these locks. A lock belongs to an open file, so two objects in one
+// process stand for two daemons.
+#ifndef _WIN32
+TEST_F(FileTest, FileLockIsRefusedUntilItIsReleased)
+{
+	const auto path = path_for("new/folder/.lock");
+	auto first = std::make_unique<FileLock>();
+	ASSERT_EQ(first->try_lock(path), true);
+	EXPECT_EQ(std::filesystem::status(path).permissions(),
+		std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+
+	FileLock second;
+	EXPECT_EQ(second.try_lock(path), false);
+	FileLock other;
+	EXPECT_EQ(other.try_lock(path_for("other.lock")), true);
+
+	first.reset();
+	EXPECT_EQ(second.try_lock(path), true);
+}
+
+TEST_F(FileTest, FileLockReportsPathsThatCannotBeLocked)
+{
+	std::ofstream(path_for("file")) << "not a folder";
+	std::filesystem::create_symlink(path_for("missing"), path_for("link"));
+
+	for (const std::string name : { "file/.lock", "link" })
+	{
+		FileLock lock;
+		EXPECT_FALSE(lock.try_lock(path_for(name)).has_value()) << name;
+	}
+	EXPECT_FALSE(std::filesystem::exists(path_for("missing")));
+
+	// Whether a FIFO can be locked depends on the system, but trying it must not wait for a writer.
+	ASSERT_EQ(::mkfifo(path_for("fifo").c_str(), 0600), 0);
+	FileLock lock;
+	(void)lock.try_lock(path_for("fifo"));
+}
+#endif
 
 TEST_F(FileTest, FsyncFileReturnsFalseForMissingFileTrueForReal)
 {

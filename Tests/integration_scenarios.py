@@ -1121,17 +1121,63 @@ def interrupted_moves(mq, interrupt):
     check(not failures, "; ".join(failures))
 
 
+def second_daemon(mq):
+    """A daemon must not start on the store or the mailbox of another one, but at once when that one is gone."""
+    mq.start()
+    path = mq.root / "main_mq_configuration.json"
+    config = json.loads(path.read_text())
+    store_lock = "./data/fs/.lock" if config["backend"] == "filesystem" else "./data/test.db.lock"
+    held = mq.lease("restart", mq.publish("restart"))
+
+    def refused(folder, lock):
+        done = subprocess.run([str(folder / "MainMQ")], cwd=folder, capture_output=True, text=True, timeout=5)
+        check(done.returncode == 1 and f"another daemon has locked {lock}\n" in done.stdout,
+              f"second daemon in {folder.name} ended with {done.returncode}: {done.stdout}{done.stderr}")
+        check(mq.state("restart", inflight=1), "second daemon changed the leased message")
+
+    def shared(name, *settings):
+        """The folder of a daemon that has only these settings in common with the first one. Its other paths are relative."""
+        folder = mq.root / name
+        folder.mkdir()
+        for file in ("MainMQ", "sqlite_schema.sql"):
+            shutil.copy2(mq.root / file, folder / file)
+        changed = copy.deepcopy(config)
+        for section, key in settings:
+            changed[section][key] = str(mq.root / config[section][key])
+        (folder / path.name).write_text(json.dumps(changed))
+        return folder
+
+    refused(mq.root, store_lock)
+    refused(shared("same-mailbox", ("ipc", "root")), mq.root / "ipc/.lock")
+    refused(shared("same-store", ("sqlite", "dbPath"), ("filesystem", "root")), mq.root / store_lock)
+    mq.settle("ack", held)
+    mq.empty("restart")
+    mq.kill()
+    mq.start()
+    mq.stop()
+    mq.start()
+    mq.stop()
+    # The FileSystem store may be in the folder of the mailbox. The daemon must not take its own lock for another one.
+    config["filesystem"]["root"] = config["ipc"]["root"]
+    path.write_text(json.dumps(config))
+    mq.start()
+    mq.stop()
+
+
 def recovery_scenarios(binary_dir, backends):
     passed = failed = 0
-    for backend, interrupt in (("hybrid", lost_commits), ("filesystem", misplaced_leases)):
+    for backend, number, scenario, *arguments in (
+            ("hybrid", "IT-17", interrupted_moves, lost_commits),
+            ("filesystem", "IT-17", interrupted_moves, misplaced_leases),
+            *((backend, "IT-18", second_daemon) for backend in backends)):
         if backend not in backends:
             continue
-        label = f"{backend}/IT-17/{interrupted_moves.__name__}"
+        label = f"{backend}/{number}/{scenario.__name__}"
         with tempfile.TemporaryDirectory(prefix="yirangmq-recovery-") as directory:
             mq = Daemon(binary_dir, Path(directory), backend, "poll",
                         extra_queues=("acked", "nacked", "reprocessed", "unleased"))
             try:
-                interrupted_moves(mq, interrupt)
+                scenario(mq, *arguments)
                 passed += 1
                 print(f"PASS {label}", flush=True)
             except (AssertionError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
@@ -1140,7 +1186,7 @@ def recovery_scenarios(binary_dir, backends):
                 print((mq.root / "daemon.log").read_text(errors="replace")[-8000:], flush=True)
             finally:
                 mq.cleanup()
-    print(f"Recovery scenarios: {passed} passed, {failed} failed", flush=True)
+    print(f"Recovery and second daemon scenarios: {passed} passed, {failed} failed", flush=True)
     return failed
 
 

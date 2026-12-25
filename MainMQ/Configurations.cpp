@@ -139,6 +139,20 @@ namespace
 			return config;
 		}
 
+		auto Configurations::store_lock_path(void) -> std::string
+		{
+			if (backend_type_ == BackendType::FileSystem)
+			{
+				return (std::filesystem::path(filesystem_config_.root) / ".lock").string();
+			}
+			return sqlite_config_.db_path + ".lock";
+		}
+
+		auto Configurations::mailbox_lock_path(void) -> std::string
+		{
+			return (std::filesystem::path(mailbox_config_.root) / ".lock").string();
+		}
+
 		auto Configurations::load() -> void
 		{
 			std::filesystem::path path = root_path_ + "main_mq_configuration.json";

@@ -1,4 +1,5 @@
 #include "Configurations.h"
+#include "FileLock.h"
 #include "FileSystemAdapter.h"
 #include "HybridAdapter.h"
 #include "Logger.h"
@@ -8,6 +9,7 @@
 
 #include <atomic>
 #include <csignal>
+#include <filesystem>
 #include <format>
 #include <iostream>
 #include <memory>
@@ -20,6 +22,7 @@ void register_signal(void);
 void deregister_signal(void);
 void signal_callback(int32_t signum);
 
+auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> bool;
 auto create_backend_adapter(Configurations& config) -> std::tuple<std::shared_ptr<BackendAdapter>, std::optional<std::string>>;
 
 std::shared_ptr<Configurations> configurations_ = nullptr;
@@ -43,6 +46,24 @@ auto main(int argc, char* argv[]) -> int
 		configurations_->backend_type() == BackendType::SQLite ? "SQLite" :
 		configurations_->backend_type() == BackendType::FileSystem ? "FileSystem" : "Hybrid"));
 	Logger::handle().write(LogTypes::Information, std::format("Node ID: {}", configurations_->node_id()));
+
+	// Two daemons on one store or one mailbox would take each other's messages or requests. Opening the store can
+	// already do that, so lock both first. The locks outlive the adapter and the handlers.
+	FileLock store_lock;
+	FileLock mailbox_lock;
+	const auto store_lock_path = configurations_->store_lock_path();
+	const auto mailbox_lock_path = configurations_->mailbox_lock_path();
+
+	// A FileSystem store may share the folder of the mailbox. A second lock on the same file would be refused.
+	std::error_code ec;
+	if (is_locked_by_another_daemon(store_lock, store_lock_path)
+		|| (!std::filesystem::equivalent(store_lock_path, mailbox_lock_path, ec)
+			&& is_locked_by_another_daemon(mailbox_lock, mailbox_lock_path)))
+	{
+		Logger::handle().stop();
+		Logger::destroy();
+		return 1;
+	}
 
 	// Initialize backend adapter using factory
 	auto [adapter, factory_error] = create_backend_adapter(*configurations_);
@@ -180,6 +201,26 @@ void signal_callback(int32_t signum)
 
 	// Use atomic flag for async-signal-safe shutdown request
 	shutdown_requested_.store(true);
+}
+
+auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> bool
+{
+	auto lock_result = lock.try_lock(path);
+	if (!lock_result)
+	{
+		// Not every file system can lock files, so this alone must not keep the daemon from starting.
+		Logger::handle().write(LogTypes::Error, std::format("Cannot keep a second daemon from starting: {}",
+			lock_result.error()));
+		return false;
+	}
+
+	if (!*lock_result)
+	{
+		Logger::handle().write(LogTypes::Error, std::format("Failed to start: another daemon has locked {}", path));
+		return true;
+	}
+
+	return false;
 }
 
 auto create_backend_adapter(Configurations& config) -> std::tuple<std::shared_ptr<BackendAdapter>, std::optional<std::string>>

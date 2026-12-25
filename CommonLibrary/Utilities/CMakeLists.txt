@@ -8,6 +8,7 @@ set(HEADER_FILES
 	Compressor.h
 	Converter.h
 	File.h
+	FileLock.h
 	Folder.h
 	FolderWatcher.h
 	Generator.h
@@ -21,6 +22,7 @@ set(SOURCE_FILES
 	Compressor.cpp
 	Converter.cpp
 	File.cpp
+	FileLock.cpp
 	Folder.cpp
 	FolderWatcher.cpp
 	Generator.cpp

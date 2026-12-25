@@ -77,6 +77,10 @@ struct QueueConfig
 			// Backend config for adapter
 			auto backend_config() -> BackendConfig;
 
+			// Files that a running daemon keeps locked
+			auto store_lock_path(void) -> std::string;
+			auto mailbox_lock_path(void) -> std::string;
+
 		protected:
 			auto load() -> void;
 			auto parse(ArgumentParser& arguments) -> void;

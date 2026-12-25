@@ -305,6 +305,29 @@ TEST_F(ConfigurationsTest, SqliteConfigParsing)
 }
 
 // =============================================================================
+// Lock paths
+// =============================================================================
+
+TEST_F(ConfigurationsTest, LockPathsFollowTheBackend)
+{
+	for (const auto& [backend, store_lock] : {
+		std::pair{ "sqlite", "/mnt/mq/mq.db.lock" },
+		std::pair{ "hybrid", "/mnt/mq/mq.db.lock" },
+		std::pair{ "filesystem", "/mnt/mq/fs/.lock" } })
+	{
+		ConfigFileGuard guard({
+			{"backend", backend},
+			{"sqlite", {{"dbPath", "/mnt/mq/mq.db"}}},
+			{"filesystem", {{"root", "/mnt/mq/fs"}}},
+			{"ipc", {{"root", "/run/mq"}}}
+		});
+		auto cfg = guard.make_configurations();
+		EXPECT_EQ(cfg->store_lock_path(), store_lock) << backend;
+		EXPECT_EQ(cfg->mailbox_lock_path(), "/run/mq/.lock") << backend;
+	}
+}
+
+// =============================================================================
 // FileSystemConfigParsing
 // =============================================================================
 

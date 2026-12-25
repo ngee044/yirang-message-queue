@@ -899,7 +899,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | 스위트 | 대상 |
 |--------|------|
 | `TestSQLiteAdapter` / `TestFileSystemAdapter` / `TestHybridAdapter` | 백엔드별 저장·lease·재시도·DLQ 동작 |
-| `TestBackendContract` | 27개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
+| `TestBackendContract` | 28개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
 | `TestQueueManager` | lease 회수, 백오프 계산, TTL purge, 종료 |
 | `TestMailboxHandler` | 요청 파싱, 명령 디스패치, 응답 생성, 격리 처리 |
 | `TestMessageValidator` | 스키마 규칙 |
@@ -908,7 +908,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 | `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 459개이며, 기본 빌드에서는 감시 에이전트 시험 48개(실행 파일 6개)를 더해 507개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
+단위·계약 테스트는 463개이며, 기본 빌드에서는 감시 에이전트 시험 48개(실행 파일 6개)를 더해 511개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

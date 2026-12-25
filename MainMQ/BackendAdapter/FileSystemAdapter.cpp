@@ -19,6 +19,25 @@ using json = nlohmann::json;
 
 using namespace Utilities;
 
+namespace
+{
+	// A file name may have 255 bytes, and atomic_write() adds ".tmp".
+	constexpr size_t max_meta_name = 251;
+
+	// Leases outlive the daemon, so every build must find the same name. std::hash does not promise that, 64-bit FNV-1a does.
+	auto shorten_meta_name(const std::string& name) -> std::string
+	{
+		uint64_t hash = 0xcbf29ce484222325;
+		for (const unsigned char byte : name)
+		{
+			hash = (hash ^ byte) * 0x100000001b3;
+		}
+
+		// Other names start with msg_ or policy_. The end holds the message ID and ".json", which the scans look for.
+		return std::format("long_{:016x}{}", hash, name.substr(name.size() - 30));
+	}
+}
+
 FileSystemAdapter::FileSystemAdapter(void)
 	: is_open_(false)
 {
@@ -136,6 +155,10 @@ auto FileSystemAdapter::build_meta_path(const std::string& filename) -> std::str
 	if (!filename.empty())
 	{
 		path /= filename;
+		if (const auto name = path.filename().string(); name.size() > max_meta_name)
+		{
+			path.replace_filename(shorten_meta_name(name));
+		}
 	}
 	return path.string();
 }

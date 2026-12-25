@@ -948,6 +948,66 @@ TEST_P(BackendContractTest, RefusedLeaseIsReportedAsSuch)
 	expect_messages(1, 1, 1);
 }
 
+// TC-CONTRACT-30: FileSystem names the lease file after the queue and the message ID, which has 24 characters in the daemon.
+// With the ending of the temporary file, 217 characters are the longest queue name that fits.
+TEST_P(BackendContractTest, MessagesOfLongQueueNamesAreSettled)
+{
+	const auto expect_ok = [](const std::tuple<bool, std::optional<std::string>>& result) -> void
+	{
+		EXPECT_TRUE(std::get<0>(result)) << std::get<1>(result).value_or("");
+	};
+	for (const size_t length : { 217, 218, 255 })
+	{
+		SCOPED_TRACE(length);
+		const std::string queue(length, 'q');
+		const auto make_message = [&](const std::string& message_id) -> MessageEnvelope
+		{
+			auto envelope = make_envelope(queue);
+			envelope.message_id = message_id;
+			envelope.key = std::format("msg:{}:{}", queue, message_id);
+			return envelope;
+		};
+		const auto lease_again = [&]() -> LeaseToken
+		{
+			const auto result = backend_->lease_next(queue, "worker", 30);
+			EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+			return result.lease.value_or(LeaseToken{});
+		};
+
+		const auto held = make_message("0123-4567-89AB-CDEF-0001");
+		const auto lease = enqueue_and_lease(held, 30);
+		expect_ok(backend_->extend_lease(lease, 30));
+		expect_ok(backend_->nack(lease, "requeue", true));
+		expect_ok(backend_->nack(lease_again(), "reject", false));
+		const auto rejected = std::get<0>(backend_->list_dlq_messages(queue, 10));
+		ASSERT_EQ(rejected.size(), 1u);
+		EXPECT_EQ(rejected.front().message_key, held.key);
+		expect_ok(backend_->reprocess_dlq_message(held.key));
+		const auto kept = lease_again();
+		backend_->close();
+		expect_ok(backend_->open(config_));
+		expect_ok(backend_->ack(kept));
+
+		const auto expired = make_message("0123-4567-89AB-CDEF-0002");
+		enqueue_and_lease(expired, 0);
+		const auto listed = std::get<0>(backend_->get_expired_inflight_messages());
+		ASSERT_EQ(listed.size(), 1u);
+		EXPECT_EQ(listed.front().message_key, expired.key);
+		expect_ok(backend_->delay_message(expired.key, 1));
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		EXPECT_EQ(std::get<0>(backend_->process_delayed_messages()), 1);
+		expect_ok(backend_->ack(lease_again()));
+
+		const auto swept = make_message("0123-4567-89AB-CDEF-0003");
+		enqueue_and_lease(swept, 0);
+		expect_ok(backend_->move_to_dlq(swept.key, "swept"));
+		const auto [metrics, error] = backend_->metrics(queue);
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.dlq, 1u);
+		EXPECT_EQ(metrics.ready + metrics.inflight + metrics.delayed, 0u);
+	}
+}
+
 // The FileSystem backend has no database.
 using DatabaseContractTest = BackendContractTest;
 

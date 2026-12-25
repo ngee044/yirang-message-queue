@@ -1373,3 +1373,46 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	const auto [ok, error] = adapter_->ack(*leased.lease);
 	EXPECT_TRUE(ok) << error.value_or("");
 }
+
+// TC-FS-35: leases outlive the daemon, so every build must give them the same names.
+TEST_F(FileSystemAdapterTest, FileNamesOfLongQueueNamesAreFixed)
+{
+	const auto make_message = [](const std::string& queue) -> MessageEnvelope
+	{
+		auto envelope = make_envelope(queue);
+		envelope.message_id = "0123-4567-89AB-CDEF-0123";
+		envelope.key = std::format("msg:{}:{}", queue, envelope.message_id);
+		return envelope;
+	};
+	const auto meta = temp_dir_->path_obj() / "fs/meta";
+	const std::string half(127, 'q');
+	const std::vector<std::pair<MessageEnvelope, fs::path>> messages = {
+		{ make_message(std::string(217, 'q')), lease_path(make_message(std::string(217, 'q'))).filename() },
+		{ make_message(half + "q" + half), "long_79cf99a4c527d747_0123-4567-89AB-CDEF-0123.json" },
+		{ make_message(half + "r" + half), "long_4257bbdc8648e878_0123-4567-89AB-CDEF-0123.json" }
+	};
+	for (const auto& [message, name] : messages)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+		const auto result = adapter_->lease_next(message.queue, "worker", 0);
+		ASSERT_TRUE(result.leased) << result.error.value_or("no message");
+		EXPECT_TRUE(fs::exists(meta / "leases" / name)) << name;
+	}
+	for (const auto& [message, name] : messages)
+	{
+		const auto [ok, error] = adapter_->delay_message(message.key, 60000);
+		EXPECT_TRUE(ok) << error.value_or("");
+		EXPECT_FALSE(fs::exists(meta / "leases" / name)) << name;
+		EXPECT_TRUE(fs::exists(meta / "delayed" / name)) << name;
+	}
+
+	const std::string queue(255, 'q');
+	QueuePolicy policy;
+	policy.visibility_timeout_sec = 45;
+	const auto [saved, save_error] = adapter_->save_policy(queue, policy);
+	EXPECT_TRUE(saved) << save_error.value_or("");
+	reopen();
+	const auto loaded = std::get<0>(adapter_->load_policy(queue));
+	ASSERT_TRUE(loaded.has_value());
+	EXPECT_EQ(loaded->visibility_timeout_sec, 45);
+}

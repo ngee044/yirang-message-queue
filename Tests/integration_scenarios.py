@@ -287,6 +287,13 @@ def invalid_requests(mq):
     long_id = "a" * 60000
     mq.reject("publish", {"queue": "invalid", "message": json.dumps({"deviceId": long_id + " "})},
               "ERR_VALIDATION_FAILED")
+    # A number that does not fit would have become another one.
+    message = {"message": {"deviceId": "x"}}
+    for options in ({"priority": 2**31}, {"delayMs": 2**63 - 1}, {"delayMs": 2**64 - 1}):
+        mq.reject("publish", {"queue": "invalid", "message": '{"deviceId":"x"}', **options}, "ERR_INVALID_REQUEST")
+        mq.reject("batch_publish", {"queue": "invalid", "messages": [message, {**message, **options}]}, "ERR_INVALID_REQUEST")
+    for visibility in (0, 2**31):
+        mq.reject("consume", {"queue": "invalid", "visibilityTimeoutSec": visibility}, "ERR_INVALID_REQUEST")
     mq.empty("invalid")
     key = mq.publish("invalid", long_id)
     result = mq.lease("invalid", key)

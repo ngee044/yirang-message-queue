@@ -18,6 +18,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include <sys/stat.h>
 
@@ -54,6 +55,29 @@ namespace
 			throw std::length_error(std::format("nested more than {} levels deep", MAX_JSON_DEPTH));
 		}
 		return value;
+	}
+
+	// The number in this field without its fraction, or the default if the field is missing. Converting a number to a type that
+	// cannot hold it gives another number, or is undefined if it is a double, so the range is checked first.
+	auto read_integer(const json& fields, const std::string& name, int64_t default_value, int64_t minimum, int64_t maximum)
+		-> std::tuple<int64_t, std::optional<std::string>>
+	{
+		const auto field = fields.find(name);
+		if (field == fields.end())
+		{
+			return { default_value, std::nullopt };
+		}
+
+		const bool fits = field->is_number_float() ? field->get<double>() >= -0x1p63 && field->get<double>() < 0x1p63
+												   : !field->is_number_unsigned() || std::in_range<int64_t>(field->get<uint64_t>());
+		// This throws if the field is not a number.
+		const auto value = fits ? field->get<int64_t>() : 0;
+		if (!fits || value < minimum || value > maximum)
+		{
+			return { default_value, std::format("{} must be from {} to {}", name, minimum, maximum) };
+		}
+
+		return { value, std::nullopt };
 	}
 
 	auto enqueue_error_code(const std::optional<std::string>& error) -> const char*
@@ -889,11 +913,16 @@ auto MailboxHandler::handle_publish(const MailboxRequest& request) -> MailboxRes
 		envelope.queue = payload["queue"].get<std::string>();
 		envelope.payload_json = payload.value("message", "{}");
 		envelope.attributes_json = payload.value("attributes", "{}");
-		envelope.priority = payload.value("priority", 0);
 		envelope.created_at_ms = current_time_ms();
 		envelope.target_consumer_id = payload.value("targetConsumerId", "");
 
-		int64_t delay_ms = payload.value("delayMs", static_cast<int64_t>(0));
+		const auto [priority, priority_error] = read_integer(payload, "priority", 0, INT32_MIN, INT32_MAX);
+		const auto [delay_ms, delay_error] = read_integer(payload, "delayMs", 0, INT64_MIN, INT64_MAX - envelope.created_at_ms);
+		if (priority_error.has_value() || delay_error.has_value())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, priority_error.has_value() ? *priority_error : *delay_error);
+		}
+		envelope.priority = static_cast<int32_t>(priority);
 		envelope.available_at_ms = envelope.created_at_ms + delay_ms;
 
 		// Calculate TTL expiration from queue policy
@@ -958,9 +987,13 @@ auto MailboxHandler::handle_consume_next(const MailboxRequest& request) -> Mailb
 		std::string queue = payload["queue"].get<std::string>();
 		std::string consumer_id = payload.value("consumerId", request.client_id);
 		const auto policy = queue_manager_ ? queue_manager_->get_policy(queue) : std::nullopt;
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(policy));
+		const auto [visibility_timeout, visibility_error] = read_integer(payload, "visibilityTimeoutSec", default_visibility_timeout(policy), 1, INT32_MAX);
+		if (visibility_error.has_value())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, *visibility_error);
+		}
 
-		auto result = backend_->lease_next(queue, consumer_id, visibility_timeout);
+		auto result = backend_->lease_next(queue, consumer_id, static_cast<int32_t>(visibility_timeout));
 
 		if (!result.leased)
 		{
@@ -1119,9 +1152,13 @@ auto MailboxHandler::handle_extend_lease(const MailboxRequest& request) -> Mailb
 		lease.message_key = payload["messageKey"].get<std::string>();
 		lease.consumer_id = payload.value("consumerId", request.client_id);
 
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(find_policy(lease.message_key)));
+		const auto [visibility_timeout, visibility_error] = read_integer(payload, "visibilityTimeoutSec", default_visibility_timeout(find_policy(lease.message_key)), 1, INT32_MAX);
+		if (visibility_error.has_value())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, *visibility_error);
+		}
 
-		auto [ok, error] = backend_->extend_lease(lease, visibility_timeout);
+		auto [ok, error] = backend_->extend_lease(lease, static_cast<int32_t>(visibility_timeout));
 		if (!ok)
 		{
 			return build_settle_error_response(request.request_id, "extend_lease", error);
@@ -1400,9 +1437,13 @@ auto MailboxHandler::handle_list_dlq(const MailboxRequest& request) -> MailboxRe
 		}
 
 		std::string queue = payload["queue"].get<std::string>();
-		int32_t limit = payload.value("limit", 100);
+		const auto [limit, limit_error] = read_integer(payload, "limit", 100, INT64_MIN, INT64_MAX);
+		if (limit_error.has_value())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, *limit_error);
+		}
 
-		auto [dlq_messages, error] = backend_->list_dlq_messages(queue, limit);
+		auto [dlq_messages, error] = backend_->list_dlq_messages(queue, static_cast<int32_t>(std::clamp<int64_t>(limit, INT32_MIN, INT32_MAX)));
 
 		if (error.has_value())
 		{
@@ -1633,20 +1674,32 @@ auto MailboxHandler::handle_batch_publish(const MailboxRequest& request) -> Mail
 		std::string first_failure;
 
 		auto now = current_time_ms();
-		int32_t default_priority = payload.value("priority", 0);
+		const auto [default_priority, default_error] = read_integer(payload, "priority", 0, INT32_MIN, INT32_MAX);
+		if (default_error.has_value())
+		{
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, *default_error);
+		}
 
+		size_t position = 0;
 		for (const auto& msg_json : messages_array)
 		{
+			++position;
+			const auto [priority, priority_error] = read_integer(msg_json, "priority", default_priority, INT32_MIN, INT32_MAX);
+			const auto [delay_ms, delay_error] = read_integer(msg_json, "delayMs", 0, INT64_MIN, INT64_MAX - now);
+			if (priority_error.has_value() || delay_error.has_value())
+			{
+				return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, std::format("message {} of {}: {}",
+					position, messages_array.size(), priority_error.has_value() ? *priority_error : *delay_error));
+			}
+
 			MessageEnvelope envelope;
 			envelope.message_id = generate_uuid();
 			envelope.key = std::format("msg:{}:{}", queue, envelope.message_id);
 			envelope.queue = queue;
 			envelope.payload_json = msg_json.contains("message") ? msg_json["message"].dump() : msg_json.dump();
 			envelope.attributes_json = msg_json.contains("attributes") ? msg_json["attributes"].dump() : "{}";
-			envelope.priority = msg_json.value("priority", default_priority);
+			envelope.priority = static_cast<int32_t>(priority);
 			envelope.created_at_ms = now;
-
-			int64_t delay_ms = msg_json.value("delayMs", static_cast<int64_t>(0));
 			envelope.available_at_ms = now + delay_ms;
 
 			envelope.target_consumer_id = msg_json.value("targetConsumerId", "");
@@ -1723,19 +1776,19 @@ auto MailboxHandler::handle_batch_consume(const MailboxRequest& request) -> Mail
 		// is consistent between consume and batch-consume flows. (Defect D-30)
 		std::string consumer_id = payload.value("consumerId", request.client_id);
 		const auto policy = queue_manager_ ? queue_manager_->get_policy(queue) : std::nullopt;
-		int32_t visibility_timeout = payload.value("visibilityTimeoutSec", default_visibility_timeout(policy));
-		int32_t max_messages = payload.value("maxMessages", 10);
-
-		if (max_messages <= 0)
+		const auto [visibility_timeout, visibility_error] = read_integer(payload, "visibilityTimeoutSec", default_visibility_timeout(policy), 1, INT32_MAX);
+		if (visibility_error.has_value())
 		{
-			max_messages = 1;
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, *visibility_error);
 		}
-		if (max_messages > 100)
+		const auto [max_messages, max_error] = read_integer(payload, "maxMessages", 10, INT64_MIN, INT64_MAX);
+		if (max_error.has_value())
 		{
-			max_messages = 100;
+			return build_error_response(request.request_id, MailboxErrorCode::INVALID_REQUEST, *max_error);
 		}
 
-		auto [results, error] = backend_->batch_lease_next(queue, consumer_id, visibility_timeout, max_messages);
+		auto [results, error] = backend_->batch_lease_next(queue, consumer_id, static_cast<int32_t>(visibility_timeout),
+			static_cast<int32_t>(std::clamp<int64_t>(max_messages, 1, 100)));
 		if (error.has_value())
 		{
 			Logger::handle().write(LogTypes::Error, std::format("Batch consume failed for queue {}: {}", queue, error.value()));

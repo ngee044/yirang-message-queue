@@ -49,6 +49,8 @@ public:
 		LeaseToken lease;
 		std::string reason;
 		bool requeue = false;
+		int32_t retry_limit = 0;
+		bool dlq_enabled = false;
 	};
 
 	struct ExtendLeaseRecord
@@ -164,11 +166,11 @@ public:
 		return { false, "mock ack failure" };
 	}
 
-	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t /*retry_limit*/ = -1)
+	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1, bool dlq_enabled = true)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		nack_calls_.push_back({ lease, reason, requeue });
+		nack_calls_.push_back({ lease, reason, requeue, retry_limit, dlq_enabled });
 		if (nack_should_succeed)
 		{
 			return { true, std::nullopt };
@@ -889,6 +891,29 @@ TEST_F(MailboxHandlerTest, NackWithoutRequeue)
 	auto calls = mock_backend_->get_nack_calls();
 	ASSERT_GE(calls.size(), 1u);
 	EXPECT_FALSE(calls[0].requeue);
+}
+
+// TC-MBX-38
+TEST_F(MailboxHandlerTest, NackFollowsThePolicyOfTheQueue)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	QueuePolicy policy;
+	policy.retry.limit = 3;
+	policy.dlq.enabled = true;
+	queue_manager_->register_queue("dlq", policy);
+	policy.dlq.enabled = false;
+	queue_manager_->register_queue("no-dlq", policy);
+
+	for (const auto& [queue, retry_limit, dlq_enabled] : { std::tuple{ "dlq", 3, true }, std::tuple{ "no-dlq", 3, false }, std::tuple{ "other", -1, true } })
+	{
+		write_request(make_request_json(queue, "client-1", "nack", { { "messageKey", std::format("msg:{}:id", queue) }, { "requeue", true } }));
+		ASSERT_TRUE(wait_for_response("client-1", queue).has_value()) << queue;
+		const auto call = mock_backend_->get_nack_calls().back();
+		EXPECT_EQ(call.retry_limit, retry_limit) << queue;
+		EXPECT_EQ(call.dlq_enabled, dlq_enabled) << queue;
+	}
 }
 
 TEST_F(MailboxHandlerTest, NackMissingMessageKeyReturnsError)

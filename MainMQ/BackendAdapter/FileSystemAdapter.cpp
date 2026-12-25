@@ -1,9 +1,11 @@
 #include "FileSystemAdapter.h"
 
+#include "FailedMessage.h"
 #include "File.h"
 
 #include "Generator.h"
 #include "Logger.h"
+#include "StoredMessage.h"
 
 #include <nlohmann/json.hpp>
 
@@ -35,6 +37,7 @@ auto FileSystemAdapter::open(const BackendConfig& config) -> std::tuple<bool, st
 	}
 
 	fs_config_ = config.filesystem;
+	failed_root_ = config.failed_root;
 
 	auto [ok, error] = ensure_directories();
 	if (!ok)
@@ -404,7 +407,7 @@ auto FileSystemAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::op
 	return { true, std::nullopt };
 }
 
-auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit)
+auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit, bool dlq_enabled)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -460,6 +463,11 @@ auto FileSystemAdapter::nack(const LeaseToken& lease, const std::string& reason,
 	if (requeue && retry_limit >= 0 && meta.attempt >= retry_limit)
 	{
 		effective_requeue = false;
+	}
+
+	if (requeue && !effective_requeue && !dlq_enabled)
+	{
+		return move_message_to_file(lease.message_key, meta, reason);
 	}
 
 	if (effective_requeue)
@@ -953,8 +961,96 @@ auto FileSystemAdapter::move_to_dlq(const std::string& message_key, const std::s
 		return { false, meta_error };
 	}
 
-	auto& meta = meta_opt.value();
+	return move_message_to_dlq(message_key, meta_opt->queue, reason);
+}
 
+auto FileSystemAdapter::move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+
+	if (!is_open_)
+	{
+		return { false, "adapter not open" };
+	}
+
+	auto [meta, meta_error] = read_lease_meta(message_key);
+	if (!meta.has_value())
+	{
+		return { false, meta_error };
+	}
+
+	// A new lease can have been issued since the list of expired ones was made.
+	if (current_time_ms() < meta->lease_until_ms)
+	{
+		return { false, "message has no expired lease" };
+	}
+
+	return move_message_to_file(message_key, *meta, reason);
+}
+
+auto FileSystemAdapter::move_message_to_file(const std::string& message_key, const LeaseMeta& meta, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	const auto message_id = message_key.substr(message_key.rfind(':') + 1);
+	const auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, std::format("{}.json", message_id));
+	if (is_message_file_missing(processing_path))
+	{
+		return remove_stale_lease(message_key);
+	}
+
+	auto [content, read_error] = read_message_file(processing_path);
+	if (read_error.has_value() && !read_error->damaged)
+	{
+		return { false, read_error->message };
+	}
+
+	std::optional<MessageEnvelope> message;
+	std::optional<std::string> damage;
+	if (content.has_value())
+	{
+		std::tie(message, damage) = deserialize_envelope(*content, processing_path);
+	}
+	else
+	{
+		damage = read_error->message;
+	}
+
+	if (!message.has_value())
+	{
+		const auto dlq_reason = std::format("damaged message: {}", damage.value_or("unknown"));
+		auto [moved, move_error] = move_message_to_dlq(message_key, meta.queue, dlq_reason);
+		if (moved)
+		{
+			Logger::handle().write(LogTypes::Error, std::format("Moved message {} to the DLQ: {}", message_key, dlq_reason));
+		}
+		return { moved, move_error };
+	}
+
+	message->key = message_key;
+	message->message_id = message_id;
+	message->queue = meta.queue;
+	message->attempt = meta.attempt;
+
+	auto [saved, save_error] = save_failed_message(failed_root_, *message, reason);
+	if (!saved)
+	{
+		return { false, save_error };
+	}
+
+	auto [deleted, delete_error] = delete_file(processing_path);
+	if (!deleted)
+	{
+		return { false, delete_error };
+	}
+
+	delete_lease_meta(message_key);
+
+	return { true, std::nullopt };
+}
+
+auto FileSystemAdapter::move_message_to_dlq(const std::string& message_key, const std::string& queue, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
 	auto parts = message_key.rfind(':');
 	if (parts == std::string::npos)
 	{
@@ -963,16 +1059,16 @@ auto FileSystemAdapter::move_to_dlq(const std::string& message_key, const std::s
 	auto message_id = message_key.substr(parts + 1);
 	auto filename = std::format("{}.json", message_id);
 
-	auto processing_path = build_queue_path(meta.queue, fs_config_.processing_dir, filename);
-	auto dlq_path = build_queue_path(meta.queue, fs_config_.dlq_dir, filename);
+	auto processing_path = build_queue_path(queue, fs_config_.processing_dir, filename);
+	auto dlq_path = build_queue_path(queue, fs_config_.dlq_dir, filename);
 	// As in delay_message(), a missing folder says nothing about the message.
-	if (is_missing(processing_path) && !is_missing(build_queue_path(meta.queue, fs_config_.processing_dir)))
+	if (is_missing(processing_path) && !is_missing(build_queue_path(queue, fs_config_.processing_dir)))
 	{
 		return remove_stale_lease(message_key);
 	}
 
 	// Update message with DLQ info
-	auto [content, read_error] = read_file(processing_path);
+	auto [content, read_error] = read_message_file(processing_path);
 	if (content.has_value())
 	{
 		try

@@ -1132,3 +1132,30 @@ TEST_F(SQLiteAdapterTest, LeaseReportsDamagedMessageThatCannotBeMoved)
 	EXPECT_FALSE(result.error.has_value()) << result.error.value_or("");
 	EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).dlq, 1u);
 }
+
+// TC-SQL-35
+TEST_F(SQLiteAdapterTest, MoveToFileCanBeRepeatedAfterFailedCommit)
+{
+	const auto envelope = make_envelope("failed");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	ASSERT_TRUE(adapter_->lease_next(envelope.queue, "worker", 0).leased);
+	const auto file = temp_dir_->path_obj() / "failed/failed" / (envelope.message_id + ".json");
+
+	DataBase::SQLite db;
+	ASSERT_TRUE(db.open(temp_dir_->path() + "/test.db"));
+	ASSERT_TRUE(db.execute(
+		"CREATE TABLE guard (key TEXT REFERENCES kv(key) DEFERRABLE INITIALLY DEFERRED);"
+		"CREATE TRIGGER fail_commit AFTER DELETE ON msg_index BEGIN INSERT INTO guard VALUES ('missing'); END;"));
+	EXPECT_FALSE(std::get<0>(adapter_->move_to_file(envelope.key, "first")));
+	EXPECT_TRUE(fs::exists(file));
+	EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).inflight, 1u);
+	ASSERT_TRUE(db.execute("DROP TRIGGER fail_commit;"));
+
+	auto [ok, error] = adapter_->move_to_file(envelope.key, "second");
+	EXPECT_TRUE(ok) << error.value_or("");
+	EXPECT_EQ(std::get<0>(adapter_->metrics(envelope.queue)).inflight, 0u);
+	std::string content;
+	std::getline(std::ifstream(file), content, '\0');
+	EXPECT_NE(content.find("second"), std::string::npos) << content;
+	EXPECT_EQ(std::distance(fs::directory_iterator(file.parent_path()), fs::directory_iterator()), 1);
+}

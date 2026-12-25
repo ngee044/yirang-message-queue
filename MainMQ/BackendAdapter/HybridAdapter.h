@@ -22,8 +22,8 @@ public:
 	auto lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override;
 	auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> override;
-	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1)
-		-> std::tuple<bool, std::optional<std::string>> override;
+	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
+		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> override;
 	auto extend_lease(const LeaseToken& lease, const int32_t& visibility_timeout_sec)
 		-> std::tuple<bool, std::optional<std::string>> override;
 
@@ -38,6 +38,7 @@ public:
 	auto get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> override;
 	auto delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>> override;
 	auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
+	auto move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
 
 	auto list_dlq_messages(const std::string& queue, int32_t limit) -> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override;
 	auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1) -> std::tuple<bool, std::optional<std::string>> override;
@@ -61,6 +62,9 @@ private:
 	auto move_message_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>;
 	// Finishes the request instead that was cut short after it had moved the payload.
 	auto move_damaged_message(const std::string& queue, const std::string& message_key, const std::string& cause)
+		-> std::tuple<bool, std::optional<std::string>>;
+	// Ends the open transaction, in which the caller has checked the lease.
+	auto move_message_to_file(const std::string& queue, const std::string& message_key, const std::string& reason)
 		-> std::tuple<bool, std::optional<std::string>>;
 	// Needs an open transaction.
 	auto delete_rows(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
@@ -112,6 +116,7 @@ private:
 	std::string schema_path_;
 	std::string payload_root_;
 	SQLiteConfig sqlite_config_;
+	std::string failed_root_;
 	DataBase::SQLite db_;
 	mutable std::mutex db_mutex_;
 };

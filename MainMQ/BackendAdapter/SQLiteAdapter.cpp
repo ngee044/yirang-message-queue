@@ -1,6 +1,7 @@
 #include "SQLiteAdapter.h"
 
 #include "Converter.h"
+#include "FailedMessage.h"
 #include "File.h"
 #include "Generator.h"
 #include "Logger.h"
@@ -121,6 +122,7 @@ auto SQLiteAdapter::open(const BackendConfig& config) -> std::tuple<bool, std::o
 	}
 
 	sqlite_config_ = config.sqlite;
+	failed_root_ = config.failed_root;
 	if (sqlite_config_.kv_table.empty())
 	{
 		sqlite_config_.kv_table = "kv";
@@ -545,7 +547,7 @@ auto SQLiteAdapter::ack(const LeaseToken& lease) -> std::tuple<bool, std::option
 	return { true, std::nullopt };
 }
 
-auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit)
+auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit, bool dlq_enabled)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
@@ -634,6 +636,41 @@ auto SQLiteAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 			db_.rollback();
 			return { false, commit_result.error() };
 		}
+	}
+	else if (requeue && !dlq_enabled)
+	{
+		auto tx_result = db_.begin_transaction();
+		if (!tx_result)
+		{
+			return { false, tx_result.error() };
+		}
+
+		auto stmt_result = db_.prepare(std::format(
+			"SELECT 1 FROM {} WHERE message_key = ? AND state = 'inflight' AND (? = '' OR lease_id = ?) AND lease_consumer_id = ? AND lease_until > ?;",
+			sqlite_config_.message_index_table
+		));
+		if (!stmt_result)
+		{
+			db_.rollback();
+			return { false, stmt_result.error() };
+		}
+
+		auto stmt = *stmt_result;
+		stmt->bind_text(1, lease.message_key);
+		stmt->bind_text(2, lease.lease_id);
+		stmt->bind_text(3, lease.lease_id);
+		stmt->bind_text(4, lease.consumer_id);
+		stmt->bind_int64(5, now);
+
+		int step_result = stmt->step();
+		if (step_result != SQLITE_ROW)
+		{
+			db_.rollback();
+			return { false, step_result == SQLITE_DONE
+				? "nack rejected: lease not held, already expired, or held by another consumer" : step_error(step_result) };
+		}
+
+		return move_message_to_file(lease.message_key, reason);
 	}
 	else
 	{
@@ -1207,6 +1244,122 @@ auto SQLiteAdapter::move_to_dlq(const std::string& message_key, const std::strin
 	}
 
 	return move_message_to_dlq(message_key, reason);
+}
+
+auto SQLiteAdapter::move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(db_mutex_);
+
+	if (!db_.is_open())
+	{
+		return { false, "database is not open" };
+	}
+
+	auto tx_result = db_.begin_transaction();
+	if (!tx_result)
+	{
+		return { false, tx_result.error() };
+	}
+
+	auto stmt_result = db_.prepare(std::format(
+		"SELECT 1 FROM {} WHERE message_key = ? AND state = 'inflight' AND lease_until <= ?;",
+		sqlite_config_.message_index_table
+	));
+	if (!stmt_result)
+	{
+		db_.rollback();
+		return { false, stmt_result.error() };
+	}
+
+	auto stmt = *stmt_result;
+	stmt->bind_text(1, message_key);
+	stmt->bind_int64(2, current_time_ms());
+
+	int step_result = stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_result == SQLITE_DONE ? "message has no expired lease" : step_error(step_result) };
+	}
+
+	return move_message_to_file(message_key, reason);
+}
+
+auto SQLiteAdapter::move_message_to_file(const std::string& message_key, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	auto index_stmt_result = db_.prepare(std::format(
+		"SELECT queue, priority, attempt, target_consumer_id FROM {} WHERE message_key = ?;",
+		sqlite_config_.message_index_table
+	));
+	if (!index_stmt_result)
+	{
+		db_.rollback();
+		return { false, index_stmt_result.error() };
+	}
+
+	auto index_stmt = *index_stmt_result;
+	index_stmt->bind_text(1, message_key);
+
+	int step_result = index_stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_error(step_result) };
+	}
+
+	const auto queue = index_stmt->column_text(0);
+	auto [message, read_error] = read_message(queue, message_key);
+	if (!message.has_value())
+	{
+		db_.rollback();
+		if (read_error->damaged)
+		{
+			return move_damaged_message(message_key, read_error->message);
+		}
+		return { false, read_error->message };
+	}
+
+	message->message_id = message_key.substr(message_key.rfind(':') + 1);
+	message->queue = queue;
+	message->priority = index_stmt->column_int(1);
+	message->attempt = index_stmt->column_int(2);
+	message->target_consumer_id = index_stmt->column_text(3);
+
+	auto [saved, save_error] = save_failed_message(failed_root_, *message, reason);
+	if (!saved)
+	{
+		db_.rollback();
+		return { false, save_error };
+	}
+
+	for (const auto& sql : { std::format("DELETE FROM {} WHERE message_key = ?;", sqlite_config_.message_index_table),
+			 std::format("DELETE FROM {} WHERE key = ?;", sqlite_config_.kv_table) })
+	{
+		auto stmt_result = db_.prepare(sql);
+		if (!stmt_result)
+		{
+			db_.rollback();
+			return { false, stmt_result.error() };
+		}
+
+		auto stmt = *stmt_result;
+		stmt->bind_text(1, message_key);
+		if (stmt->step() != SQLITE_DONE)
+		{
+			db_.rollback();
+			return { false, "failed to delete the saved message" };
+		}
+	}
+
+	auto commit_result = db_.commit();
+	if (!commit_result)
+	{
+		db_.rollback();
+		return { false, commit_result.error() };
+	}
+
+	return { true, std::nullopt };
 }
 
 auto SQLiteAdapter::move_damaged_message(const std::string& message_key, const std::string& cause)

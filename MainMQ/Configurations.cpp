@@ -135,6 +135,7 @@ namespace
 			config.type = backend_type_;
 			config.sqlite = sqlite_config_;
 			config.filesystem = filesystem_config_;
+			config.failed_root = (std::filesystem::path(data_root_) / "failed").string();
 			return config;
 		}
 

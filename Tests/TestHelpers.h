@@ -41,6 +41,7 @@ inline auto make_sqlite_config(const std::string& temp_dir) -> BackendConfig
 {
 	BackendConfig config;
 	config.type = BackendType::SQLite;
+	config.failed_root = temp_dir + "/failed";
 	config.sqlite.db_path = temp_dir + "/test.db";
 	config.sqlite.kv_table = "kv";
 	config.sqlite.message_index_table = "msg_index";
@@ -55,6 +56,7 @@ inline auto make_fs_config(const std::string& temp_dir) -> BackendConfig
 {
 	BackendConfig config;
 	config.type = BackendType::FileSystem;
+	config.failed_root = temp_dir + "/failed";
 	config.filesystem.root = temp_dir + "/fs";
 	config.filesystem.inbox_dir = "inbox";
 	config.filesystem.processing_dir = "processing";
@@ -69,6 +71,7 @@ inline auto make_hybrid_config(const std::string& temp_dir) -> BackendConfig
 {
 	BackendConfig config;
 	config.type = BackendType::Hybrid;
+	config.failed_root = temp_dir + "/failed";
 	config.sqlite.db_path = temp_dir + "/hybrid.db";
 	config.sqlite.kv_table = "kv";
 	config.sqlite.message_index_table = "msg_index";

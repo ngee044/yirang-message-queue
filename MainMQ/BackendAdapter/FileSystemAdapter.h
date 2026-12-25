@@ -19,8 +19,8 @@ public:
 	auto lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec)
 		-> LeaseResult override;
 	auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> override;
-	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1)
-		-> std::tuple<bool, std::optional<std::string>> override;
+	auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
+		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> override;
 	auto extend_lease(const LeaseToken& lease, const int32_t& visibility_timeout_sec)
 		-> std::tuple<bool, std::optional<std::string>> override;
 
@@ -35,6 +35,7 @@ public:
 	auto get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> override;
 	auto delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>> override;
 	auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
+	auto move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> override;
 
 	auto list_dlq_messages(const std::string& queue, int32_t limit) -> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override;
 	auto reprocess_dlq_message(const std::string& message_key, int32_t restart_ttl_sec = -1) -> std::tuple<bool, std::optional<std::string>> override;
@@ -78,6 +79,12 @@ private:
 	auto delete_lease_meta(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 	auto remove_stale_lease(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
 
+	// Expect mutex_ to be held and the lease to have been checked.
+	auto move_message_to_dlq(const std::string& message_key, const std::string& queue, const std::string& reason)
+		-> std::tuple<bool, std::optional<std::string>>;
+	auto move_message_to_file(const std::string& message_key, const LeaseMeta& meta, const std::string& reason)
+		-> std::tuple<bool, std::optional<std::string>>;
+
 	// Moves messages back to inbox if the daemon stopped in the middle of lease_next(), before it wrote their lease.
 	auto requeue_messages_without_lease(void) -> void;
 
@@ -101,6 +108,7 @@ private:
 private:
 	bool is_open_;
 	FileSystemConfig fs_config_;
+	std::string failed_root_;
 	std::map<std::string, QueuePolicy> policies_;
 	mutable std::mutex mutex_;
 };

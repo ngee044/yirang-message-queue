@@ -1,6 +1,7 @@
 #include "HybridAdapter.h"
 
 #include "Converter.h"
+#include "FailedMessage.h"
 #include "File.h"
 #include "Generator.h"
 #include "Logger.h"
@@ -74,6 +75,7 @@ auto HybridAdapter::open(const BackendConfig& config) -> std::tuple<bool, std::o
 	}
 
 	sqlite_config_ = config.sqlite;
+	failed_root_ = config.failed_root;
 
 	std::filesystem::path db_path(sqlite_config_.db_path);
 	auto parent_path = db_path.parent_path();
@@ -613,7 +615,7 @@ auto HybridAdapter::delete_rows(const std::string& message_key) -> std::tuple<bo
 	return { true, std::nullopt };
 }
 
-auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit)
+auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit, bool dlq_enabled)
 	-> std::tuple<bool, std::optional<std::string>>
 {
 	std::lock_guard<std::mutex> lock(db_mutex_);
@@ -664,6 +666,11 @@ auto HybridAdapter::nack(const LeaseToken& lease, const std::string& reason, con
 	if (requeue && retry_limit >= 0 && attempt >= retry_limit)
 	{
 		effective_requeue = false;
+	}
+
+	if (requeue && !effective_requeue && !dlq_enabled)
+	{
+		return move_message_to_file(queue, lease.message_key, reason);
 	}
 
 	auto message_id = extract_message_id_from_key(lease.message_key);
@@ -1178,6 +1185,113 @@ auto HybridAdapter::move_to_dlq(const std::string& message_key, const std::strin
 	}
 
 	return move_message_to_dlq(message_key, reason);
+}
+
+auto HybridAdapter::move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>
+{
+	std::lock_guard<std::mutex> lock(db_mutex_);
+
+	if (!is_open_)
+	{
+		return { false, "adapter not open" };
+	}
+
+	auto tx_result = db_.begin_transaction();
+	if (!tx_result)
+	{
+		return { false, tx_result.error() };
+	}
+
+	auto stmt_result = db_.prepare(std::format(
+		"SELECT queue FROM {} WHERE message_key = ? AND state = 'inflight' AND lease_until <= ?",
+		sqlite_config_.message_index_table
+	));
+	if (!stmt_result)
+	{
+		db_.rollback();
+		return { false, stmt_result.error() };
+	}
+	auto stmt = *stmt_result;
+	stmt->bind_text(1, message_key);
+	stmt->bind_int64(2, current_time_ms());
+
+	int step_result = stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_result == SQLITE_DONE ? "message has no expired lease" : step_error(step_result) };
+	}
+
+	return move_message_to_file(stmt->column_text(0), message_key, reason);
+}
+
+auto HybridAdapter::move_message_to_file(const std::string& queue, const std::string& message_key, const std::string& reason)
+	-> std::tuple<bool, std::optional<std::string>>
+{
+	const auto active_path = build_payload_path(queue, extract_message_id_from_key(message_key));
+	auto [message, read_error] = read_message(queue, message_key, active_path);
+	if (!message)
+	{
+		db_.rollback();
+		if (read_error->damaged)
+		{
+			return move_damaged_message(queue, message_key, read_error->message);
+		}
+		return { false, read_error->message };
+	}
+
+	auto index_stmt_result = db_.prepare(std::format(
+		"SELECT priority, attempt, target_consumer_id FROM {} WHERE message_key = ?",
+		sqlite_config_.message_index_table
+	));
+	if (!index_stmt_result)
+	{
+		db_.rollback();
+		return { false, index_stmt_result.error() };
+	}
+	auto index_stmt = *index_stmt_result;
+	index_stmt->bind_text(1, message_key);
+
+	int step_result = index_stmt->step();
+	if (step_result != SQLITE_ROW)
+	{
+		db_.rollback();
+		return { false, step_error(step_result) };
+	}
+	message->priority = index_stmt->column_int(0);
+	message->attempt = index_stmt->column_int(1);
+	message->target_consumer_id = index_stmt->column_text(2);
+
+	auto [saved, save_error] = save_failed_message(failed_root_, *message, reason);
+	if (!saved)
+	{
+		db_.rollback();
+		return { false, save_error };
+	}
+
+	auto [deleted, delete_error] = delete_rows(message_key);
+	if (!deleted)
+	{
+		db_.rollback();
+		return { false, delete_error };
+	}
+
+	auto commit_result = db_.commit();
+	if (!commit_result)
+	{
+		db_.rollback();
+		return { false, commit_result.error() };
+	}
+
+	// Not before the commit: if that failed, the message would be left without its payload.
+	std::error_code ec;
+	std::filesystem::remove(active_path, ec);
+	if (ec)
+	{
+		Logger::handle().write(LogTypes::Error, std::format("Failed to delete the payload of saved message {}: {}", message_key, ec.message()));
+	}
+
+	return { true, std::nullopt };
 }
 
 auto HybridAdapter::move_damaged_message(const std::string& queue, const std::string& message_key, const std::string& cause)

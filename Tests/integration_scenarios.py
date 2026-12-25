@@ -76,7 +76,7 @@ class Daemon:
                 {"field": "deviceId", "type": "pattern", "value": "^[^ ]+$"},
             ],
         }
-        names = ["cli", "invalid", "owner", "route", "retry", "expiry", "extension",
+        names = ["cli", "invalid", "owner", "route", "retry", "no-dlq", "expiry", "extension",
                  "delay", "ttl", "ttl-kept", "concurrent", "batch", "damaged", "restart", "background"]
         names.extend(extra_queues)
         config["queues"] = []
@@ -85,6 +85,9 @@ class Daemon:
             queue_policy["ttlSec"] = 1 if name in ("ttl", "ttl-kept") else 0
             if name == "ttl-kept":
                 queue_policy["dlq"]["restartTtlOnReprocess"] = False
+            if name == "no-dlq":
+                queue_policy["dlq"]["enabled"] = False
+                queue_policy["retry"]["limit"] = 1
             config["queues"].append({"name": name, "policy": queue_policy, "messageSchema": schema})
         (root / "main_mq_configuration.json").write_text(json.dumps(config))
         (root / "ipc/requests").mkdir(parents=True)
@@ -317,6 +320,28 @@ def nack_dlq(mq):
     mq.settle("ack", result)
     mq.reject("reprocess", {"messageKey": key}, "ERR_DLQ_NOT_FOUND")
     mq.empty("retry")
+    # Without a DLQ, the message is saved as a file. An explicit rejection is still kept in the store.
+    key = mq.publish("no-dlq", marker, attributes=json.dumps(attributes))
+    mq.settle("nack", mq.lease("no-dlq", key), requeue=True, reason="재시도 한도")
+    saved = take_failed_message(mq, "no-dlq", key)
+    check(saved["reason"] == "재시도 한도" and json.loads(saved["attributes"]) == attributes, f"wrong saved message: {saved}")
+    check(json.loads(saved["payload"]) == {"deviceId": marker}, f"payload changed in the file: {saved}")
+    mq.empty("no-dlq")
+    key = mq.publish("no-dlq")
+    mq.settle("nack", mq.lease("no-dlq", key), requeue=False)
+    check(mq.state("no-dlq", dlq=1), "rejected message not in the DLQ")
+    mq.ok("reprocess", {"messageKey": key})
+    mq.settle("ack", mq.lease("no-dlq", key))
+    mq.empty("no-dlq")
+
+
+def take_failed_message(mq, queue, key):
+    path = mq.root / "data/failed" / queue / f"{key.rsplit(':', 1)[1]}.json"
+    check(list(path.parent.iterdir()) == [path], "message not saved alone")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    check(saved["messageKey"] == key and saved["queue"] == queue and saved["attempt"] == 1, f"wrong saved message: {saved}")
+    path.unlink()
+    return saved
 
 
 def expired_lease(mq):
@@ -331,6 +356,12 @@ def expired_lease(mq):
     check(mq.state("expiry", inflight=1), "stale token changed current lease")
     mq.settle("ack", current)
     mq.empty("expiry")
+    key = mq.publish("no-dlq")
+    old = mq.lease("no-dlq", key, visibility=1)
+    eventually(lambda: mq.state("no-dlq"), "message at its retry limit leaves the store")
+    check("retry limit exceeded" in take_failed_message(mq, "no-dlq", key)["reason"], "wrong reason in the file")
+    mq.reject("ack", old["lease"], "ERR_INTERNAL_ERROR")
+    mq.empty("no-dlq")
 
 
 def extended_lease(mq):

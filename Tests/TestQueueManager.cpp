@@ -58,6 +58,12 @@ public:
 		return move_to_dlq_calls_;
 	}
 
+	auto get_move_to_file_calls(void) -> std::vector<MoveToDlqRecord>
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return move_to_file_calls_;
+	}
+
 	auto set_expired_inflight_messages(const std::vector<ExpiredLeaseInfo>& messages) -> void
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -90,6 +96,7 @@ public:
 		save_policy_calls_.clear();
 		delay_message_calls_.clear();
 		move_to_dlq_calls_.clear();
+		move_to_file_calls_.clear();
 	}
 
 	// -- BackendAdapter interface ---------------------------------------------
@@ -117,7 +124,7 @@ public:
 		return { true, std::nullopt };
 	}
 
-	auto nack(const LeaseToken& /*lease*/, const std::string& /*reason*/, const bool& /*requeue*/, int32_t /*retry_limit*/ = -1)
+	auto nack(const LeaseToken& /*lease*/, const std::string& /*reason*/, const bool& /*requeue*/, int32_t /*retry_limit*/ = -1, bool /*dlq_enabled*/ = true)
 		-> std::tuple<bool, std::optional<std::string>> override
 	{
 		return { true, std::nullopt };
@@ -188,6 +195,16 @@ public:
 		return { true, std::nullopt };
 	}
 
+	auto move_to_file(const std::string& message_key, const std::string& reason)
+		-> std::tuple<bool, std::optional<std::string>> override
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		move_to_file_calls_.push_back({ message_key, reason });
+		return { move_to_file_should_succeed, move_to_file_should_succeed ? std::nullopt : std::optional<std::string>("disk full") };
+	}
+
+	bool move_to_file_should_succeed = true;
+
 	auto list_dlq_messages(const std::string& /*queue*/, int32_t /*limit*/)
 		-> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override
 	{
@@ -242,6 +259,7 @@ private:
 	std::vector<SavePolicyRecord> save_policy_calls_;
 	std::vector<DelayMessageRecord> delay_message_calls_;
 	std::vector<MoveToDlqRecord> move_to_dlq_calls_;
+	std::vector<MoveToDlqRecord> move_to_file_calls_;
 	std::vector<ExpiredLeaseInfo> expired_inflight_messages_;
 	int32_t process_delayed_call_count_ = 0;
 	int32_t purge_expired_call_count_ = 0;
@@ -782,7 +800,7 @@ TEST_F(QueueManagerTest, DlqDisabled)
 	auto policy = make_policy(30, 2, "fixed", 1, 60, false, "");
 	queue_manager_->register_queue("test-queue", policy);
 
-	// attempt=5 >= limit=2, but DLQ disabled → message dropped (no move_to_dlq call)
+	// attempt=5 >= limit=2, but DLQ disabled → message saved as a file (no move_to_dlq call)
 	std::vector<ExpiredLeaseInfo> expired;
 	expired.push_back({ "msg-nodlq", "test-queue", 5 });
 	mock_backend_->set_expired_inflight_messages(expired);
@@ -793,6 +811,11 @@ TEST_F(QueueManagerTest, DlqDisabled)
 	wait_for_sweep();
 
 	queue_manager_->stop();
+
+	const auto file_calls = mock_backend_->get_move_to_file_calls();
+	ASSERT_FALSE(file_calls.empty());
+	EXPECT_EQ(file_calls.front().message_key, "msg-nodlq");
+	EXPECT_EQ(file_calls.front().reason, "retry limit exceeded (attempt 5)");
 
 	// Should NOT call move_to_dlq
 	auto dlq_calls = mock_backend_->get_move_to_dlq_calls();
@@ -819,6 +842,32 @@ TEST_F(QueueManagerTest, DlqDisabled)
 		}
 	}
 	EXPECT_FALSE(found_delay) << "Should NOT delay msg-nodlq when retry limit exceeded and DLQ disabled";
+}
+
+// TC-QM-14
+TEST_F(QueueManagerTest, SummaryCountsSavedFilesApart)
+{
+	// The key of a message must not be taken for the place where it went.
+	mock_backend_->set_expired_inflight_messages({ { "msg:dlq:1", "dlq", 2 }, { "msg:no-dlq:1", "no-dlq", 2 },
+		{ "msg:no-dlq:2", "no-dlq", 3 }, { "msg:no-dlq:3", "no-dlq", 1 } });
+
+	const auto records = records_of([&]()
+	{
+		for (const auto saved : { true, false })
+		{
+			mock_backend_->clear_all_records();
+			mock_backend_->move_to_file_should_succeed = saved;
+			queue_manager_ = create_manager();
+			queue_manager_->register_queue("dlq", make_policy(30, 2, "fixed", 1, 60, true));
+			queue_manager_->register_queue("no-dlq", make_policy(30, 2, "fixed", 1, 60, false));
+			ASSERT_TRUE(std::get<0>(queue_manager_->start()));
+			EXPECT_TRUE(wait_until([&]() { return !mock_backend_->get_delay_message_calls().empty(); }));
+			queue_manager_->stop();
+		}
+	});
+	EXPECT_NE(records.find("0 recovered, 1 to DLQ, 2 to files, 1 delayed for retry"), std::string::npos) << records;
+	EXPECT_NE(records.find("0 recovered, 1 to DLQ, 0 to files, 1 delayed for retry"), std::string::npos) << records;
+	EXPECT_NE(records.find("Failed to process expired message msg:no-dlq:2: disk full"), std::string::npos) << records;
 }
 
 // ---------------------------------------------------------------------------

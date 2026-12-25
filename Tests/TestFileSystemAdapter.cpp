@@ -9,6 +9,8 @@
 #include <thread>
 #include <chrono>
 
+#include <unistd.h>
+
 namespace fs = std::filesystem;
 
 class FileSystemAdapterTest : public ::testing::Test
@@ -1183,4 +1185,59 @@ TEST_F(FileSystemAdapterTest, ParseErrorsDoNotQuoteTheStoredMessage)
 
 	fs::rename(queue_dir / "processing" / filename, queue_dir / "dlq" / filename);
 	expect_hidden(std::get<1>(adapter_->reprocess_dlq_message(envelope.key)).value_or("no error"));
+}
+
+// TC-FS-30: the message has been settled already, so only its lease is left.
+TEST_F(FileSystemAdapterTest, MessageAtRetryLimitWithoutFileLosesItsLease)
+{
+	const auto processing = temp_dir_->path_obj() / "fs/settled/processing";
+	for (const auto visibility : { 30, 0 })
+	{
+		const auto envelope = make_envelope("settled");
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		const auto result = adapter_->lease_next(envelope.queue, "worker", visibility);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		const auto settle = [&]()
+		{
+			return visibility > 0 ? adapter_->nack(*result.lease, "failed", true, 1, false) : adapter_->move_to_file(envelope.key, "swept");
+		};
+
+		// Someone may have moved the whole folder away for a while, and the message with it.
+		fs::rename(processing, processing.string() + ".backup");
+		EXPECT_FALSE(std::get<0>(settle())) << visibility;
+		EXPECT_TRUE(fs::exists(lease_path(envelope))) << visibility;
+		fs::rename(processing.string() + ".backup", processing);
+
+		const auto filename = envelope.message_id + ".json";
+		fs::rename(processing / filename, processing.parent_path() / "archive" / filename);
+		auto [ok, error] = settle();
+		EXPECT_TRUE(ok) << error.value_or("");
+		EXPECT_FALSE(fs::exists(lease_path(envelope))) << visibility;
+	}
+	EXPECT_FALSE(fs::exists(temp_dir_->path_obj() / "failed"));
+}
+
+// TC-FS-31
+TEST_F(FileSystemAdapterTest, SavedMessageThatCannotBeRemovedKeepsItsLease)
+{
+	if (geteuid() == 0)
+	{
+		GTEST_SKIP() << "Nothing is closed to root";
+	}
+
+	const auto envelope = make_envelope("stuck");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	ASSERT_TRUE(adapter_->lease_next(envelope.queue, "worker", 0).leased);
+	const auto processing = temp_dir_->path_obj() / "fs/stuck/processing";
+	fs::permissions(processing, fs::perms::owner_read | fs::perms::owner_exec);
+	const auto [first, first_error] = adapter_->move_to_file(envelope.key, "swept");
+	fs::permissions(processing, fs::perms::owner_all);
+	EXPECT_FALSE(first);
+	EXPECT_TRUE(fs::exists(lease_path(envelope)));
+
+	auto [ok, error] = adapter_->move_to_file(envelope.key, "swept");
+	EXPECT_TRUE(ok) << error.value_or("");
+	EXPECT_FALSE(fs::exists(lease_path(envelope)));
+	EXPECT_TRUE(fs::is_empty(processing));
+	EXPECT_TRUE(fs::exists(temp_dir_->path_obj() / "failed/stuck" / (envelope.message_id + ".json")));
 }

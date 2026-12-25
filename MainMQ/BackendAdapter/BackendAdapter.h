@@ -71,6 +71,7 @@ struct BackendConfig
 	BackendType type = BackendType::SQLite;
 	FileSystemConfig filesystem;
 	SQLiteConfig sqlite;
+	std::string failed_root;
 };
 
 struct MessageEnvelope
@@ -169,9 +170,9 @@ public:
 	virtual auto ack(const LeaseToken& lease) -> std::tuple<bool, std::optional<std::string>> = 0;
 	// retry_limit >= 0 caps explicit requeue: when the message's attempt has reached it, the
 	// nack is routed to DLQ instead of ready, preventing a poison-message loop. -1 disables
-	// the cap (legacy behavior). (Defect D-06)
-	virtual auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1)
-		-> std::tuple<bool, std::optional<std::string>> = 0;
+	// the cap (legacy behavior). (Defect D-06) Without dlq_enabled such a message is saved as by move_to_file() instead.
+	virtual auto nack(const LeaseToken& lease, const std::string& reason, const bool& requeue, int32_t retry_limit = -1,
+		bool dlq_enabled = true) -> std::tuple<bool, std::optional<std::string>> = 0;
 	virtual auto extend_lease(const LeaseToken& lease, const int32_t& visibility_timeout_sec)
 		-> std::tuple<bool, std::optional<std::string>> = 0;
 
@@ -187,6 +188,14 @@ public:
 	virtual auto get_expired_inflight_messages(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>> = 0;
 	virtual auto delay_message(const std::string& message_key, int64_t delay_ms) -> std::tuple<bool, std::optional<std::string>> = 0;
 	virtual auto move_to_dlq(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>> = 0;
+	// Removes an inflight message whose lease has expired, after it has been saved as a file under failed_root. If it cannot be
+	// saved, it stays. A damaged message goes to the DLQ, and a request that was cut short is finished instead.
+	virtual auto move_to_file(const std::string& message_key, const std::string& reason) -> std::tuple<bool, std::optional<std::string>>
+	{
+		(void)message_key;
+		(void)reason;
+		return { false, "saving messages as files is not supported" };
+	}
 
 	// DLQ management
 	virtual auto list_dlq_messages(const std::string& queue, int32_t limit) -> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> = 0;

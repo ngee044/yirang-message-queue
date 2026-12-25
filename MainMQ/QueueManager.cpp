@@ -238,6 +238,7 @@ auto QueueManager::recover_expired_leases(void) -> void
 
 	int32_t recovered_count = 0;
 	int32_t dlq_count = 0;
+	int32_t file_count = 0;
 	int32_t delayed_count = 0;
 
 	for (const auto& info : expired_list)
@@ -248,17 +249,17 @@ auto QueueManager::recover_expired_leases(void) -> void
 		auto [ok, result_msg] = apply_retry_or_dlq(info.message_key, info.attempt, policy);
 		if (ok)
 		{
-			if (result_msg.has_value() && result_msg.value().find("dlq") != std::string::npos)
+			if (info.attempt < policy.retry.limit)
 			{
-				dlq_count++;
+				delayed_count++;
 			}
-			else if (info.attempt >= policy.retry.limit)
+			else if (policy.dlq.enabled)
 			{
 				dlq_count++;
 			}
 			else
 			{
-				delayed_count++;
+				file_count++;
 			}
 		}
 		else
@@ -270,12 +271,12 @@ auto QueueManager::recover_expired_leases(void) -> void
 		}
 	}
 
-	if (recovered_count > 0 || dlq_count > 0 || delayed_count > 0)
+	if (recovered_count > 0 || dlq_count > 0 || file_count > 0 || delayed_count > 0)
 	{
 		Logger::handle().write(
 			LogTypes::Information,
-			std::format("Processed {} expired leases: {} recovered, {} to DLQ, {} delayed for retry",
-				expired_list.size(), recovered_count, dlq_count, delayed_count)
+			std::format("Processed {} expired leases: {} recovered, {} to DLQ, {} to files, {} delayed for retry",
+				expired_list.size(), recovered_count, dlq_count, file_count, delayed_count)
 		);
 	}
 }
@@ -368,6 +369,8 @@ auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t at
 {
 	if (attempt >= policy.retry.limit)
 	{
+		const auto reason = std::format("retry limit exceeded (attempt {})", attempt);
+
 		// Move to DLQ
 		if (policy.dlq.enabled)
 		{
@@ -376,7 +379,6 @@ auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t at
 				std::format("Moving message {} to DLQ after {} attempts", message_key, attempt)
 			);
 
-			auto reason = std::format("retry limit exceeded (attempt {})", attempt);
 			auto [ok, error] = backend_->move_to_dlq(message_key, reason);
 			if (!ok)
 			{
@@ -391,12 +393,7 @@ auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t at
 		}
 		else
 		{
-			// DLQ disabled, message stays in current state
-			Logger::handle().write(
-				LogTypes::Information,
-				std::format("Message {} exceeded retry limit but DLQ is disabled", message_key)
-			);
-			return { true, "dlq disabled, message dropped" };
+			return backend_->move_to_file(message_key, reason);
 		}
 	}
 

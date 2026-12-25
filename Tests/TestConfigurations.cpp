@@ -76,15 +76,18 @@ public:
 		}
 	}
 
-	auto make_configurations() -> std::unique_ptr<Configurations>
+	auto make_configurations(std::vector<std::string> arguments = {}) -> std::unique_ptr<Configurations>
 	{
 		std::string fake_exe = exe_dir_ + "/fake_exe";
 		std::vector<char> exe_buf(fake_exe.begin(), fake_exe.end());
 		exe_buf.push_back('\0');
-		char* argv[] = { exe_buf.data() };
-		int argc = 1;
+		std::vector<char*> argv = { exe_buf.data() };
+		for (auto& argument : arguments)
+		{
+			argv.push_back(argument.data());
+		}
 
-		ArgumentParser args(argc, argv);
+		ArgumentParser args(static_cast<int32_t>(argv.size()), argv.data());
 		return std::make_unique<Configurations>(std::move(args));
 	}
 
@@ -885,6 +888,17 @@ TEST_F(ConfigurationsTest, BackendConfigComposition)
 	EXPECT_EQ(bc.sqlite.kv_table, "kv_store");
 	EXPECT_EQ(bc.filesystem.root, "/tmp/payload");
 	EXPECT_EQ(bc.filesystem.inbox_dir, "in");
+}
+
+// TC-CFG-14
+TEST_F(ConfigurationsTest, FailedMessagesAreKeptBelowDataRoot)
+{
+	ConfigFileGuard default_guard(json::object());
+	EXPECT_EQ(default_guard.make_configurations()->backend_config().failed_root, "./data/failed");
+
+	ConfigFileGuard guard({ { "paths", { { "dataRoot", "/tmp/mq/" } } } });
+	EXPECT_EQ(guard.make_configurations()->backend_config().failed_root, "/tmp/mq/failed");
+	EXPECT_EQ(guard.make_configurations({ "--data-root", "/tmp/other" })->backend_config().failed_root, "/tmp/other/failed");
 }
 
 // =============================================================================

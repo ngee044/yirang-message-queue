@@ -1075,7 +1075,9 @@ auto MailboxHandler::handle_nack(const MailboxRequest& request) -> MailboxRespon
 		const auto policy = find_policy(lease.message_key);
 		const int32_t retry_limit = policy.has_value() ? policy->retry.limit : -1;
 
-		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit);
+		const bool dlq_enabled = !policy.has_value() || policy->dlq.enabled;
+
+		auto [ok, error] = backend_->nack(lease, reason, requeue, retry_limit, dlq_enabled);
 		if (!ok)
 		{
 			return build_error_response(request.request_id, MailboxErrorCode::INTERNAL_ERROR, error.value_or("nack failed"));

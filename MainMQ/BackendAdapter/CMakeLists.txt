@@ -10,6 +10,7 @@ set(HEADER_FILES
 	SQLiteAdapter.h
 	FileSystemAdapter.h
 	HybridAdapter.h
+	FailedMessage.h
 	MessagePurge.h
 	StoredMessage.h
 )
@@ -18,6 +19,7 @@ set(SOURCE_FILES
 	SQLiteAdapter.cpp
 	FileSystemAdapter.cpp
 	HybridAdapter.cpp
+	FailedMessage.cpp
 	MessagePurge.cpp
 	StoredMessage.cpp
 )

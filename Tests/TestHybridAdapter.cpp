@@ -1696,3 +1696,74 @@ TEST_F(HybridAdapterTest, MoveToDlqAcceptsMissingPayload)
 	EXPECT_EQ(std::get<0>(adapter_->metrics("swept")).dlq, 1u);
 	EXPECT_EQ(std::get<0>(adapter_->purge_dlq_messages("swept", hybrid_now_ms())), 1);
 }
+
+// TC-HYB-36: such a message has been settled already, so it must not be saved as failed.
+TEST_F(HybridAdapterTest, MessageAtRetryLimitFinishesInterruptedMove)
+{
+	const std::string queue = "interrupted";
+	const std::vector<std::function<std::tuple<bool, std::optional<std::string>>(const LeaseToken&)>> settles = {
+		[this](const LeaseToken& lease) { return adapter_->nack(lease, "failed", true, 1, false); },
+		[this](const LeaseToken& lease)
+		{
+			EXPECT_TRUE(database().execute("UPDATE msg_index SET lease_until = 1 WHERE state = 'inflight';"));
+			return adapter_->move_to_file(lease.message_key, "swept");
+		}
+	};
+	for (const auto& settle : settles)
+	{
+		const auto acked = lease_and_move_payload(queue, archive_dir(queue));
+		auto [ack_finished, ack_error] = settle(acked);
+		EXPECT_TRUE(ack_finished) << ack_error.value_or("");
+		EXPECT_EQ(count(std::format("kv WHERE key = '{}'", acked.message_key)), "0");
+		EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}'", acked.message_key)), "0");
+		EXPECT_TRUE(fs::exists(payload_file(archive_dir(queue), acked.message_key)));
+
+		const auto dead = lease_and_move_payload(queue, dlq_dir(queue));
+		auto [move_finished, move_error] = settle(dead);
+		EXPECT_TRUE(move_finished) << move_error.value_or("");
+		EXPECT_EQ(count(std::format("msg_index WHERE message_key = '{}' AND state = 'dlq'", dead.message_key)), "1");
+		EXPECT_TRUE(fs::exists(payload_file(dlq_dir(queue), dead.message_key)));
+	}
+	EXPECT_FALSE(fs::exists(temp_dir_->path_obj() / "failed"));
+}
+
+// TC-HYB-37
+TEST_F(HybridAdapterTest, MoveToFileKeepsPayloadUntilTheRowsAreGone)
+{
+	const std::string queue = "failed";
+	const auto active = fs::path(active_dir(queue));
+	const auto expire_lease = [this]() { ASSERT_TRUE(database().execute("UPDATE msg_index SET lease_until = 1 WHERE state = 'inflight';")); };
+
+	const auto lease = enqueue_and_lease(queue);
+	expire_lease();
+	fail_commits("DELETE ON msg_index");
+	EXPECT_FALSE(std::get<0>(adapter_->move_to_file(lease.message_key, "swept")));
+	EXPECT_TRUE(fs::exists(payload_file(active.string(), lease.message_key)));
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+	allow_commits();
+
+	// The payload of a missing folder may come back.
+	fs::rename(active, active.string() + ".backup");
+	EXPECT_FALSE(std::get<0>(adapter_->move_to_file(lease.message_key, "swept")));
+	EXPECT_EQ(std::get<0>(adapter_->metrics(queue)).inflight, 1u);
+	fs::rename(active.string() + ".backup", active);
+
+	auto [ok, error] = adapter_->move_to_file(lease.message_key, "swept");
+	EXPECT_TRUE(ok) << error.value_or("");
+	EXPECT_EQ(count("msg_index"), "0");
+	EXPECT_EQ(count("kv"), "0");
+	EXPECT_TRUE(fs::is_empty(active));
+	EXPECT_TRUE(fs::exists(payload_file(temp_dir_->path() + "/failed/" + queue, lease.message_key)));
+
+	// Nothing is closed to root.
+	if (geteuid() != 0)
+	{
+		const auto stuck = enqueue_and_lease(queue);
+		expire_lease();
+		fs::permissions(active, fs::perms::owner_read | fs::perms::owner_exec);
+		auto [saved, save_error] = adapter_->move_to_file(stuck.message_key, "swept");
+		fs::permissions(active, fs::perms::owner_all);
+		EXPECT_TRUE(saved) << "the message has left the store: " << save_error.value_or("");
+		EXPECT_EQ(count("msg_index"), "0");
+	}
+}

@@ -899,7 +899,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | 스위트 | 대상 |
 |--------|------|
 | `TestSQLiteAdapter` / `TestFileSystemAdapter` / `TestHybridAdapter` | 백엔드별 저장·lease·재시도·DLQ 동작 |
-| `TestBackendContract` | 26개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 1개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
+| `TestBackendContract` | 27개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
 | `TestQueueManager` | lease 회수, 백오프 계산, TTL purge, 종료 |
 | `TestMailboxHandler` | 요청 파싱, 명령 디스패치, 응답 생성, 격리 처리 |
 | `TestMessageValidator` | 스키마 규칙 |

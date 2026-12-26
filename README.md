@@ -753,7 +753,7 @@ FileSystem과 Hybrid는 확정(`ack`)한 메시지를 지우지 않고 큐별 `a
 FileSystem 저장소는 큐마다 `filesystem.maxMessagesPerQueue`건까지 저장합니다. 등록하지 않은 큐에도 같은 한도를 적용합니다. `status`가 보여 주는 ready, inflight, delayed, dlq를 모두 더해 세며, `archive/`로 옮긴 메시지는 세지 않습니다. macOS처럼 대소문자를 구분하지 않는 파일 시스템에서는 대소문자만 다른 큐 이름(`abc`와 `ABC`)을 함께 쓰지 마십시오. 폴더가 같아서 메시지가 섞이고 한도도 맞지 않습니다.
 
 - 한도에 이르면 `publish`와 `batch_publish`를 `ERR_QUEUE_FULL`로 거부합니다. 저장된 메시지는 지우지 않으며, 소비, 확정, 재시도, DLQ 이동, 재처리는 계속 동작합니다.
-- `batch_publish`는 묶음 전체가 들어갈 자리가 없으면 한 건도 저장하지 않습니다.
+- `batch_publish`는 묶음 전체가 들어갈 자리가 없으면 한 건도 저장하지 않습니다. 한도보다 큰 묶음은 빈 큐에서도 거부하므로 나눠 보내십시오.
 - 거부한 발행은 `metrics`에서 `internal` 오류로 셉니다. 감시 에이전트를 쓰면 `error.rate` 알림이 올 수 있습니다.
 - 확정한 메시지와 만료되거나 보존 기간이 지나 삭제된 메시지만큼 자리가 생깁니다. DLQ를 비우는 명령은 없습니다. DLQ가 자리를 차지하면 재처리해 소비하거나 `dlq.retentionDays`가 지나기를 기다려야 합니다. 등록하지 않은 큐의 DLQ에는 보존 기간이 없으므로 저절로 비지 않습니다.
 - SQLite와 Hybrid에는 적용되지 않습니다.

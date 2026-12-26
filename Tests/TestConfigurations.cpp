@@ -326,6 +326,70 @@ TEST_F(ConfigurationsTest, UnknownPragmaStopsTheStart)
 	EXPECT_EQ(make("filesystem", "WAL", "FULLL", { "--backend", "sqlite" })->startup_errors(), records{ synchronous_error });
 }
 
+// TC-CFG-21: the daemon would ignore or misread these arguments and run with other settings than the intended ones.
+TEST_F(ConfigurationsTest, WrongArgumentStopsTheStart)
+{
+	using records = std::vector<std::string>;
+	ConfigFileGuard guard(json({ { "nodeId", "of-the-file" }, { "paths", { { "dataRoot", "/of/the/file" } } }, { "lease", { { "visibilityTimeoutSec", 120 } } } }));
+
+	const std::string no_value = " requires a value that does not start with \"--\"";
+	const std::string no_timeout = "--visibility-timeout must be an integer from -2147483648 to 2147483647: ";
+	const std::string no_level = " must be an integer from 0 to 7: ";
+	const std::string no_backend = ", must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)";
+	const std::vector<std::pair<records, std::string>> refused = {
+		{ { "--bogus", "x" }, "Unknown option: --bogus" },
+		{ { "--backend=filesystem" }, "Unknown option: --backend=filesystem" },
+		{ { "--help" }, "Unknown option: --help" },
+		{ { "--db-path" }, "--db-path" + no_value },
+		{ { "--log-root", "--backend", "sqlite" }, "--log-root" + no_value },
+		{ { "extra" }, "Unexpected argument: \"extra\"" },
+		{ { "" }, "Unexpected argument: \"\"" },
+		{ { "--visibility-timeout", "60s" }, no_timeout + "\"60s\"" },
+		{ { "--write-console-log" }, "--write-console-log" + no_value },
+		{ { "--write-console-log", "-1" }, "--write-console-log" + no_level + "\"-1\"" },
+		{ { "--write-console-log", "8" }, "--write-console-log" + no_level + "\"8\"" },
+		{ { "--write-console-log", "256" }, "--write-console-log" + no_level + "\"256\"" },
+		{ { "--write-file-log", "8" }, "--write-file-log" + no_level + "\"8\"" },
+		{ { "--backend", "hybrid" }, "invalid --backend (hybrid)" + no_backend },
+		{ { "--backend", "redis" }, "invalid --backend (redis)" + no_backend },
+	};
+	for (const auto& [wrong, error] : refused)
+	{
+		SCOPED_TRACE(error);
+		EXPECT_EQ(guard.make_configurations(wrong)->startup_errors(), records{ error });
+
+		// Not even the valid ones are applied: with this console level, nobody would see the error.
+		records arguments = { "--write-console-log", "0", "--node-id", "other", "--data-root", "/tmp/other", "--visibility-timeout", "60", "--write-file-log", "3" };
+		arguments.insert(arguments.end(), wrong.begin(), wrong.end());
+		const auto cfg = guard.make_configurations(arguments);
+		EXPECT_EQ(cfg->startup_errors(), records{ error });
+		EXPECT_EQ(cfg->write_console(), LogTypes::Information);
+		EXPECT_EQ(cfg->write_file(), LogTypes::None);
+		EXPECT_EQ(cfg->node_id(), "of-the-file");
+		EXPECT_EQ(cfg->data_root(), "/of/the/file");
+		EXPECT_EQ(cfg->lease_visibility_timeout_sec(), 120);
+	}
+
+	const auto cfg = guard.make_configurations({ "--backend", "fs", "--db-path", "/tmp/other.db", "--data-root", "/tmp/other", "--log-root", "/tmp/logs",
+		"--node-id", "other", "--visibility-timeout", "60", "--write-console-log", "0", "--write-file-log", "7" });
+	EXPECT_EQ(cfg->startup_errors(), records());
+	EXPECT_EQ(cfg->backend_type(), BackendType::FileSystem);
+	EXPECT_EQ(cfg->sqlite_db_path(), "/tmp/other.db");
+	EXPECT_EQ(cfg->data_root(), "/tmp/other");
+	EXPECT_EQ(cfg->log_root(), "/tmp/logs");
+	EXPECT_EQ(cfg->node_id(), "other");
+	EXPECT_EQ(cfg->lease_visibility_timeout_sec(), 60);
+	EXPECT_EQ(cfg->write_console(), LogTypes::None);
+	EXPECT_EQ(cfg->write_file(), LogTypes::Packet);
+
+	for (const std::string timeout : { "0", "-5" })
+	{
+		const auto replaced = guard.make_configurations({ "--visibility-timeout", timeout });
+		EXPECT_EQ(replaced->startup_errors(), records()) << timeout;
+		EXPECT_EQ(replaced->lease_visibility_timeout_sec(), 30) << timeout;
+	}
+}
+
 // =============================================================================
 // OperationModeParsing
 // =============================================================================

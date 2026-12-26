@@ -420,6 +420,16 @@ namespace
 
 		auto Configurations::parse(ArgumentParser& arguments) -> void
 		{
+			const auto valid = ArgumentParser::validate(arguments.given_arguments(), { "--backend", "--db-path", "--data-root", "--log-root", "--node-id" },
+				{ { "--visibility-timeout", { INT32_MIN, INT32_MAX } }, { "--write-console-log", { 0, 7 } }, { "--write-file-log", { 0, 7 } } }, {});
+			if (!valid)
+			{
+				// Apply none of them: a --write-console-log without its value would be read as 0 and hide this error.
+				startup_errors_.push_back(valid.error());
+				return;
+			}
+
+			// Must stay the first option: if it is wrong, none of the others may be applied.
 			auto string_target = arguments.to_string("--backend");
 			if (string_target != std::nullopt)
 			{
@@ -435,6 +445,7 @@ namespace
 				{
 					startup_errors_.push_back(std::format(
 						"invalid --backend ({}), must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)", string_target.value()));
+					return;
 				}
 			}
 

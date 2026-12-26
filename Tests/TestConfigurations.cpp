@@ -3,7 +3,9 @@
 #include <gtest/gtest.h>
 #include <fstream>
 #include <filesystem>
+#include <functional>
 #include <nlohmann/json.hpp>
+#include <sstream>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -104,6 +106,22 @@ protected:
 	void SetUp() override
 	{
 		init_test_logger();
+	}
+
+	// Returns what was logged about invalid values meanwhile.
+	auto invalid_values(const std::function<void(void)>& action) -> std::vector<std::string>
+	{
+		std::vector<std::string> values;
+		std::istringstream lines(records_of(action));
+		for (std::string line; std::getline(lines, line);)
+		{
+			const auto record = json::parse(line);
+			if (const auto text = record.value("message", ""); text.starts_with("Invalid "))
+			{
+				values.push_back(std::format("{}: {}", record.value("message_type", ""), text));
+			}
+		}
+		return values;
 	}
 };
 
@@ -222,6 +240,94 @@ TEST_F(ConfigurationsTest, BackendTypeHybrid)
 	ConfigFileGuard guard(json({{"backend", "hybrid"}}));
 	auto cfg = guard.make_configurations();
 	EXPECT_EQ(cfg->backend_type(), BackendType::Hybrid);
+}
+
+// TC-CFG-17: with another store than the intended one, waiting messages would not be found.
+TEST_F(ConfigurationsTest, UnknownBackendStopsTheStart)
+{
+	using records = std::vector<std::string>;
+	const auto expect = [this](const json& file, const std::vector<std::string>& arguments, const records& errors, const records& logged) -> std::unique_ptr<Configurations>
+	{
+		SCOPED_TRACE(file.dump() + (arguments.empty() ? "" : " " + arguments.back()));
+		ConfigFileGuard guard(json({{"backend", file}}));
+		std::unique_ptr<Configurations> cfg;
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(arguments); }), logged);
+		EXPECT_EQ(cfg->startup_errors(), errors);
+		return cfg;
+	};
+	const auto in_file = [](const std::string& value) -> std::string { return std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", value); };
+	const auto in_arguments = [](const std::string& value) -> std::string
+	{
+		return std::format("invalid --backend ({}), must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)", value);
+	};
+
+	for (const json file : { json("FileSystem"), json(""), json(7), json(true), json(nullptr), json::array({ "sqlite" }) })
+	{
+		expect(file, {}, { in_file(file.is_string() ? file.get<std::string>() : file.dump()) }, {});
+	}
+	expect("fs", { "--backend", "hybrid" }, { in_arguments("hybrid") }, {});
+	expect("hybrid", { "--backend", "SQLite" }, { in_arguments("SQLite") }, {});
+	expect("mysql", { "--backend", "redis" }, { in_arguments("redis"), in_file("mysql") }, {});
+
+	// The command line has the last word, so the file does no harm.
+	EXPECT_EQ(expect("FileSystem", { "--backend", "fs" }, {}, { "INFORMATION: Invalid backend (FileSystem), using filesystem" })->backend_type(),
+		BackendType::FileSystem);
+	EXPECT_EQ(expect(7, { "--backend", "sqlite" }, {}, { "INFORMATION: Invalid backend (7), using sqlite" })->backend_type(), BackendType::SQLite);
+
+	for (const std::string backend : { "sqlite", "filesystem", "fs", "hybrid" })
+	{
+		expect(backend, {}, {}, {});
+	}
+	for (const std::string backend : { "sqlite", "filesystem", "fs" })
+	{
+		expect("hybrid", { "--backend", backend }, {}, {});
+	}
+	ConfigFileGuard guard(json::object());
+	EXPECT_EQ(guard.make_configurations()->startup_errors(), records());
+}
+
+// TC-CFG-19: SQLite takes an unknown name without an error, and commits would then be less durable than intended.
+TEST_F(ConfigurationsTest, UnknownPragmaStopsTheStart)
+{
+	using records = std::vector<std::string>;
+	const auto make = [](const std::string& backend, const json& journal_mode, const json& synchronous,
+						  const std::vector<std::string>& arguments = {}) -> std::unique_ptr<Configurations>
+	{
+		ConfigFileGuard guard(json({ { "backend", backend }, { "sqlite", { { "journalMode", journal_mode }, { "synchronous", synchronous } } } }));
+		return guard.make_configurations(arguments);
+	};
+	const std::string journal_error = "invalid sqlite.journalMode (wall), must be one of DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF";
+	const std::string synchronous_error = "invalid sqlite.synchronous (FULLL), must be one of OFF, NORMAL, FULL, EXTRA";
+
+	for (const std::string backend : { "sqlite", "hybrid" })
+	{
+		EXPECT_EQ(make(backend, "wall", "FULLL")->startup_errors(), (records{ journal_error, synchronous_error })) << backend;
+		EXPECT_EQ(make(backend, nullptr, 3)->startup_errors(),
+			(records{ "invalid sqlite.journalMode (null), must be one of DELETE, TRUNCATE, PERSIST, MEMORY, WAL, OFF",
+				"invalid sqlite.synchronous (3), must be one of OFF, NORMAL, FULL, EXTRA" })) << backend;
+		for (const std::string journal_mode : { "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF" })
+		{
+			EXPECT_EQ(make(backend, journal_mode, "FULL")->startup_errors(), records()) << journal_mode;
+		}
+		for (const std::string synchronous : { "OFF", "NORMAL", "FULL", "EXTRA" })
+		{
+			EXPECT_EQ(make(backend, "WAL", synchronous)->startup_errors(), records()) << synchronous;
+		}
+
+		const auto lower_case = make(backend, "wal", "Extra");
+		EXPECT_EQ(lower_case->startup_errors(), records());
+		EXPECT_EQ(lower_case->backend_config().sqlite.journal_mode, "WAL");
+		EXPECT_EQ(lower_case->backend_config().sqlite.synchronous, "EXTRA");
+
+		const auto empty = make(backend, "", "");
+		EXPECT_EQ(empty->startup_errors(), records());
+		EXPECT_EQ(empty->sqlite_journal_mode() + empty->sqlite_synchronous(), "");
+	}
+
+	// The FileSystem store does not use them.
+	EXPECT_EQ(make("filesystem", "wall", "FULLL")->startup_errors(), records());
+	EXPECT_EQ(make("hybrid", "wall", "FULLL", { "--backend", "filesystem" })->startup_errors(), records());
+	EXPECT_EQ(make("filesystem", "WAL", "FULLL", { "--backend", "sqlite" })->startup_errors(), records{ synchronous_error });
 }
 
 // =============================================================================
@@ -356,6 +462,24 @@ TEST_F(ConfigurationsTest, FileSystemConfigParsing)
 	EXPECT_EQ(fsc.meta_dir, "metadata");
 }
 
+// TC-CFG-18
+TEST_F(ConfigurationsTest, MaxMessagesPerQueueParsing)
+{
+	using records = std::vector<std::string>;
+	for (const auto& [filesystem, used, logged] : {
+		std::tuple{ json::object(), 10000, records() },
+		std::tuple{ json({ { "maxMessagesPerQueue", 5 } }), 5, records() },
+		std::tuple{ json({ { "maxMessagesPerQueue", 0 } }), 0, records() },
+		std::tuple{ json({ { "maxMessagesPerQueue", -1 } }), 10000,
+			records{ "INFORMATION: Invalid filesystem.maxMessagesPerQueue (-1), using default 10000" } } })
+	{
+		ConfigFileGuard guard(json({ { "filesystem", filesystem } }));
+		std::unique_ptr<Configurations> cfg;
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(); }), logged) << filesystem;
+		EXPECT_EQ(cfg->backend_config().filesystem.max_messages_per_queue, used) << filesystem;
+	}
+}
+
 // =============================================================================
 // MailboxConfigParsing
 // =============================================================================
@@ -436,6 +560,22 @@ TEST_F(ConfigurationsTest, PositiveMailboxTimingsArePreserved)
 
 	EXPECT_EQ(mailbox.stale_timeout_ms, 1);
 	EXPECT_EQ(mailbox.poll_interval_ms, 1);
+}
+
+// 30 days in milliseconds need more than 32 bits.
+TEST_F(ConfigurationsTest, DeadRetentionParsing)
+{
+	using records = std::vector<std::string>;
+	for (const auto& [configured, used, logged] : {
+		std::tuple{ int64_t{ 2592000000 }, int64_t{ 2592000000 }, records() },
+		std::tuple{ int64_t{ 0 }, int64_t{ 0 }, records() },
+		std::tuple{ int64_t{ -1 }, int64_t{ 86400000 }, records{ "INFORMATION: Invalid ipc.deadRetentionMs (-1), using default 86400000" } } })
+	{
+		ConfigFileGuard guard(json({ { "ipc", { { "deadRetentionMs", configured } } } }));
+		std::unique_ptr<Configurations> cfg;
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(); }), logged) << configured;
+		EXPECT_EQ(cfg->mailbox_config().dead_retention_ms, used) << configured;
+	}
 }
 
 // =============================================================================

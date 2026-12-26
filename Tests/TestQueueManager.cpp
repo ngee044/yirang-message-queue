@@ -346,31 +346,6 @@ protected:
 		return reached();
 	}
 
-	// Returns what was logged meanwhile. The logger is not running, so the records wait until it is started here.
-	auto records_of(const std::function<void(void)>& action) -> std::string
-	{
-		TempDir log_root("queue_manager_test_");
-		std::string records;
-		auto& log = Utilities::Logger::handle();
-		log.log_root(log_root.path());
-		log.database_mode(true);
-		log.set_notification_for_database(
-			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
-			{
-				for (const auto& message : messages)
-				{
-					records += message + "\n";
-				}
-				return true;
-			});
-		action();
-		log.start("records");
-		log.stop();
-		log.set_notification_for_database(nullptr);
-		log.database_mode(false);
-		return records;
-	}
-
 	std::shared_ptr<MockBackendAdapter> mock_backend_;
 	std::unique_ptr<QueueManager> queue_manager_;
 	QueueManagerConfig config_;

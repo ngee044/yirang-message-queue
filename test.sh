@@ -50,7 +50,7 @@ print_usage() {
     echo "  $0 [options]"
     echo ""
     echo "PHASES:"
-    echo "  -u, --unit          단위 테스트만 (ctest, 기본 18개 스위트, 에이전트를 빼면 12개)"
+    echo "  -u, --unit          단위 테스트만 (ctest, 기본 19개 스위트, 에이전트를 빼면 13개)"
     echo "  -i, --integration   통합 시나리오만 (IT-01~13 + graceful shutdown + 복구 IT-17 + 이중 기동 IT-18 + 에이전트 IT-14~16)"
     echo "  -m, --demo          시연 장면만 (DS-01~06)"
     echo ""

@@ -250,7 +250,7 @@ stateDiagram-v2
     delayed --> [*] : TTL 만료
 ```
 
-`nack requeue=true`는 백오프 없이 즉시 `ready`가 되고, 백오프는 **lease 만료 경로에만** 적용됩니다. 재시도 간격을 두려면 lease 만료에 맡기거나 애플리케이션에서 대기하십시오.
+`nack requeue=true`는 백오프 없이 즉시 `ready`가 되어 우선순위가 같은 대기 메시지의 뒤에 서고, 백오프는 **lease 만료 경로에만** 적용됩니다. 재시도 간격을 두려면 lease 만료에 맡기거나 애플리케이션에서 대기하십시오.
 
 ---
 
@@ -346,6 +346,8 @@ cd build/out
          --log-root ./logs2 --node-id edge-07 --visibility-timeout 60 \
          --write-console-log 3 --write-file-log 3
 ```
+
+옵션의 이름과 값은 띄어 적습니다. 데몬은 모르는 옵션과 `--backend=filesystem`처럼 `=`로 적은 옵션을 알리지 않고 무시하므로, 기동 로그의 `Backend:`를 확인하십시오. 저장소의 종류나 내구성 설정의 값이 잘못되면 기동하지 않습니다([설정](#설정)).
 
 ### 발행
 
@@ -584,8 +586,8 @@ cd build/out
 | `--message <json>` | 메시지 페이로드 (발행 시 필수) | - |
 | `--queue <name>` | 큐 이름 | 설정 파일 값 (`telemetry`) |
 | `--target <id>` | 지정 배달 대상 Consumer ID | 미지정 = 아무 Consumer |
-| `--priority <n>` | 우선순위 (클수록 먼저) | 0 |
-| `--delay <ms>` | 지연 발행 | 0 |
+| `--priority <n>` | 우선순위 (클수록 먼저). 32비트 정수 | 0 |
+| `--delay <ms>` | 지연 발행. 단위 없이 밀리초로 적습니다 (5초는 `5000`) | 0 |
 | `--client-id <id>` | 클라이언트 ID (응답 디렉터리 이름) | 설정 파일 값 |
 | `--ipc-root <path>` | IPC 루트 경로 | `./ipc` |
 | `--timeout <ms>` | 응답 대기 시간 | 30000 |
@@ -611,12 +613,25 @@ cd build/out
 | `--lease-id <id>` | Lease 토큰 — stale 토큰 차단용 | 생략 시 검사 안 함 |
 | `--reason <text>` | NACK 사유 (DLQ에 기록됨) | 빈 문자열 |
 | `--requeue [true\|false]` | NACK 시 재시도 여부 | **false** |
-| `--visibility <sec>` | 가시성 타임아웃 | 30 |
-| `--limit <n>` | `list-dlq` 조회 개수 | 100 |
+| `--visibility <sec>` | 가시성 타임아웃. 1 이상, 단위 없이 초로 적습니다 | 30 |
+| `--limit <n>` | `list-dlq` 조회 개수(32비트 정수). 최근에 이동한 것부터. 음수이면 전부 | 100 |
 | `--ipc-root <path>` | IPC 루트 경로 | `./ipc` |
 | `--timeout <ms>` | 응답 대기 시간 | 30000 |
 
 > `--consumer-id`를 생략하면 설정 파일 값이 쓰입니다. `ack` / `nack` / `extend-lease`는 소비할 때와 **동일한 값**이어야 하며, 불일치하면 확정이 거부됩니다.
+
+### 잘못된 인자
+
+두 CLI는 요청을 보내기 전에 인자를 확인합니다. 다음 가운데 하나라도 있으면 요청을 보내지 않고, 이유를 알린 뒤 종료 코드 1로 끝납니다. `--help`를 함께 적으면 도움말만 출력합니다.
+
+| 경우 | 예 |
+|------|----|
+| 모르는 옵션이나 명령 | `--prority 5`, `stauts` |
+| `--옵션=값` 형식 | `--queue=telemetry` (`--queue telemetry`로 적습니다) |
+| 값이 빠진 옵션. `--`로 시작하는 값도 빠진 것으로 봅니다 | `--queue --message '{}'` |
+| 정수가 아니거나 범위를 벗어난 숫자 | `--delay 5s`, `--timeout 0`, `--priority 2147483648` |
+| 어디에도 속하지 않는 낱말 | 따옴표를 빠뜨려 나뉜 `--message {"a": 1}` |
+| `--requeue`에 `true`, `false`, `1`, `0`, `yes`, `no`가 아닌 값 | `--requeue False` |
 
 ---
 
@@ -660,7 +675,8 @@ cd build/out
     "processingDir": "processing",
     "archiveDir": "archive",
     "dlqDir": "dlq",
-    "metaDir": "meta"
+    "metaDir": "meta",
+    "maxMessagesPerQueue": 10000
   },
 
   "lease": { "visibilityTimeoutSec": 30, "sweepIntervalMs": 1000 },
@@ -698,11 +714,13 @@ cd build/out
 
 | 항목 | 의미 |
 |------|------|
-| `backend` | `sqlite` / `filesystem` / `hybrid` |
+| `backend` | `sqlite` / `filesystem`(또는 `fs`) / `hybrid`. 소문자로 적습니다. 다른 값이면 기동하지 않습니다 |
 | `ipc.useFolderWatcher` | `true`면 파일 이벤트 기반, `false`면 주기 스캔. Docker 볼륨에서는 이벤트가 전달되지 않으므로 `false` |
 | `ipc.staleTimeoutMs` | `processing/`에 이 시간 이상 머문 요청을 `dead/`로 격리 |
-| `ipc.deadRetentionMs` | `dead/` 항목 보존 기간 (기본 24시간) |
-| `sqlite.synchronous` | 기본값 `FULL`은 커밋마다 디스크에 동기화합니다. `NORMAL`은 요청이 빨라지지만 전원이 끊기면 이미 성공으로 답한 마지막 커밋이 사라질 수 있습니다. SQLite와 Hybrid에 적용됩니다 |
+| `ipc.deadRetentionMs` | `dead/` 항목 보존 기간 (기본 24시간). `0`이면 보존하지 않고 음수이면 기본값을 씁니다 |
+| `sqlite.journalMode` | `DELETE` / `TRUNCATE` / `PERSIST` / `MEMORY` / `WAL` / `OFF`. SQLite와 Hybrid에 적용되며, 다른 값이면 기동하지 않습니다 |
+| `sqlite.synchronous` | `OFF` / `NORMAL` / `FULL` / `EXTRA`. 다른 값이면 기동하지 않습니다. 기본값 `FULL`은 커밋마다 디스크에 동기화합니다. `NORMAL`은 요청이 빨라지지만 전원이 끊기면 이미 성공으로 답한 마지막 커밋이 사라질 수 있습니다. SQLite와 Hybrid에 적용됩니다 |
+| `filesystem.maxMessagesPerQueue` | FileSystem 저장소에서 큐 하나에 쌓을 수 있는 최대 건수. 기본값 10000, `0`이면 제한하지 않고 음수이면 기본값을 씁니다. 정하는 방법은 [아래](#filesystem의-최대-건수)에 있습니다 |
 | `lease.visibilityTimeoutSec` | 등록되지 않은 큐에서 `visibilityTimeoutSec` 없이 온 소비·연장 요청의 lease 기한. 등록된 큐는 정책의 `visibilityTimeoutSec`을 씁니다 |
 | `lease.sweepIntervalMs` | 만료 lease 회수 주기 |
 | `policyDefaults` | `queues[]` 항목이 생략한 정책 필드에 채워지는 기본값. 등록되지 않은 큐에는 적용되지 않습니다 |
@@ -714,19 +732,48 @@ cd build/out
 
 큐를 등록하지 않아도 발행은 성공하지만, 스키마 검증과 큐별 정책이 적용되지 않습니다. 운영 큐는 반드시 `queues[]`에 등록하십시오.
 
+`backend`, `sqlite.journalMode`, `sqlite.synchronous`의 값을 인식하지 못하면 데몬은 이유를 오류 로그에 남기고 종료 코드 1로 끝납니다. 다른 저장소나 약한 내구성으로 운영하는 일을 막기 위한 것이며, 이때 저장소와 잠금 파일은 만들지 않습니다. `journalMode`와 `synchronous`는 대소문자를 구분하지 않습니다. 빈 문자열이면 지정하지 않고 SQLite에 맡깁니다. FileSystem 저장소에서는 두 값을 확인하지 않습니다. 설정 파일이 없거나 JSON이 깨진 경우는 다릅니다. 이때는 기본값으로 기동합니다([운영·관측](#운영관측) 참고).
+
 ### 백엔드 선택 기준
 
 | 백엔드 | 특징 | 적합한 환경 |
 |--------|------|------------|
 | **SQLite** | 트랜잭션, WAL, 빠른 상태 조회 | 기본 선택. 안정적인 lease/retry가 필요한 경우 |
-| **FileSystem** | 디렉터리가 곧 상태, SQLite 불필요. 소비 한 번이 대기 중인 파일을 모두 읽으므로 적체가 쌓이면 느려집니다 | 현장 디버깅 중심이고 적체가 수백 건 이하로 유지되는 경우 |
+| **FileSystem** | 디렉터리가 곧 상태, SQLite 불필요. 소비 한 번이 대기 중인 파일을, 5초마다 도는 만료 정리가 대기와 DLQ의 파일을 모두 읽으므로, 적체나 DLQ가 쌓이면 다른 큐의 요청까지 느려집니다. 큐마다 쌓을 수 있는 건수를 [설정](#filesystem의-최대-건수)으로 제한합니다 | 현장 디버깅 중심이고 적체와 DLQ가 수백 건 이하로 유지되는 경우 |
 | **Hybrid** | SQLite 인덱스 + 파일 payload | 큰 페이로드와 빠른 조회를 함께 원하는 경우 |
 
-`hybrid`는 설정 파일로만 선택할 수 있습니다(`--backend` 옵션은 `sqlite`와 `filesystem`만 받습니다).
+`hybrid`는 설정 파일로만 선택할 수 있습니다(`--backend` 옵션은 `sqlite`와 `filesystem`(또는 `fs`)만 받으며, 다른 값이면 기동하지 않습니다).
 
 Hybrid는 본문 파일을 항상 데몬의 작업 폴더 아래 `./data/payloads`에 둡니다. 본문을 둘 볼륨이 붙은 뒤에, 늘 같은 폴더에서 기동하십시오. 그러지 않으면 그동안 발행한 메시지의 본문이 다른 곳에 저장되어 배달되지 않습니다(DB가 같은 파일이면 손상된 메시지로 보고 DLQ로 옮깁니다). SQLite 저장소를 그대로 둔 채 `hybrid`로 바꾸면 메시지가 남은 큐의 발행과 소비가 오류로 끝나거나, 전에 Hybrid를 쓴 폴더이면 남은 메시지가 DLQ로 옮겨집니다. 큐를 비운 뒤에 바꾸십시오.
 
 FileSystem과 Hybrid는 확정(`ack`)한 메시지를 지우지 않고 큐별 `archive/` 폴더로 옮기며, 데몬은 이 폴더를 정리하지 않습니다. 저장 공간이 작은 장비에서는 오래된 파일을 주기적으로 직접 지워야 합니다. SQLite는 확정할 때 행을 삭제합니다.
+
+### FileSystem의 최대 건수
+
+FileSystem 저장소는 큐마다 `filesystem.maxMessagesPerQueue`건까지 저장합니다. 등록하지 않은 큐에도 같은 한도를 적용합니다. `status`가 보여 주는 ready, inflight, delayed, dlq를 모두 더해 세며, `archive/`로 옮긴 메시지는 세지 않습니다. macOS처럼 대소문자를 구분하지 않는 파일 시스템에서는 대소문자만 다른 큐 이름(`abc`와 `ABC`)을 함께 쓰지 마십시오. 폴더가 같아서 메시지가 섞이고 한도도 맞지 않습니다.
+
+- 한도에 이르면 `publish`와 `batch_publish`를 `ERR_QUEUE_FULL`로 거부합니다. 저장된 메시지는 지우지 않으며, 소비, 확정, 재시도, DLQ 이동, 재처리는 계속 동작합니다.
+- `batch_publish`는 묶음 전체가 들어갈 자리가 없으면 한 건도 저장하지 않습니다. 한도보다 큰 묶음은 빈 큐에서도 거부하므로 나눠 보내십시오.
+- 거부한 발행은 `metrics`에서 `internal` 오류로 셉니다. 감시 에이전트를 쓰면 `error.rate` 알림이 올 수 있습니다.
+- 확정한 메시지와 만료되거나 보존 기간이 지나 삭제된 메시지만큼 자리가 생깁니다. DLQ를 비우는 명령은 없습니다. DLQ가 자리를 차지하면 재처리해 소비하거나 `dlq.retentionDays`가 지나기를 기다려야 합니다. 등록하지 않은 큐의 DLQ에는 보존 기간이 없으므로 저절로 비지 않습니다.
+- SQLite와 Hybrid에는 적용되지 않습니다.
+
+설정에 이 항목이 없어도 기본값 10,000건을 적용합니다. 이 항목이 없던 버전에서 올릴 때는 먼저 `status`로 큐마다 네 값의 합을 확인하십시오. 이미 한도에 이른 큐는 메시지를 그대로 둔 채 발행만 거부하므로, 한도를 올리거나 먼저 비워야 합니다.
+
+**한도를 높게 잡으면 다른 큐의 요청이 기다립니다.** 데몬은 요청을 하나씩 처리하고, FileSystem은 소비할 때와 만료를 정리할 때 남아 있는 파일을 읽기 때문입니다. 알려진 한계이며, 다음을 기준으로 환경에 맞게 정하십시오.
+
+| 모든 큐에 남은 건수의 합 | 예 | 다른 큐의 요청이 기다린 최대 시간 |
+|---|---|---|
+| 1,000건 | 큐 1개에 1,000건 | 0.03~0.1초 |
+| 10,000건 | 큐 1개에 10,000건, 또는 큐 10개에 1,000건씩 | 약 0.2초 |
+| 30,000건 | 큐 3개에 10,000건씩 | 0.6~0.7초 |
+| 100,000건 | 큐 10개에 10,000건씩 | 2~4초 |
+
+macOS arm64, SSD에서 본문 200바이트인 메시지로 여러 번 잰 값이며, 만료를 정리하는 5초마다 이만큼 기다릴 수 있습니다. 건수가 많을수록 그때의 장비 상태에 따라 차이가 커집니다. 본문이 4KB이면 10,000건에서 약 0.4초였습니다. 저장 장치가 느린 장비에서는 더 길어지므로 대상 장비에서 확인하십시오.
+
+- 기다리는 시간은 큐 하나가 아니라 **모든 큐에 남은 건수의 합**을 따릅니다. 큐가 여러 개이면 한도에 큐의 수를 곱한 값으로 계산하십시오.
+- 소비자가 멈춘 동안 쌓일 건수(초당 발행 건수 × 견뎌야 하는 초)보다 크게 잡아야 발행이 거부되지 않습니다. 이 값이 위 표에서 감당할 수 있는 건수를 넘으면 SQLite를 쓰십시오.
+- 적체를 비울 때는 `batch_consume`을 쓰십시오. 단건 소비는 한 번마다 그 큐에서 대기 중인 파일을 모두 읽고(10,000건이면 약 0.2초), 그동안 다른 요청도 기다립니다. 묶음 소비는 묶음마다 한 번만 읽습니다.
 
 ### Publisher / Consumer 설정
 
@@ -746,6 +793,8 @@ FileSystem과 Hybrid는 확정(`ack`)한 메시지를 지우지 않고 큐별 `a
   "logging": { "writeConsole": 3, "writeFile": 0, "logRoot": "./logs" }
 }
 ```
+
+`priority`는 32비트 정수, `visibilityTimeoutSec`은 1~2,147,483,647이어야 합니다. 벗어나면 데몬이 요청을 거부하고 CLI는 종료 코드 1로 끝납니다.
 
 ---
 
@@ -836,14 +885,16 @@ while (running)
 | 소유권 | `consumerId`는 정확히 일치해야 합니다. `leaseId`는 비우면 검사를 생략하고, 넣으면 정확히 일치해야 합니다 |
 | JSON 중첩 | 요청 파일, `message`, `attributes`는 각각 100단계까지 중첩할 수 있습니다. 넘는 요청 파일은 응답 없이 `dead/`로 격리되고, 넘는 `message`나 `attributes`는 `ERR_INVALID_REQUEST`로 거부됩니다 |
 | clientId 문자셋 | `A-Z a-z 0-9 . _ -` 1~128자만 허용됩니다. 위반하면 응답 파일이 생성되지 않고 요청이 `dead/`로 격리됩니다 |
+| 숫자의 범위 | `priority`는 32비트 정수, `visibilityTimeoutSec`은 1~2,147,483,647, `delayMs`는 현재 시각에 더했을 때 64비트 정수에 들어가는 값이어야 합니다. 벗어나면 `ERR_INVALID_REQUEST`로, 숫자가 아니면 `ERR_PARSE_ERROR`로 거부합니다. `delayMs`가 음수이면 기다리지 않고 배달하며, 같은 우선순위에서는 먼저 발행한 메시지보다 앞설 수 있습니다. `batch_consume`의 `maxMessages`는 1~100으로 맞추고, `list_dlq`의 `limit`은 음수이면 전부, 0이면 빈 목록을 답합니다. 이 둘도 64비트 정수를 벗어나면 거부합니다 |
 | 가시성 타임아웃 | 소비(`consume_next`, `batch_consume`)와 `extend_lease`는 payload의 `visibilityTimeoutSec`을 사용합니다. 생략하면 큐 정책의 `visibilityTimeoutSec`, 등록되지 않은 큐이면 `lease.visibilityTimeoutSec`이 적용됩니다 |
 | 작업 디렉터리 | IPC 루트는 작업 디렉터리 기준 상대 경로입니다. 데몬과 같은 곳을 가리키게 하십시오 |
 | 재시도 안전성 | `publish`와 `ack`은 멱등하지 않습니다. 타임아웃 후 무조건 재시도하면 중복이 생길 수 있습니다 |
 | 타임아웃의 의미 | 응답 타임아웃은 실패가 아니라 **결과 불명**입니다. 요청이 실행된 뒤 응답만 받지 못했을 수 있습니다. 중복 제거 키가 없으므로 본문에 업무 키를 넣고 소비자가 중복을 걸러야 합니다 |
 | lease 거부의 오류 코드 | 다른 소비자, 만료, 중복 확정으로 거부된 `ack` / `nack` / `extend_lease`는 `ERR_LEASE_MISMATCH`로 옵니다. 재시도하지 말고 그 메시지가 다시 배달될 수 있다고 처리하십시오. 저장소 오류는 `ERR_INTERNAL_ERROR`이며, lease가 유효한 동안에는 같은 토큰으로 다시 요청할 수 있습니다 |
+| 큐가 가득 참 | FileSystem 저장소에서 큐의 건수가 `filesystem.maxMessagesPerQueue`에 이르면 발행이 `ERR_QUEUE_FULL`로 거부됩니다. 메시지는 저장되지 않았으므로 자리가 생긴 뒤 다시 발행해도 중복되지 않습니다. 바로 되풀이하지 말고 간격을 두십시오 |
 | 등록되지 않은 큐 | 설정에 없는 큐 이름으로도 발행과 소비가 성공합니다. 이때 스키마 검증, TTL, `policyDefaults`가 적용되지 않습니다. 재시도 한도는 5회로 고정되고, 도달하면 DLQ로 이동합니다. 그 DLQ에는 보존 기간이 없습니다. `status` 응답에 `policy` 키가 없으면 등록되지 않은 큐입니다 |
 
-명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. `batch_publish`는 스키마 검증을 통과한 메시지만 저장하고 건너뛴 건수를 `skipped`로 알리며, 모두 탈락하면 `ERR_VALIDATION_FAILED`로 답합니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
+명령 문자열은 `publish`, `consume_next`, `ack`, `nack`, `extend_lease`, `status`, `health`, `metrics`, `list_dlq`, `reprocess_dlq`입니다. 여러 건을 한 요청으로 처리하는 `batch_publish`, `batch_consume`도 있습니다. `publish`의 `message`는 JSON을 담은 문자열이지만, `batch_publish`의 `messages[].message`는 JSON 값 그대로입니다. `batch_publish`는 스키마 검증을 통과한 메시지만 저장하고 건너뛴 건수를 `skipped`로 알리며, 모두 탈락하면 `ERR_VALIDATION_FAILED`로 답합니다. 범위를 벗어난 숫자가 하나라도 있거나 큐에 묶음 전체의 자리가 없으면 한 건도 저장하지 않습니다. 대소문자는 구분하지 않으므로 `consumeNext`, `extendLease`, `listDlq` 형태도 동작하지만, 하이픈 형태(`extend-lease`, `list-dlq`)는 CLI 서브커맨드 이름일 뿐이며 프로토콜 값이 아닙니다.
 
 ---
 
@@ -861,7 +912,7 @@ while (running)
 | 경로 탈출 차단 | `clientId`·`requestId`를 경로 성분으로 검증합니다. `../`가 섞인 값은 응답 경로를 벗어나지 못하고 격리됩니다. `responses/<clientId>`가 심볼릭 링크이면 그 요청을 실행하지 않고 격리합니다 |
 | 무한 재시도 차단 | `nack`이 `requeue=true`여도 큐 정책의 `retry.limit`(등록되지 않은 큐는 5회)에 도달하면 DLQ로 강제 라우팅됩니다. `dlq.enabled`가 `false`인 큐에서는 파일로 저장하고 큐에서 제거합니다 |
 | 이중 기동 차단 | 데몬은 저장소와 IPC 폴더를 잠급니다. 같은 경로를 쓰는 데몬이 이미 있으면 두 번째 데몬은 종료 코드 1로 끝납니다. 데몬이 강제로 끝나도 잠금은 운영체제가 풉니다 |
-| 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
+| 스키마 검증 | 큐별 규칙(`required`, `type`, `minLength` / `maxLength`, `minValue` / `maxValue`, `pattern`, `enum`, `custom`)으로 발행 시점에 거부합니다. 길이는 UTF-8의 바이트 수로 셉니다(한글 한 글자는 3바이트). Linux(libstdc++) 빌드에서는 역참조(`\1` 등)를 쓴 `pattern` 규칙이 1,000바이트를 넘는 값을 모두 거부합니다 |
 
 ### 운영·관측
 
@@ -869,7 +920,7 @@ while (running)
 - **데몬 지표**: `metrics`로 요청 총계·성공·실패, 명령별 호출 수, 오류 분류(parse / validation / timeout / internal), 처리 시간(총합·평균·파싱·백엔드·응답 쓰기), 최대 대기 깊이를 확인합니다.
 - **헬스 체크**: `health`는 백엔드를 건드리지 않으므로 컨테이너 헬스 프로브로 안전합니다. Docker 이미지에 `HEALTHCHECK`로 등록되어 있습니다. 다만 `health`의 성공은 요청 루프가 살아 있다는 뜻일 뿐, 저장소나 설정이 정상이라는 뜻은 아닙니다. 설정 파일이 없거나 JSON이 깨져도 데몬은 오류 로그 한 줄만 남기고 기본값(등록된 큐 0개)으로 기동하므로, 배포 직후 운영 큐의 `status` 응답에 `policy`가 있는지 확인하십시오.
 - **정상 종료**: `SIGINT` / `SIGTERM`을 처리해 워커를 정지한 뒤 종료합니다.
-- **로그**: 콘솔·파일 출력 레벨을 각각 설정하며, 명령행(`--write-console-log`, `--write-file-log`)으로도 조정합니다. 표준 출력을 파일이나 파이프로 받으면 로그가 버퍼에 머물러 종료할 때까지 보이지 않을 수 있습니다. 실행 중에 로그를 봐야 하면 파일 로그를 켜십시오.
+- **로그**: 콘솔·파일 출력 레벨을 각각 설정하며, 명령행(`--write-console-log`, `--write-file-log`)으로도 조정합니다. 표준 출력을 파일이나 파이프로 받아도 로그가 바로 나오고, 로그를 받던 프로그램이 먼저 끝나도 데몬은 계속 실행됩니다. CLI도 그때 요청을 끝까지 처리하고 결과를 종료 코드로 알립니다.
 - **감시 에이전트**: 선택 프로그램 `yirangmq-agent`가 큐와 데몬의 지표 변화를 규칙으로 감시해 파일로 남깁니다. 범위와 한계는 [감시 에이전트](#감시-에이전트-선택)를 참조하십시오.
 - **직접 진단**: 브로커 프로토콜을 몰라도 `ls`와 `sqlite3`로 상태를 읽을 수 있습니다. 현장 대응에서 가장 실질적인 이점입니다.
 
@@ -879,7 +930,7 @@ while (running)
 
 ```bash
 ./test.sh                     # 전체 3단계
-./test.sh --unit              # 단위만 (기본 18개 실행 파일, 에이전트를 빼면 12개, 목록은 --list로 확인)
+./test.sh --unit              # 단위만 (기본 19개 실행 파일, 에이전트를 빼면 13개, 목록은 --list로 확인)
 ./test.sh --integration       # 데몬 + CLI 종단 시나리오와 에이전트 시나리오만
 ./test.sh --demo              # 시연 장면만
 ./test.sh --list              # ctest 테스트 이름 열거
@@ -899,16 +950,16 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | 스위트 | 대상 |
 |--------|------|
 | `TestSQLiteAdapter` / `TestFileSystemAdapter` / `TestHybridAdapter` | 백엔드별 저장·lease·재시도·DLQ 동작 |
-| `TestBackendContract` | 27개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
+| `TestBackendContract` | 31개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
 | `TestQueueManager` | lease 회수, 백오프 계산, TTL purge, 종료 |
 | `TestMailboxHandler` | 요청 파싱, 명령 디스패치, 응답 생성, 격리 처리 |
 | `TestMessageValidator` | 스키마 규칙 |
 | `TestConfigurations` | 설정 로딩과 검증·폴백 |
-| `TestFile` / `TestLogger` / `TestConverter` | 공용 유틸리티 |
+| `TestFile` / `TestLogger` / `TestConverter` / `TestUtilities` | 공용 유틸리티, 메시지 ID, CLI의 인자 검사 |
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 | `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 459개이며, 기본 빌드에서는 감시 에이전트 시험 48개(실행 파일 6개)를 더해 507개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·소유자·lease, 중복 ACK, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
+단위·계약 테스트는 496개이며, 기본 빌드에서는 감시 에이전트 시험 48개(실행 파일 6개)를 더해 544개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·인자·설정, 다른 소유자와 lease, 중복 ACK, 가득 찬 큐, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 
@@ -922,6 +973,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 - **롱폴링이 없습니다.** `consume_next`는 즉시 반환하므로 소비자가 폴링 루프를 돌아야 하고, 폴링 간격이 곧 배달 지연의 하한이 됩니다.
 - **요청 처리는 직렬입니다.** 요청 처리 워커가 하나이고 디렉터리 스캔 주기가 `pollIntervalMs`입니다. 초당 수천 건 규모의 처리량을 기대할 설계가 아니며, 오래 걸리는 요청 하나가 `health`를 포함한 뒤의 요청을 모두 기다리게 합니다.
 - **호출자 하나의 처리량은 낮습니다.** 제공되는 `MailboxClient`는 응답을 50ms 간격으로 확인합니다. 순차 호출자 하나는 초당 약 17요청(폴링 모드 `pollIntervalMs` 100에서는 약 9요청)이 상한이고, 메시지 한 건의 발행·소비·확정에는 요청 세 번이 듭니다. 아래의 '초당 수십~수백 건'은 여러 호출자의 합계입니다(macOS arm64, SSD에서 측정).
+- **FileSystem 저장소는 많이 쌓아 두는 곳이 아닙니다.** 남은 메시지가 많을수록 다른 큐의 요청이 오래 기다립니다. 큐마다 쌓을 수 있는 건수를 `filesystem.maxMessagesPerQueue`(기본 10,000건)로 제한하며, 이 값을 환경에 맞게 정하는 것은 운영자의 몫입니다. [FileSystem의 최대 건수](#filesystem의-최대-건수)에 측정값과 기준이 있습니다.
 - **큐 런타임 등록이 없습니다.** 큐 정책과 스키마는 설정 파일에 정의하고 데몬을 재기동해야 반영됩니다.
 - **하드 리얼타임·대용량 스트리밍에는 부적합합니다.** 파일 시스템 왕복과 fsync가 지연의 바닥을 결정합니다.
 - **Docker 볼륨에서는 파일 이벤트가 전달되지 않습니다.** `useFolderWatcher`를 `false`로 두고 폴링 모드로 동작시켜야 합니다(제공되는 이미지는 이미 그렇게 설정됩니다).
@@ -965,6 +1017,8 @@ cd docker
 ```
 
 runtime 이미지에는 데몬, CLI 2종, 시연 프로그램만 들어 있고 감시 에이전트는 포함하지 않습니다. 데이터·로그·IPC는 named volume(`yirangmq-data`, `yirangmq-logs`, `yirangmq-ipc`)에 보존됩니다. 다른 컨테이너를 `yirangmq-ipc`에 연결하면 그 프로세스도 같은 큐에 참여합니다 — 컨테이너 간 통신에도 네트워크가 필요하지 않습니다.
+
+데몬은 환경 변수를 읽지 않습니다. 설정을 바꾸려면 직접 만든 파일을 `/app/main_mq_configuration.json` 위에 마운트하고(`docker/docker-compose.yml`에 예시가 있습니다), 그 파일의 `useFolderWatcher`는 이미지의 설정처럼 `false`로 두십시오.
 
 ---
 

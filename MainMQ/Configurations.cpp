@@ -66,6 +66,7 @@ namespace
 			filesystem_config_.archive_dir = "archive";
 			filesystem_config_.dlq_dir = "dlq";
 			filesystem_config_.meta_dir = "meta";
+			filesystem_config_.max_messages_per_queue = 10000;
 
 			// IPC (Mailbox) defaults
 			mailbox_config_.root = "./ipc";
@@ -144,6 +145,8 @@ namespace
 			return config;
 		}
 
+		auto Configurations::startup_errors(void) -> const std::vector<std::string>& { return startup_errors_; }
+
 		auto Configurations::store_lock_path(void) -> std::string
 		{
 			if (backend_type_ == BackendType::FileSystem)
@@ -203,9 +206,9 @@ namespace
 				}
 
 				// Backend type
-				if (config.contains("backend") && config["backend"].is_string())
+				if (config.contains("backend"))
 				{
-					std::string backend = config["backend"].get<std::string>();
+					std::string backend = config["backend"].is_string() ? config["backend"].get<std::string>() : config["backend"].dump();
 					if (backend == "sqlite")
 					{
 						backend_type_ = BackendType::SQLite;
@@ -217,6 +220,10 @@ namespace
 					else if (backend == "hybrid")
 					{
 						backend_type_ = BackendType::Hybrid;
+					}
+					else
+					{
+						invalid_backend_ = backend;
 					}
 				}
 
@@ -272,13 +279,13 @@ namespace
 					{
 						sqlite_config_.busy_timeout_ms = sqlite["busyTimeoutMs"].get<int32_t>();
 					}
-					if (sqlite.contains("journalMode") && sqlite["journalMode"].is_string())
+					if (sqlite.contains("journalMode"))
 					{
-						sqlite_config_.journal_mode = sqlite["journalMode"].get<std::string>();
+						sqlite_config_.journal_mode = sqlite["journalMode"].is_string() ? sqlite["journalMode"].get<std::string>() : sqlite["journalMode"].dump();
 					}
-					if (sqlite.contains("synchronous") && sqlite["synchronous"].is_string())
+					if (sqlite.contains("synchronous"))
 					{
-						sqlite_config_.synchronous = sqlite["synchronous"].get<std::string>();
+						sqlite_config_.synchronous = sqlite["synchronous"].is_string() ? sqlite["synchronous"].get<std::string>() : sqlite["synchronous"].dump();
 					}
 				}
 
@@ -309,6 +316,10 @@ namespace
 					if (fs.contains("metaDir") && fs["metaDir"].is_string())
 					{
 						filesystem_config_.meta_dir = fs["metaDir"].get<std::string>();
+					}
+					if (fs.contains("maxMessagesPerQueue") && fs["maxMessagesPerQueue"].is_number())
+					{
+						filesystem_config_.max_messages_per_queue = fs["maxMessagesPerQueue"].get<int64_t>();
 					}
 				}
 
@@ -346,7 +357,7 @@ namespace
 					}
 					if (ipc.contains("deadRetentionMs") && ipc["deadRetentionMs"].is_number())
 					{
-						mailbox_config_.dead_retention_ms = ipc["deadRetentionMs"].get<int32_t>();
+						mailbox_config_.dead_retention_ms = ipc["deadRetentionMs"].get<int64_t>();
 					}
 					if (ipc.contains("useFolderWatcher") && ipc["useFolderWatcher"].is_boolean())
 					{
@@ -419,6 +430,24 @@ namespace
 				else if (string_target.value() == "filesystem" || string_target.value() == "fs")
 				{
 					backend_type_ = BackendType::FileSystem;
+				}
+				else
+				{
+					startup_errors_.push_back(std::format(
+						"invalid --backend ({}), must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)", string_target.value()));
+				}
+			}
+
+			if (invalid_backend_.has_value())
+			{
+				if (string_target != std::nullopt && startup_errors_.empty())
+				{
+					Logger::handle().write(LogTypes::Information,
+						std::format("Invalid backend ({}), using {}", *invalid_backend_, backend_type_ == BackendType::SQLite ? "sqlite" : "filesystem"));
+				}
+				else
+				{
+					startup_errors_.push_back(std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", *invalid_backend_));
 				}
 			}
 
@@ -564,6 +593,12 @@ namespace
 
 		auto Configurations::validate() -> void
 		{
+			if (backend_type_ != BackendType::FileSystem)
+			{
+				validate_pragma(sqlite_config_.journal_mode, "sqlite.journalMode", { "DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF" });
+				validate_pragma(sqlite_config_.synchronous, "sqlite.synchronous", { "OFF", "NORMAL", "FULL", "EXTRA" });
+			}
+
 			if (mailbox_config_.poll_interval_ms <= 0)
 			{
 				Logger::handle().write(LogTypes::Information,
@@ -576,6 +611,20 @@ namespace
 				Logger::handle().write(LogTypes::Information,
 					std::format("Invalid ipc.staleTimeoutMs ({}), using default 30000", mailbox_config_.stale_timeout_ms));
 				mailbox_config_.stale_timeout_ms = 30000;
+			}
+
+			if (mailbox_config_.dead_retention_ms < 0)
+			{
+				Logger::handle().write(LogTypes::Information,
+					std::format("Invalid ipc.deadRetentionMs ({}), using default 86400000", mailbox_config_.dead_retention_ms));
+				mailbox_config_.dead_retention_ms = 86400000;
+			}
+
+			if (filesystem_config_.max_messages_per_queue < 0)
+			{
+				Logger::handle().write(LogTypes::Information,
+					std::format("Invalid filesystem.maxMessagesPerQueue ({}), using default 10000", filesystem_config_.max_messages_per_queue));
+				filesystem_config_.max_messages_per_queue = 10000;
 			}
 
 			// Validate lease timeouts
@@ -685,6 +734,26 @@ namespace
 					std::format("{}: dlq.retentionDays ({}) must be > 0, using 14", context, policy.dlq.retention_days));
 				policy.dlq.retention_days = 14;
 			}
+		}
+
+		auto Configurations::validate_pragma(std::string& value, const std::string& name, const std::vector<std::string>& accepted) -> void
+		{
+			std::string pragma = value;
+			std::transform(pragma.begin(), pragma.end(), pragma.begin(), ::toupper);
+			if (!pragma.empty() && std::find(accepted.begin(), accepted.end(), pragma) == accepted.end())
+			{
+				// SQLite reports no error: it keeps the journal mode that the database has, or lowers synchronous to NORMAL.
+				std::string names;
+				for (const auto& accepted_name : accepted)
+				{
+					names += names.empty() ? accepted_name : ", " + accepted_name;
+				}
+				startup_errors_.push_back(std::format("invalid {} ({}), must be one of {}", name, value, names));
+				return;
+			}
+
+			// The SQLite store only knows them in upper case.
+			value = pragma;
 		}
 
 		auto Configurations::load_message_schema(const void* json_obj) -> std::optional<MessageSchema>

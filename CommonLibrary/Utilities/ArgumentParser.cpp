@@ -1,5 +1,7 @@
 #include "ArgumentParser.h"
 
+#include <cerrno>
+#include <cstdlib>
 #include <format>
 #include <regex>
 #include <algorithm>
@@ -48,6 +50,16 @@ namespace
 #else
 		return {};
 #endif
+	}
+
+	// Accepts leading spaces and "+" as atoi() does: "wc -l" of macOS writes spaces before the number.
+	auto is_integer_between(const std::string& value, int64_t minimum, int64_t maximum) -> bool
+	{
+		char* end = nullptr;
+		errno = 0;
+		const int64_t number = std::strtoll(value.c_str(), &end, 10);
+
+		return end != value.c_str() && *end == '\0' && errno != ERANGE && number >= minimum && number <= maximum;
 	}
 }
 
@@ -179,6 +191,54 @@ namespace Utilities
 #else
 		return (uint64_t)atol((*target).c_str());
 #endif
+	}
+
+	auto ArgumentParser::validate(const std::vector<std::string>& arguments, const std::set<std::string>& texts,
+								  const std::map<std::string, std::pair<int64_t, int64_t>>& numbers, const std::set<std::string>& flags)
+		-> std::expected<void, std::string>
+	{
+		static const std::set<std::string> flag_values = { "true", "false", "1", "0", "yes", "no" };
+
+		for (size_t index = 0; index < arguments.size(); ++index)
+		{
+			const auto& name = arguments[index];
+			if (!name.starts_with("--"))
+			{
+				return std::unexpected(std::format("Unexpected argument: \"{}\"", name));
+			}
+
+			const auto range = numbers.find(name);
+			const bool is_number = range != numbers.end();
+			const bool is_flag = flags.contains(name);
+			if (!is_number && !is_flag && !texts.contains(name))
+			{
+				return std::unexpected(std::format("Unknown option: {}", name));
+			}
+
+			// parse() takes the next argument as the value under the same condition.
+			if (index + 1 >= arguments.size() || arguments[index + 1].starts_with("--"))
+			{
+				if (is_flag)
+				{
+					continue;
+				}
+
+				return std::unexpected(std::format("{} requires a value that does not start with \"--\"", name));
+			}
+
+			const auto& value = arguments[++index];
+			if (is_flag && !flag_values.contains(value))
+			{
+				return std::unexpected(std::format("{} must be true, false, 1, 0, yes or no: \"{}\"", name, value));
+			}
+
+			if (is_number && !is_integer_between(value, range->second.first, range->second.second))
+			{
+				return std::unexpected(std::format("{} must be an integer from {} to {}: \"{}\"", name, range->second.first, range->second.second, value));
+			}
+		}
+
+		return {};
 	}
 
 	auto ArgumentParser::parse(int32_t argc, char* argv[]) -> std::map<std::string, std::string>

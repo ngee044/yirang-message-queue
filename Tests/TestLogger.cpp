@@ -18,6 +18,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 using namespace Utilities;
 
 // ============================================================
@@ -312,6 +316,73 @@ TEST(LoggerTest, LogsRemovedMeanwhileAreSkipped)
 	}
 	EXPECT_TRUE(std::filesystem::is_empty(temp.path_obj()));
 }
+
+// The disk of a redirected console may be full for a while.
+TEST(LoggerTest, ConsoleRecoversFromAFailedWrite)
+{
+	TempDir temp("logger_test_");
+	auto& log = Logger::handle();
+	log.log_root(temp.path());
+	log.console_mode(LogTypes::Information);
+	log.file_mode(LogTypes::None);
+
+	testing::internal::CaptureStdout();
+	std::cout.setstate(std::ios::badbit);
+	log.start("console");
+	log.write(LogTypes::Information, "written after the failure");
+	log.stop();
+	std::cout.clear();
+	const auto output = testing::internal::GetCapturedStdout();
+	log.console_mode(LogTypes::None);
+
+	EXPECT_NE(output.find("written after the failure"), std::string::npos) << output;
+}
+
+#ifndef _WIN32
+// A program started with ">&-" has no standard output, and the next file it opens would get that descriptor.
+TEST(LoggerTest, ClosedConsoleDoesNotReachOtherFiles)
+{
+	TempDir temp("logger_test_");
+	const auto path = temp.path_obj() / "request.json";
+	auto& log = Logger::handle();
+	log.log_root(temp.path());
+	log.console_mode(LogTypes::Information);
+	log.file_mode(LogTypes::None);
+
+	// If the standard input is closed too, the logger's /dev/null gets that descriptor and has to move.
+	for (const bool close_input : { false, true })
+	{
+		// A plain dup() could take the descriptor of a standard input that is already closed.
+		const int console = fcntl(STDOUT_FILENO, F_DUPFD, 3);
+		ASSERT_GE(console, 0);
+		const int input = close_input ? fcntl(STDIN_FILENO, F_DUPFD, 3) : -1;
+		close(STDOUT_FILENO);
+		if (input >= 0)
+		{
+			close(STDIN_FILENO);
+		}
+		log.start("console");
+		{
+			std::ofstream file(path);
+			file << "{}" << std::flush;
+			log.write(LogTypes::Information, "not for the file");
+			log.stop();
+		}
+		dup2(console, STDOUT_FILENO);
+		close(console);
+		if (input >= 0)
+		{
+			dup2(input, STDIN_FILENO);
+			close(input);
+		}
+
+		std::string content;
+		std::getline(std::ifstream(path), content, '\0');
+		EXPECT_EQ(content, "{}") << "standard input closed too: " << close_input;
+	}
+	log.console_mode(LogTypes::None);
+}
+#endif
 
 TEST(LoggerTest, EmptyLogRootNeedsNoWorkingFolder)
 {

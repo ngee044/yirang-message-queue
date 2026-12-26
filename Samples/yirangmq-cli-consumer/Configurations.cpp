@@ -53,7 +53,7 @@ auto Configurations::timeout_ms() -> int32_t { return mailbox_config_.timeout_ms
 
 auto Configurations::default_queue() -> std::string { return default_queue_; }
 auto Configurations::consumer_id() -> std::string { return consumer_id_; }
-auto Configurations::visibility_timeout_sec() -> int32_t { return visibility_timeout_sec_; }
+auto Configurations::visibility_timeout_sec() -> int64_t { return visibility_timeout_sec_; }
 
 auto Configurations::load() -> void
 {
@@ -134,7 +134,7 @@ auto Configurations::load() -> void
 			}
 			if (con.contains("visibilityTimeoutSec") && con["visibilityTimeoutSec"].is_number())
 			{
-				visibility_timeout_sec_ = con["visibilityTimeoutSec"].get<int32_t>();
+				visibility_timeout_sec_ = con["visibilityTimeoutSec"].get<int64_t>();
 			}
 		}
 
@@ -149,7 +149,7 @@ auto Configurations::load() -> void
 		}
 		if (config.contains("visibilityTimeoutSec") && config["visibilityTimeoutSec"].is_number())
 		{
-			visibility_timeout_sec_ = config["visibilityTimeoutSec"].get<int32_t>();
+			visibility_timeout_sec_ = config["visibilityTimeoutSec"].get<int64_t>();
 		}
 
 		// Logging config

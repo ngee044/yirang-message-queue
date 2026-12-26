@@ -15,7 +15,7 @@ struct MailboxConfig
 	std::string dead_dir = "dead";
 	int32_t stale_timeout_ms = 30000;
 	int32_t poll_interval_ms = 100;
-	int32_t dead_retention_ms = 86400000; // 24h; dead/ entries older than this are GC'd
+	int64_t dead_retention_ms = 86400000; // 24h; dead/ entries older than this are GC'd
 	bool use_folder_watcher = true;
 	int32_t visibility_timeout_sec = 30; // for a request without one, if its queue is not registered
 };
@@ -173,6 +173,7 @@ namespace MailboxErrorCode
 	constexpr const char* MESSAGE_NOT_FOUND = "ERR_MESSAGE_NOT_FOUND";
 	constexpr const char* LEASE_EXPIRED = "ERR_LEASE_EXPIRED";
 	constexpr const char* LEASE_MISMATCH = "ERR_LEASE_MISMATCH";
+	constexpr const char* QUEUE_FULL = "ERR_QUEUE_FULL";
 	constexpr const char* INTERNAL_ERROR = "ERR_INTERNAL_ERROR";
 	constexpr const char* TIMEOUT = "ERR_TIMEOUT";
 	constexpr const char* PARSE_ERROR = "ERR_PARSE_ERROR";

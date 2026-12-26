@@ -103,11 +103,11 @@ class Daemon:
         os.utime(logs / "expired.log", (0, 0))
         logs.chmod(0o555 if mode == "poll" else 0)
 
-    def start(self):
+    def start(self, output=None):
         check(self.process is None, "daemon already owned")
         self.process = subprocess.Popen(
             [str(self.root / "MainMQ"), "--write-console-log", "3", "--write-file-log", "0"],
-            cwd=self.root, stdout=self.log, stderr=subprocess.STDOUT,
+            cwd=self.root, stdout=output or self.log, stderr=subprocess.STDOUT,
         )
 
         def ready():
@@ -219,7 +219,8 @@ class Daemon:
     def cli(self, binary, *args, success=True, **options):
         result = subprocess.run(
             [str(self.root / binary), *args, "--ipc-root", str(self.root / "ipc"),
-             "--timeout", "1000"], **{"cwd": self.root, **options}, capture_output=True, text=True, timeout=3,
+             "--timeout", "1000"],
+            **{"cwd": self.root, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **options}, text=True, timeout=3,
         )
         check(result.returncode == (0 if success else 1),
               f"CLI {args} exit {result.returncode}: {result.stdout} {result.stderr}")
@@ -228,19 +229,112 @@ class Daemon:
 
 def health_cli(mq):
     mq.cli("yirangmq-cli-publisher", "health", **gone(mq.root))
-    mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli",
+    # A negative delay counts as a publish that much earlier: the message does not wait, and may go ahead of others with its priority.
+    # An empty target means any consumer.
+    mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli", "--priority", "-5", "--delay", " -1", "--target", "",
            "--message", '{"deviceId":"cli-marker","note":"a{b}c"}')
+    # Whoever asks for help must not consume or publish anything, whatever else is wrong.
+    for binary, *args in (("consumer", "consume", "--queue", "cli", "--help"), ("consumer", "consume", "-h", "--queue", "cli"),
+                          ("publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}', "--help"),
+                          ("publisher", "--queue", "cli", "--message", '{"deviceId":"x"}', "--help"),
+                          ("publisher", "publish", "-h", "--queue", "cli", "--message", '{"deviceId":"x"}'),
+                          ("consumer", "consume", "--queue", "cli", "extra", "--limit", "x", "--help"), ("consumer", "help", "extra"),
+                          ("publisher", "publish", "-h", "--prority", "5"), ("publisher", "help", "--queue"), ("publisher", "--prority", "--help")):
+        check("Usage: yirangmq-cli-" in mq.cli(f"yirangmq-cli-{binary}", *args), f"{binary} {args} shows no help")
+        check(mq.state("cli", ready=1), f"{binary} {args} changed the queue")
+    # Each of these would be a valid request without its wrong argument, which must stop it before it is sent.
+    publish = ("publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}')
+    consume = ("consumer", "consume", "--queue", "cli")
+    before = mq.ok("metrics", {})["requests"]["total"]
+    for error, binary, *args in (
+            ("Unknown option: --prority", *publish, "--prority", "5"), ("Unknown option: --queue=other", *publish, "--queue=other"),
+            ("--target requires a value", *publish, "--target"), ('Unexpected argument: "extra"', *publish, "extra"),
+            ('Unexpected argument: ""', "publisher", *publish[2:], ""), ("Unknown command: bogus", "publisher", "bogus", *publish[2:]),
+            ('--delay must be an integer from -9223372036854775808 to 9223372036854775807: "5s"', *publish, "--delay", "5s"),
+            ('--priority must be an integer from -2147483648 to 2147483647: "2147483648"', *publish, "--priority", "2147483648"),
+            ('--timeout must be an integer from 1 to 2147483647: "0"', *publish, "--timeout", "0"),
+            ("Unknown option: --prority", *consume, "--prority", "5"), ("--consumer-id requires a value", *consume, "--consumer-id"),
+            ('Unexpected argument: "-h"', *consume, "-h"), ("Unknown command: --queue", "consumer", *consume[2:]),
+            ('--visibility must be an integer from 1 to 2147483647: "1m"', *consume, "--visibility", "1m"),
+            ('--visibility must be an integer from 1 to 2147483647: "0"', *consume, "--visibility", "0"),
+            ('--timeout must be an integer from 1 to 2147483647: "2147483648"', *consume, "--timeout", "2147483648"),
+            ('--limit must be an integer from -2147483648 to 2147483647: ""', "consumer", "list-dlq", "--queue", "cli", "--limit", "")):
+        output = mq.cli(f"yirangmq-cli-{binary}", *args, success=False)
+        check(error in output, f"{binary} {args} shows another error: {output}")
+        check(("Usage:" in output) == ("Unknown command" in error), f"{binary} {args} shows the wrong help: {output}")
+    check(mq.ok("metrics", {})["requests"]["total"] == before + 1, "request sent in spite of a wrong argument")
+    check(not list((mq.root / "ipc/requests").iterdir()), "refused request left behind")
+    check(mq.state("cli", ready=1), "wrong argument changed the queue")
+    # The CLIs must pass on a number of their configuration file as it is, so that the daemon can refuse it.
+    folder = mq.root / "configured"
+    folder.mkdir()
+    for binary in ("publisher", "consumer"):
+        shutil.copy2(mq.root / f"yirangmq-cli-{binary}", folder)
+    for name, settings, binary, *args in (
+            ("priority", {"publisher": {"priority": 2**31}}, *publish), ("priority", {"priority": 2**31}, *publish),
+            ("visibilityTimeoutSec", {"consumer": {"visibilityTimeoutSec": 2**32 + 1}}, *consume),
+            ("visibilityTimeoutSec", {"visibilityTimeoutSec": 2**32 + 1}, *consume),
+            ("visibilityTimeoutSec", {"visibilityTimeoutSec": 2**32 + 1}, "consumer", "extend-lease", "--message-key", "msg:cli:x")):
+        (folder / f"{binary}_configuration.json").write_text(json.dumps(settings))
+        output = mq.cli(f"configured/yirangmq-cli-{binary}", *args, success=False)
+        check(f"{name} must be from" in output, f"{args} with {settings} shows another error: {output}")
+        check(mq.state("cli", ready=1), f"{args} with {settings} changed the queue")
+    shutil.rmtree(folder)
+    # Here -h is the message, which the daemon refuses.
+    mq.cli("yirangmq-cli-publisher", "--message", "-h", "--queue", "cli", success=False)
     result = mq.consume("cli")
     check(result["message"]["payload"] == {"deviceId": "cli-marker", "note": "a{b}c"},
           "CLI payload did not round-trip intact")
     lease = result["lease"]
     mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
            "--lease-id", lease["leaseId"], "--consumer-id", "wrong", success=False)
-    check(mq.state("cli", inflight=1), "rejected CLI ACK changed state")
+    output = mq.cli("yirangmq-cli-consumer", "nack", "--message-key", lease["messageKey"],
+                    "--lease-id", lease["leaseId"], "--consumer-id", "worker", "--requeue", "False", success=False)
+    check('--requeue must be true, false, 1, 0, yes or no: "False"' in output, f"unclear error: {output}")
+    check(mq.state("cli", inflight=1), "rejected CLI ACK or NACK changed state")
     mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
            "--lease-id", lease["leaseId"], "--consumer-id", "worker")
     mq.cli("yirangmq-cli-consumer", "consume", "--queue", "cli")
     mq.empty("cli")
+    # Each name of a command of the consumer, in an order that takes one message through every state.
+    key = mq.publish("cli")
+    lease = ("--message-key", key)
+    for command, args, answer, state in (
+            ("consume", ("--queue", "cli"), key, "inflight"), ("extend-lease", lease, "Lease extended", "inflight"),
+            ("extend", lease, "Lease extended", "inflight"), ("extendlease", lease, "Lease extended", "inflight"),
+            ("nack", lease, "Message nacked", "dlq"), ("list-dlq", ("--queue", "cli"), key, "dlq"),
+            ("listdlq", ("--queue", "cli"), key, "dlq"), ("dlq", ("--queue", "cli"), key, "dlq"),
+            ("reprocess", lease, "Message reprocessed", "ready"), ("consume", ("--queue", "cli"), key, "inflight"),
+            ("nack", lease, "Message nacked", "dlq"), ("reprocess-dlq", lease, "Message reprocessed", "ready"),
+            ("consume", ("--queue", "cli"), key, "inflight"), ("ack", lease, "Message acknowledged", None)):
+        output = mq.cli("yirangmq-cli-consumer", command, *args, "--consumer-id", "worker")
+        check(answer in output and mq.state("cli", **({state: 1} if state else {})), f"{command} did something else: {output}")
+    # Whoever reads the output may be gone, as in "publish | grep -q".
+    reader, writer = os.pipe()
+    os.close(reader)
+    mq.cli("yirangmq-cli-publisher", "publish", "--queue", "cli", "--message", '{"deviceId":"x"}', stdout=writer)
+    check(mq.state("cli", ready=1), "message of a publisher without a reader lost")
+    lease = mq.consume("cli")["lease"]
+    mq.cli("yirangmq-cli-consumer", "ack", "--message-key", lease["messageKey"],
+           "--lease-id", lease["leaseId"], "--consumer-id", "worker", stdout=writer)
+    os.close(writer)
+    mq.empty("cli")
+    for value, target in (((), "ready"), (("true",), "ready"), (("1",), "ready"), (("yes",), "ready"),
+                          (("false",), "dlq"), (("0",), "dlq"), (("no",), "dlq")):
+        key = mq.publish("cli")
+        lease = mq.lease("cli", key)["lease"]
+        mq.cli("yirangmq-cli-consumer", "nack", "--message-key", key,
+               "--lease-id", lease["leaseId"], "--consumer-id", "worker", "--requeue", *value)
+        check(mq.state("cli", **{target: 1}), f"--requeue {value} did not move the message to {target}")
+        if target == "dlq":
+            check(key in mq.cli("yirangmq-cli-consumer", "list-dlq", "--queue", "cli", "--limit", "-1"), "--limit -1 shows no message")
+            mq.ok("reprocess", {"messageKey": key})
+        mq.settle("ack", mq.lease("cli", key))
+    mq.empty("cli")
+    # 30 days in milliseconds need more than 32 bits. No command deletes this message, so it stays in a queue of its own.
+    queue = f"later-{uuid.uuid4().hex}"
+    mq.cli("yirangmq-cli-publisher", "--queue", queue, "--message", '{"deviceId":"x"}', "--delay", "2592000000")
+    check(mq.state(queue, delayed=1), "message with a delay of 30 days not delayed")
     metrics = mq.ok("metrics", {})
     check(metrics["requests"]["total"] > 0, "request metrics not recorded")
 
@@ -267,6 +361,13 @@ def invalid_requests(mq):
     long_id = "a" * 60000
     mq.reject("publish", {"queue": "invalid", "message": json.dumps({"deviceId": long_id + " "})},
               "ERR_VALIDATION_FAILED")
+    # A number that does not fit would have become another one.
+    message = {"message": {"deviceId": "x"}}
+    for options in ({"priority": 2**31}, {"delayMs": 2**63 - 1}, {"delayMs": 2**64 - 1}):
+        mq.reject("publish", {"queue": "invalid", "message": '{"deviceId":"x"}', **options}, "ERR_INVALID_REQUEST")
+        mq.reject("batch_publish", {"queue": "invalid", "messages": [message, {**message, **options}]}, "ERR_INVALID_REQUEST")
+    for visibility in (0, 2**31):
+        mq.reject("consume", {"queue": "invalid", "visibilityTimeoutSec": visibility}, "ERR_INVALID_REQUEST")
     mq.empty("invalid")
     key = mq.publish("invalid", long_id)
     result = mq.lease("invalid", key)
@@ -444,6 +545,40 @@ def batch(mq):
     for result in consumed["messages"]:
         mq.settle("ack", result)
     mq.empty("batch")
+    path = mq.root / "main_mq_configuration.json"
+    content = path.read_text()
+    config = json.loads(content)
+    if config["backend"] == "filesystem":
+        config["filesystem"]["maxMessagesPerQueue"] = 3
+        path.write_text(json.dumps(config))
+        mq.stop()
+        mq.start()
+        full_queue(mq)
+        path.write_text(content)
+        mq.stop()
+        mq.start()
+
+
+def full_queue(mq):
+    """The daemon keeps up to 3 messages in a queue. The queue "background" has had 4 since before that limit."""
+    message = {"message": {"deviceId": "x"}}
+    mq.ok("batch_publish", {"queue": "batch", "messages": [message] * 2})
+    mq.reject("batch_publish", {"queue": "batch", "messages": [message] * 2}, "ERR_QUEUE_FULL")
+    check(mq.state("batch", ready=2), "part of a refused batch stored")
+    mq.publish("batch")
+    consumed = mq.ok("batch_consume", {"queue": "batch", "consumerId": "worker"})["messages"]
+    mq.settle("nack", consumed[0], requeue=False)
+    refused = {"queue": "batch", "message": '{"deviceId":"x"}'}
+    mq.reject("publish", refused, "ERR_QUEUE_FULL")
+    check(mq.state("batch", inflight=2, dlq=1), "refused publish changed the queue")
+    mq.settle("ack", consumed[1])
+    mq.publish("batch")
+    mq.reject("publish", refused, "ERR_QUEUE_FULL")
+    mq.ok("reprocess", {"messageKey": consumed[0]["lease"]["messageKey"]})
+    mq.settle("ack", consumed[2])
+    for _ in range(2):
+        mq.settle("ack", mq.consume("batch"))
+    mq.empty("batch")
 
 
 def malformed_stale(mq):
@@ -461,6 +596,10 @@ def malformed_stale(mq):
         reason = dead.with_suffix(".json.reason")
         eventually(lambda: reason.exists() and reason.stat().st_size, "bad request quarantine")
         check(dead.exists() and json.loads(reason.read_bytes())["reason"], "quarantine lost the request or its reason")
+    # The error quotes the marker. It must not wait in a buffer until the daemon stops.
+    marker = uuid.uuid4().hex
+    mq.submit('{"' + marker, marker)
+    eventually(lambda: marker in (mq.root / "daemon.log").read_text(errors="replace"), "error in the log of the running daemon")
     check(mq.ok("health", {})["status"] == "ok", "bad request stopped daemon")
     link.unlink()
     # Links like this in the folders of a queue, or a stored message that cannot be read, must not stop it either.
@@ -534,6 +673,14 @@ def restart(mq):
     mq.reject("ack", old["lease"], "ERR_LEASE_MISMATCH")
     mq.settle("ack", current)
     mq.empty("restart")
+    # Whoever reads the log may be gone, as in "MainMQ | head".
+    mq.stop()
+    reader, writer = os.pipe()
+    os.close(reader)
+    mq.start(writer)
+    os.close(writer)
+    mq.stop()
+    mq.start()
 
 
 def stop_during_start(mq):
@@ -552,6 +699,29 @@ def stop_during_start(mq):
             process.kill()
     check(process.returncode == 0 and "Yi-Rang MQ stopped." in output,
           f"daemon stopped during startup ended with {process.returncode}: {output}")
+
+
+def refused_settings(mq):
+    """The daemon must end before it makes or locks a file if its settings do not say which store to use, or how durable it is."""
+    folder = mq.root / "refused"
+    folder.mkdir()
+    binary = folder / "MainMQ"
+    shutil.copy2(mq.root / binary.name, binary)
+    path = folder / "main_mq_configuration.json"
+    config = json.loads((mq.root / path.name).read_text())
+    weaker = {**config["sqlite"], "journalMode": "WALL", "synchronous": "FULLL"}
+    for changes, arguments, reasons in (
+            ({"backend": "mysql"}, [], ["backend (mysql)"]),
+            ({}, ["--backend", "hybrid"], ["--backend (hybrid)"]),
+            ({"backend": "hybrid", "sqlite": weaker}, [], ["sqlite.journalMode (WALL)", "sqlite.synchronous (FULLL)"]),
+            ({"backend": 7}, ["--backend", "redis"], ["backend (7)", "--backend (redis)"])):
+        path.write_text(json.dumps({**config, **changes}))
+        done = subprocess.run([str(binary), *arguments], cwd=folder, capture_output=True, text=True, timeout=5)
+        check(done.returncode == 1 and all(f"Failed to start: invalid {reason}, must be" in done.stdout for reason in reasons),
+              f"daemon with {changes} {arguments} ended with {done.returncode}: {done.stdout}{done.stderr}")
+        check("Backend: " not in done.stdout and set(folder.iterdir()) == {binary, path},
+              f"daemon with {changes} {arguments} went on: {done.stdout}{list(folder.iterdir())}")
+    shutil.rmtree(folder)
 
 
 def client_timeout(mq):
@@ -585,6 +755,7 @@ def client_timeout(mq):
           f"daemon without a mailbox folder ended with {done.returncode}: {done.stdout}{done.stderr}")
     mailbox.unlink()
     kept.rename(mailbox)
+    refused_settings(mq)
     stop_during_start(mq)
     # A configuration that cannot be read leaves the daemon with its defaults.
     config = mq.root / "main_mq_configuration.json"

@@ -33,7 +33,7 @@ public:
 	// Publisher defaults
 	auto default_queue() -> std::string;
 	auto default_target() -> std::string;
-	auto default_priority() -> int32_t;
+	auto default_priority() -> int64_t;
 
 	// Client
 	auto client_id() -> std::string;
@@ -57,7 +57,7 @@ private:
 	// Publisher defaults
 	std::string default_queue_;
 	std::string default_target_;
-	int32_t default_priority_;
+	int64_t default_priority_;
 
 	// Client
 	std::string client_id_;

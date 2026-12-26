@@ -4,8 +4,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <csignal>
+#include <cstdint>
 #include <format>
+#include <map>
 #include <string>
+#include <vector>
 
 using json = nlohmann::json;
 using namespace Utilities;
@@ -267,7 +272,6 @@ auto cmd_extend_lease(ArgumentParser& args, Configurations& config) -> int
 {
 	auto message_key = args.to_string("--message-key");
 	auto lease_id = args.to_string("--lease-id");
-	auto visibility = args.to_int("--visibility");
 
 	if (!message_key.has_value())
 	{
@@ -282,7 +286,7 @@ auto cmd_extend_lease(ArgumentParser& args, Configurations& config) -> int
 		payload["leaseId"] = lease_id.value();
 	}
 	payload["consumerId"] = config.consumer_id();
-	payload["visibilityTimeoutSec"] = visibility.value_or(config.visibility_timeout_sec());
+	payload["visibilityTimeoutSec"] = config.visibility_timeout_sec();
 
 	auto result = MailboxIPC::send_request(
 		config.mailbox_config(),
@@ -422,6 +426,11 @@ auto cmd_reprocess(ArgumentParser& args, Configurations& config) -> int
 
 auto main(int argc, char* argv[]) -> int
 {
+#ifndef _WIN32
+	// The reader of the output may end first, as in "publish | grep -q". The request must be finished, and the exit code tell its result.
+	signal(SIGPIPE, SIG_IGN);
+#endif
+
 	ArgumentParser args(argc, argv);
 
 	// Load configuration first
@@ -438,41 +447,45 @@ auto main(int argc, char* argv[]) -> int
 
 	// Get command (default to "consume" if not specified)
 	std::string command = (argc >= 2) ? argv[1] : "consume";
+	const std::vector<std::string> options(argv + std::min(argc, 2), argv + argc);
+	const std::map<std::string, int (*)(ArgumentParser&, Configurations&)> commands = {
+		{ "consume", cmd_consume },
+		{ "ack", cmd_ack },
+		{ "nack", cmd_nack },
+		{ "extend-lease", cmd_extend_lease },
+		{ "extend", cmd_extend_lease },
+		{ "extendlease", cmd_extend_lease },
+		{ "list-dlq", cmd_list_dlq },
+		{ "listdlq", cmd_list_dlq },
+		{ "dlq", cmd_list_dlq },
+		{ "reprocess", cmd_reprocess },
+		{ "reprocess-dlq", cmd_reprocess },
+	};
+	const auto handler = commands.find(command);
 	int result = 0;
 
-	if (command == "help" || command == "--help" || command == "-h")
+	const bool help_requested = cmd_args.to_string("--help").has_value() || (argc >= 3 && std::string(argv[2]) == "-h");
+	if (help_requested || command == "help" || command == "-h")
 	{
 		print_usage();
 	}
-	else if (command == "consume")
-	{
-		result = cmd_consume(cmd_args, config);
-	}
-	else if (command == "ack")
-	{
-		result = cmd_ack(cmd_args, config);
-	}
-	else if (command == "nack")
-	{
-		result = cmd_nack(cmd_args, config);
-	}
-	else if (command == "extend-lease" || command == "extend" || command == "extendlease")
-	{
-		result = cmd_extend_lease(cmd_args, config);
-	}
-	else if (command == "list-dlq" || command == "listdlq" || command == "dlq")
-	{
-		result = cmd_list_dlq(cmd_args, config);
-	}
-	else if (command == "reprocess" || command == "reprocess-dlq")
-	{
-		result = cmd_reprocess(cmd_args, config);
-	}
-	else
+	else if (handler == commands.end())
 	{
 		Logger::handle().write(LogTypes::Error, std::format("Unknown command: {}", command));
 		print_usage();
 		result = 1;
+	}
+	else if (auto valid = ArgumentParser::validate(
+				 options, { "--ipc-root", "--consumer-id", "--queue", "--message-key", "--lease-id", "--reason" },
+				 { { "--timeout", { 1, INT32_MAX } }, { "--visibility", { 1, INT32_MAX } }, { "--limit", { INT32_MIN, INT32_MAX } } }, { "--requeue" });
+			 !valid)
+	{
+		Logger::handle().write(LogTypes::Error, valid.error());
+		result = 1;
+	}
+	else
+	{
+		result = handler->second(cmd_args, config);
 	}
 
 	Logger::handle().stop();

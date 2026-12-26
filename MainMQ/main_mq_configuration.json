@@ -31,7 +31,8 @@
     "processingDir": "processing",
     "archiveDir": "archive",
     "dlqDir": "dlq",
-    "metaDir": "meta"
+    "metaDir": "meta",
+    "maxMessagesPerQueue": 10000
   },
   "lease": {
     "visibilityTimeoutSec": 30,

@@ -56,7 +56,7 @@ t+   0.1s  demo-monitor         msg:telemetry:F515-...  attempt=5  4초 전  사
 | 제약 | 근거 | 시연에서 생기는 문제 |
 |------|------|---------------------|
 | 1 프로세스 = 1 요청 | 두 CLI 모두 `main()`에서 명령 하나를 처리하고 종료 | 프로세스가 계속 대화하는 모습을 만들 수 없다. lease 만료 재배달을 보려면 사람이 시간을 세고 명령을 다시 쳐야 한다 |
-| 키를 손으로 옮겨야 한다 | `cmd_consume`이 응답을 `data.dump(2)`로 출력하고 끝난다 (`yirangmq-cli-consumer/main.cpp:129`) | `messageKey`·`leaseId`를 눈으로 읽어 복붙해야 ack이 된다 |
+| 키를 손으로 옮겨야 한다 | `cmd_consume`이 응답을 `data.dump(2)`로 출력하고 끝난다 (`yirangmq-cli-consumer/main.cpp:136`) | `messageKey`·`leaseId`를 눈으로 읽어 복붙해야 ack이 된다 |
 | 출력이 순수 JSON이 아니다 | `Logger`가 `[타임스탬프][INFORMATION]` 접두사를 붙이고 산문이 섞인다 | `jq`로 바로 파싱할 수 없어, 자동 검증이 문자열 grep에 의존하게 된다 |
 
 특히 **늦은 ack 거부(fencing)** 는 CLI만으로는 보여주기 어렵습니다. lease를 쥔 주체가 시간을 흘려보낸 뒤 확정을 시도해야 하는데, 1회성 프로세스에서는 그 주체가 이미 종료돼 있습니다.

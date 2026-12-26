@@ -71,6 +71,7 @@ public:
 
 	// Configurable return for enqueue
 	bool enqueue_should_succeed = true;
+	std::string enqueue_error = "mock enqueue failure";
 
 	// Configurable return for ack
 	bool ack_should_succeed = true;
@@ -125,6 +126,13 @@ public:
 		return lease_visibilities_;
 	}
 
+	// The limit of each list_dlq_messages() and batch_lease_next()
+	auto get_limits(void) -> std::vector<int32_t>
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return limits_;
+	}
+
 	auto get_reprocess_calls(void) -> std::vector<ReprocessRecord>
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -148,7 +156,7 @@ public:
 		{
 			return { true, std::nullopt };
 		}
-		return { false, "mock enqueue failure" };
+		return { false, enqueue_error };
 	}
 
 	auto lease_next(const std::string& /*queue*/, const std::string& /*consumer_id*/, const int32_t& visibility_timeout_sec)
@@ -260,9 +268,21 @@ public:
 		return { true, std::nullopt };
 	}
 
-	auto list_dlq_messages(const std::string& /*queue*/, int32_t /*limit*/)
+	auto batch_lease_next(const std::string& queue, const std::string& consumer_id, const int32_t& visibility_timeout_sec, int32_t max_messages)
+		-> std::tuple<std::vector<LeaseResult>, std::optional<std::string>> override
+	{
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			limits_.push_back(max_messages);
+		}
+		return BackendAdapter::batch_lease_next(queue, consumer_id, visibility_timeout_sec, max_messages);
+	}
+
+	auto list_dlq_messages(const std::string& /*queue*/, int32_t limit)
 		-> std::tuple<std::vector<DlqMessageInfo>, std::optional<std::string>> override
 	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		limits_.push_back(limit);
 		return { configured_dlq_messages, std::nullopt };
 	}
 
@@ -291,6 +311,7 @@ private:
 	std::vector<NackRecord> nack_calls_;
 	std::vector<ExtendLeaseRecord> extend_calls_;
 	std::vector<int32_t> lease_visibilities_;
+	std::vector<int32_t> limits_;
 	std::vector<ReprocessRecord> reprocess_calls_;
 };
 
@@ -604,6 +625,30 @@ TEST_F(MailboxHandlerTest, PublishEnqueueFailureReturnsError)
 
 	EXPECT_FALSE((*response)["ok"].get<bool>());
 	EXPECT_EQ((*response)["error"]["code"], "ERR_INTERNAL_ERROR");
+}
+
+// TC-MBX-42
+TEST_F(MailboxHandlerTest, FullQueueHasItsOwnErrorCode)
+{
+	mock_backend_->enqueue_should_succeed = false;
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	const json payload = { { "queue", "full" }, { "messages", json::array({ { { "message", 1 } }, { { "message", 2 } } }) } };
+	for (const auto& [name, error, code] : {
+		std::tuple{ "full", std::format("{}: no room", queue_full), "ERR_QUEUE_FULL" },
+		std::tuple{ "failed", std::string("write failed: No space left on device"), "ERR_INTERNAL_ERROR" } })
+	{
+		mock_backend_->enqueue_error = error;
+		for (const auto& [command, prefix] : { std::pair{ "publish", "" }, std::pair{ "batch_publish", "batch enqueue persisted 0 of 2 messages: " } })
+		{
+			const auto request_id = std::format("{}-{}", command, name);
+			write_request(make_request_json(request_id, "client-1", command, payload));
+			const auto response = wait_for_response("client-1", request_id);
+			ASSERT_TRUE(response.has_value()) << request_id;
+			EXPECT_EQ((*response)["error"], json({ { "code", code }, { "message", prefix + error } })) << request_id;
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2102,6 +2147,199 @@ TEST_F(MailboxHandlerTest, BatchPublishReportsBackendFailure)
 	ASSERT_TRUE(response.has_value());
 	EXPECT_FALSE((*response)["ok"].get<bool>())
 		<< "a batch where every backend enqueue failed must not report success";
+}
+
+// TC-MBX-43: a number that does not fit would have become another one without an error.
+TEST_F(MailboxHandlerTest, NumbersOutOfRangeAreRefused)
+{
+	using numbers = std::vector<int64_t>;
+	struct Field
+	{
+		std::string command;
+		std::string name;
+		std::string error;
+		std::vector<std::pair<std::string, int64_t>> accepted; // as in the request and as the store gets it
+		std::vector<std::string> refused;
+		std::function<numbers(void)> stored;
+	};
+	const auto priorities = [this]() -> numbers
+	{
+		numbers values;
+		for (const auto& call : mock_backend_->get_enqueue_calls())
+		{
+			values.push_back(call.envelope.priority);
+		}
+		return values;
+	};
+	const auto delays = [this]() -> numbers
+	{
+		numbers values;
+		for (const auto& call : mock_backend_->get_enqueue_calls())
+		{
+			values.push_back(call.envelope.available_at_ms - call.envelope.created_at_ms);
+		}
+		return values;
+	};
+	const auto visibilities = [this]() -> numbers
+	{
+		const auto values = mock_backend_->get_lease_visibilities();
+		return { values.begin(), values.end() };
+	};
+	const auto extensions = [this]() -> numbers
+	{
+		numbers values;
+		for (const auto& call : mock_backend_->get_extend_calls())
+		{
+			values.push_back(call.visibility_timeout_sec);
+		}
+		return values;
+	};
+	const auto limits = [this]() -> numbers
+	{
+		const auto values = mock_backend_->get_limits();
+		return { values.begin(), values.end() };
+	};
+
+	const auto longest_delay = INT64_MAX - now_ms() - 600000;
+	const std::vector<std::pair<std::string, int64_t>> visibility_accepted = { { "1", 1 }, { "30.0", 30 }, { "2147483647", INT32_MAX }, { "2147483647.9", INT32_MAX } };
+	const std::vector<std::string> visibility_refused = { "0", "-1", "0.5", "2147483648", "9223372036854775808", "18446744073709551615", "1e300", "-1e300" };
+	const std::string visibility_error = "visibilityTimeoutSec must be from 1 to 2147483647";
+	const std::vector<std::string> not_int64 = { "9223372036854775808", "9223372036854775808.0", "18446744073709551615", "1e300", "-1e300" };
+	const std::vector<Field> fields = {
+		{ "publish", "priority", "priority must be from -2147483648 to 2147483647",
+			{ { "-2147483648", INT32_MIN }, { "2147483647", INT32_MAX }, { "1500.5", 1500 } },
+			{ "-2147483649", "2147483648", "9223372036854775808", "18446744073709551615", "1e300", "-1e300" }, priorities },
+		{ "publish", "delayMs", "delayMs must be from -9223372036854775808 to ",
+			{ { "-9223372036854775808", INT64_MIN }, { "-1", -1 }, { "1500.5", 1500 }, { std::to_string(longest_delay), longest_delay } },
+			{ std::to_string(INT64_MAX - now_ms() + 1), "9223372036854775807", "9223372036854775808", "18446744073709551615", "1e300", "-1e300" }, delays },
+		{ "consume_next", "visibilityTimeoutSec", visibility_error, visibility_accepted, visibility_refused, visibilities },
+		{ "batch_consume", "visibilityTimeoutSec", visibility_error, visibility_accepted, visibility_refused, visibilities },
+		{ "extend_lease", "visibilityTimeoutSec", visibility_error, visibility_accepted, visibility_refused, extensions },
+		{ "list_dlq", "limit", "limit must be from -9223372036854775808 to 9223372036854775807",
+			{ { "-9223372036854775808", INT32_MIN }, { "-2147483649", INT32_MIN }, { "-1", -1 }, { "0", 0 }, { "7", 7 }, { "2147483648", INT32_MAX },
+				{ "9223372036854775807", INT32_MAX } }, not_int64, limits },
+		{ "batch_consume", "maxMessages", "maxMessages must be from -9223372036854775808 to 9223372036854775807",
+			{ { "-9223372036854775808", 1 }, { "0", 1 }, { "1.9", 1 }, { "100", 100 }, { "101", 100 }, { "2147483648", 100 }, { "9223372036854775807", 100 } },
+			not_int64, limits },
+	};
+
+	for (const auto& field : fields)
+	{
+		SCOPED_TRACE(field.command + " " + field.name);
+		handler_.reset();
+		mock_backend_ = std::make_shared<MailboxMockBackend>();
+		handler_ = std::make_unique<MailboxHandler>(mock_backend_, queue_manager_, config_);
+		int index = 0;
+		const auto request_id = [&]() -> std::string { return std::format("{}-{}-{:02}", field.command, field.name, index++); };
+		const auto send = [&](const std::string& number) -> void
+		{
+			write_request(make_request_json(request_id(), "client-1", field.command,
+				{ { "queue", "numbers" }, { "messageKey", "msg:numbers:id" }, { field.name, json::parse(number) } }));
+		};
+
+		// The requests are handled in the order of their names if they are there before the start.
+		numbers expected;
+		for (const auto& [number, stored] : field.accepted)
+		{
+			send(number);
+			expected.push_back(stored);
+		}
+		for (const auto& number : field.refused)
+		{
+			send(number);
+		}
+		for (const std::string value : { R"("5")", "true", "null" })
+		{
+			send(value);
+		}
+		auto [ok, err] = handler_->start();
+		ASSERT_TRUE(ok);
+
+		index = 0;
+		for (const auto& [number, stored] : field.accepted)
+		{
+			EXPECT_TRUE(wait_for_response("client-1", request_id()).value_or(json::object()).value("ok", false)) << number;
+		}
+		for (const auto& number : field.refused)
+		{
+			const auto error = wait_for_response("client-1", request_id()).value_or(json::object()).value("error", json::object());
+			EXPECT_EQ(error.value("code", ""), "ERR_INVALID_REQUEST") << number;
+			EXPECT_TRUE(error.value("message", "").starts_with(field.error)) << number << ": " << error;
+		}
+		for (const std::string type : { "string", "boolean", "null" })
+		{
+			const auto error = wait_for_response("client-1", request_id()).value_or(json::object()).value("error", json::object());
+			EXPECT_EQ(error.value("code", ""), "ERR_PARSE_ERROR") << type;
+			EXPECT_NE(error.value("message", "").find("type must be number, but is " + type), std::string::npos) << error;
+		}
+		EXPECT_EQ(field.stored(), expected);
+	}
+}
+
+// TC-MBX-43
+TEST_F(MailboxHandlerTest, NumbersThatACommandDoesNotUseAreIgnored)
+{
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+
+	for (const auto& [command, unused] : {
+		std::pair{ "publish", json({ { "visibilityTimeoutSec", 0 }, { "limit", 1e300 }, { "maxMessages", UINT64_MAX } }) },
+		std::pair{ "consume_next", json({ { "priority", 1e300 }, { "delayMs", INT64_MAX }, { "maxMessages", UINT64_MAX } }) },
+		std::pair{ "ack", json({ { "visibilityTimeoutSec", 0 }, { "priority", 1e300 } }) },
+		std::pair{ "nack", json({ { "visibilityTimeoutSec", 0 }, { "delayMs", INT64_MAX } }) },
+		std::pair{ "list_dlq", json({ { "visibilityTimeoutSec", 0 }, { "maxMessages", 1e300 } }) } })
+	{
+		json payload = { { "queue", "numbers" }, { "messageKey", "msg:numbers:id" } };
+		payload.update(unused);
+		write_request(make_request_json(command, "client-1", command, payload));
+		const auto response = wait_for_response("client-1", command).value_or(json::object());
+		EXPECT_TRUE(response.value("ok", false)) << command << ": " << response;
+	}
+}
+
+// TC-MBX-44: nothing of the batch is stored, so its publisher can send all of it again.
+TEST_F(MailboxHandlerTest, BatchPublishRefusesNumbersOutOfRange)
+{
+	MessageSchema schema;
+	schema.name = "BatchSchema";
+	schema.rules = { MessageValidator::required("deviceId") };
+	handler_->register_schema("batch", schema);
+	auto [ok, err] = handler_->start();
+	ASSERT_TRUE(ok);
+	const auto publish = [this](const std::string& name, const json& payload) -> json
+	{
+		write_request(make_request_json(name, "client-1", "batch_publish", payload));
+		return wait_for_response("client-1", name).value_or(json::object());
+	};
+	const json valid = { { "message", { { "deviceId", "one" } } } };
+	const auto with = [](json message, const std::string& field, const json& number) -> json
+	{
+		message[field] = number;
+		return message;
+	};
+	const auto refusal = [](const std::string& text) -> json { return { { "code", "ERR_INVALID_REQUEST" }, { "message", text } }; };
+
+	const auto priority = publish("priority", { { "queue", "batch" }, { "messages", { valid, valid, with(valid, "priority", 2147483648) } } });
+	EXPECT_EQ(priority["error"], refusal("message 3 of 3: priority must be from -2147483648 to 2147483647"));
+	const auto common = publish("common", { { "queue", "batch" }, { "priority", 2147483648 }, { "messages", { valid, valid } } });
+	EXPECT_EQ(common["error"], refusal("priority must be from -2147483648 to 2147483647"));
+	// A message that fails the validation is left out of the batch, but its numbers are checked first.
+	const json invalid = { { "message", json::object() } };
+	const auto delay = publish("delay", { { "queue", "batch" }, { "messages", { valid, with(invalid, "delayMs", INT64_MAX) } } });
+	EXPECT_EQ(delay["error"]["code"], "ERR_INVALID_REQUEST") << delay;
+	EXPECT_TRUE(delay["error"]["message"].get<std::string>().starts_with("message 2 of 2: delayMs must be from -9223372036854775808 to ")) << delay;
+	const auto text = publish("text", { { "queue", "batch" }, { "messages", { valid, "text" } } });
+	EXPECT_EQ(text["error"]["code"], "ERR_PARSE_ERROR") << text;
+	EXPECT_TRUE(mock_backend_->get_enqueue_calls().empty());
+
+	const auto stored = publish("stored", { { "queue", "batch" }, { "priority", 7 }, { "messages", { valid, with(with(valid, "priority", -1.5), "delayMs", 2500) } } });
+	EXPECT_TRUE(stored.value("ok", false)) << stored;
+	const auto calls = mock_backend_->get_enqueue_calls();
+	ASSERT_EQ(calls.size(), 2u);
+	EXPECT_EQ(calls[0].envelope.priority, 7);
+	EXPECT_EQ(calls[0].envelope.available_at_ms, calls[0].envelope.created_at_ms);
+	EXPECT_EQ(calls[1].envelope.priority, -1);
+	EXPECT_EQ(calls[1].envelope.available_at_ms, calls[1].envelope.created_at_ms + 2500);
 }
 
 // ============================================================

@@ -143,18 +143,24 @@ auto HybridAdapter::apply_pragmas(void) -> std::tuple<bool, std::optional<std::s
 		return { false, std::format("failed to set foreign_keys: {}", fk_result.error()) };
 	}
 
-	std::string journal_pragma = std::format("PRAGMA journal_mode = {};", sqlite_config_.journal_mode);
-	auto j_result = db_.execute(journal_pragma);
-	if (!j_result)
+	if (!sqlite_config_.journal_mode.empty())
 	{
-		return { false, std::format("failed to set journal_mode: {}", j_result.error()) };
+		std::string journal_pragma = std::format("PRAGMA journal_mode = {};", sqlite_config_.journal_mode);
+		auto j_result = db_.execute(journal_pragma);
+		if (!j_result)
+		{
+			return { false, std::format("failed to set journal_mode: {}", j_result.error()) };
+		}
 	}
 
-	std::string sync_pragma = std::format("PRAGMA synchronous = {};", sqlite_config_.synchronous);
-	auto s_result = db_.execute(sync_pragma);
-	if (!s_result)
+	if (!sqlite_config_.synchronous.empty())
 	{
-		return { false, std::format("failed to set synchronous: {}", s_result.error()) };
+		std::string sync_pragma = std::format("PRAGMA synchronous = {};", sqlite_config_.synchronous);
+		auto s_result = db_.execute(sync_pragma);
+		if (!s_result)
+		{
+			return { false, std::format("failed to set synchronous: {}", s_result.error()) };
+		}
 	}
 
 	std::string timeout_pragma = std::format("PRAGMA busy_timeout = {};", sqlite_config_.busy_timeout_ms);

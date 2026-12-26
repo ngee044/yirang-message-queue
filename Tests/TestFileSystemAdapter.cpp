@@ -65,40 +65,33 @@ protected:
 		fs::rename(queue_dir / "inbox" / filename, queue_dir / folder / filename);
 	}
 
-	auto reopen(void) -> void
+	auto reopen(int64_t max_messages_per_queue = 0) -> void
 	{
 		adapter_->close();
-		auto [ok, error] = adapter_->open(make_fs_config(temp_dir_->path()));
+		auto config = make_fs_config(temp_dir_->path());
+		config.filesystem.max_messages_per_queue = max_messages_per_queue;
+		auto [ok, error] = adapter_->open(config);
 		ASSERT_TRUE(ok) << error.value_or("");
+	}
+
+	auto publish_error(const std::string& queue, int64_t delay_ms = 0) -> std::optional<std::string>
+	{
+		auto envelope = make_envelope(queue);
+		envelope.available_at_ms += delay_ms;
+		return std::get<1>(adapter_->enqueue(envelope));
+	}
+
+	// The messages of a queue in the order ready, inflight, delayed, dlq
+	auto counts(const std::string& queue) -> std::vector<uint64_t>
+	{
+		const auto [metrics, error] = adapter_->metrics(queue);
+		EXPECT_EQ(error, std::nullopt);
+		return { metrics.ready, metrics.inflight, metrics.delayed, metrics.dlq };
 	}
 
 	auto lease_path(const MessageEnvelope& envelope) -> fs::path
 	{
 		return temp_dir_->path_obj() / "fs/meta/leases" / std::format("msg_{}_{}.json", envelope.queue, envelope.message_id);
-	}
-
-	// Returns what was logged meanwhile. The logger is not running, so the records wait until it is started here.
-	auto records_of(const std::function<void(void)>& action) -> std::string
-	{
-		std::string records;
-		auto& log = Utilities::Logger::handle();
-		log.log_root(temp_dir_->path());
-		log.database_mode(true);
-		log.set_notification_for_database(
-			[&records](const std::string&, const std::vector<std::string>& messages) -> bool
-			{
-				for (const auto& message : messages)
-				{
-					records += message + "\n";
-				}
-				return true;
-			});
-		action();
-		log.start("records");
-		log.stop();
-		log.set_notification_for_database(nullptr);
-		log.database_mode(false);
-		return records;
 	}
 };
 
@@ -217,6 +210,22 @@ TEST_F(FileSystemAdapterTest, NackRequeue)
 	ASSERT_TRUE(result2.leased);
 	ASSERT_TRUE(result2.message.has_value());
 	EXPECT_EQ(result2.message->payload_json, R"({"step":"validate"})");
+
+	// A message whose file cannot be written or read is requeued as well, only without its new place in the queue.
+	const auto queue_dir = temp_dir_->path_obj() / "fs/tasks";
+	const auto filename = env.message_id + ".json";
+	const auto blocker = queue_dir / "processing" / (filename + ".tmp");
+	fs::create_directories(blocker / "in_use");
+	const auto [unwritten, write_error] = adapter_->nack(*result2.lease, "disk full", true);
+	EXPECT_TRUE(unwritten) << write_error.value_or("");
+	fs::remove_all(blocker);
+
+	const auto result3 = adapter_->lease_next("tasks", "w3", 30);
+	ASSERT_TRUE(result3.lease.has_value()) << result3.error.value_or("no message");
+	std::ofstream(queue_dir / "processing" / filename) << "{";
+	const auto [unread, read_error] = adapter_->nack(*result3.lease, "damaged", true);
+	EXPECT_TRUE(unread) << read_error.value_or("");
+	EXPECT_TRUE(fs::exists(queue_dir / "inbox" / filename));
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +550,16 @@ TEST_F(FileSystemAdapterTest, ReprocessDlqMessageMovesBackToReady)
 	auto [m1, m1err] = adapter_->metrics("reprocess_q");
 	EXPECT_EQ(m1.dlq, 1u);
 	EXPECT_EQ(m1.ready, 0u);
+
+	// Someone may have moved the folder away for a while, and the message with it.
+	const auto dlq = temp_dir_->path_obj() / "fs/reprocess_q/dlq";
+	const auto backup = dlq.string() + ".backup";
+	fs::rename(dlq, backup);
+	EXPECT_EQ(std::get<1>(adapter_->reprocess_dlq_message(msg_key)), "cannot read DLQ message: message file missing");
+	fs::create_directories(dlq / (env.message_id + ".json"));
+	EXPECT_EQ(std::get<1>(adapter_->reprocess_dlq_message(msg_key)), "cannot read DLQ message: message file is not a regular file");
+	fs::remove_all(dlq);
+	fs::rename(backup, dlq);
 
 	// Reprocess: move from DLQ back to inbox
 	auto [reprocess_ok, reprocess_err] = adapter_->reprocess_dlq_message(msg_key);
@@ -1330,18 +1349,26 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
 	const auto leased = adapter_->lease_next(envelope.queue, "worker", 30);
 	ASSERT_TRUE(leased.lease.has_value()) << leased.error.value_or("no message");
-	const auto expect_error = [&](const std::string& problem)
-	{
-		for (const auto& [ok, error] : { adapter_->ack(*leased.lease), adapter_->extend_lease(*leased.lease, 30),
-				 adapter_->nack(*leased.lease, "failed", true), adapter_->nack(*leased.lease, "failed", false) })
-		{
-			EXPECT_FALSE(ok) << problem;
-			EXPECT_NE(error.value_or(lease_not_held), lease_not_held) << problem;
-		}
-	};
-
 	const auto file = lease_path(envelope);
 	const auto folder = file.parent_path();
+	// Only the log says which file it is and what is wrong with it.
+	const auto expect_logged = [&](const std::string& problem, const std::string& cause) -> void
+	{
+		const auto records = records_of([&]() -> void
+			{
+				for (const auto& [ok, error] : { adapter_->ack(*leased.lease), adapter_->extend_lease(*leased.lease, 30),
+						 adapter_->nack(*leased.lease, "failed", true), adapter_->nack(*leased.lease, "failed", false) })
+				{
+					EXPECT_FALSE(ok) << problem;
+					EXPECT_EQ(error.value_or("no error"), "cannot read lease") << problem;
+				}
+			});
+		const auto expected = std::format(R"("Cannot read the lease of message {}: {}","message_type":"ERROR")", envelope.key, cause);
+		EXPECT_NE(records.find(expected), std::string::npos) << problem << ": " << records;
+		EXPECT_EQ(records.find(leased.lease->lease_id.substr(0, 8)), std::string::npos) << problem << ": " << records;
+	};
+	const auto expect_error = [&](const std::string& problem) -> void { expect_logged(problem, std::format("cannot open file: {}", file.string())); };
+
 	fs::rename(folder, folder.string() + ".backup");
 	expect_error("missing folder");
 	const auto processing = temp_dir_->path_obj() / "fs" / envelope.queue / "processing";
@@ -1366,10 +1393,318 @@ TEST_F(FileSystemAdapterTest, UnreadableLeaseIsNotARefusedLease)
 	fs::create_symlink(file.filename(), file);
 	expect_error("link to itself");
 	fs::remove(file);
-	std::ofstream(file) << "{";
-	expect_error("damaged file");
+	std::string content;
+	std::getline(std::ifstream(file.string() + ".backup"), content, '\0');
+	const auto lease_id = content.find(leased.lease->lease_id);
+	ASSERT_NE(lease_id, std::string::npos);
+	std::ofstream(file) << content.substr(0, lease_id + 8);
+	expect_logged("damaged file", std::format("lease meta parse error: {}: json error 101", file.string()));
 	fs::rename(file.string() + ".backup", file);
 
 	const auto [ok, error] = adapter_->ack(*leased.lease);
 	EXPECT_TRUE(ok) << error.value_or("");
+}
+
+// TC-FS-35: leases outlive the daemon, so every build must give them the same names.
+TEST_F(FileSystemAdapterTest, FileNamesOfLongQueueNamesAreFixed)
+{
+	const auto make_message = [](const std::string& queue) -> MessageEnvelope
+	{
+		auto envelope = make_envelope(queue);
+		envelope.message_id = "0123-4567-89AB-CDEF-0123";
+		envelope.key = std::format("msg:{}:{}", queue, envelope.message_id);
+		return envelope;
+	};
+	const auto meta = temp_dir_->path_obj() / "fs/meta";
+	const std::string half(127, 'q');
+	const std::vector<std::pair<MessageEnvelope, fs::path>> messages = {
+		{ make_message(std::string(217, 'q')), lease_path(make_message(std::string(217, 'q'))).filename() },
+		{ make_message(half + "q" + half), "long_79cf99a4c527d747_0123-4567-89AB-CDEF-0123.json" },
+		{ make_message(half + "r" + half), "long_4257bbdc8648e878_0123-4567-89AB-CDEF-0123.json" }
+	};
+	for (const auto& [message, name] : messages)
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+		const auto result = adapter_->lease_next(message.queue, "worker", 0);
+		ASSERT_TRUE(result.leased) << result.error.value_or("no message");
+		EXPECT_TRUE(fs::exists(meta / "leases" / name)) << name;
+	}
+	for (const auto& [message, name] : messages)
+	{
+		const auto [ok, error] = adapter_->delay_message(message.key, 60000);
+		EXPECT_TRUE(ok) << error.value_or("");
+		EXPECT_FALSE(fs::exists(meta / "leases" / name)) << name;
+		EXPECT_TRUE(fs::exists(meta / "delayed" / name)) << name;
+	}
+
+	const std::string queue(255, 'q');
+	QueuePolicy policy;
+	policy.visibility_timeout_sec = 45;
+	const auto [saved, save_error] = adapter_->save_policy(queue, policy);
+	EXPECT_TRUE(saved) << save_error.value_or("");
+	reopen();
+	const auto loaded = std::get<0>(adapter_->load_policy(queue));
+	ASSERT_TRUE(loaded.has_value());
+	EXPECT_EQ(loaded->visibility_timeout_sec, 45);
+}
+
+// TC-FS-36: the leases of a batch that ends with an error have been issued, so they are returned with it.
+TEST_F(FileSystemAdapterTest, BatchReportsProblemsBesideItsLeases)
+{
+	const std::string queue = "batch";
+	const auto queue_dir = temp_dir_->path_obj() / "fs" / queue;
+	std::vector<std::string> ids;
+	for (const int age_ms : { 5000, 4000, 3000, 2000, 1000 })
+	{
+		auto envelope = make_envelope(queue);
+		envelope.available_at_ms -= age_ms;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		ids.push_back(envelope.message_id);
+	}
+	std::ofstream(queue_dir / "inbox" / (ids[0] + ".json")) << "{}";
+	const auto lease_batch = [&](int32_t max_messages) -> std::pair<std::vector<std::string>, std::optional<std::string>>
+	{
+		const auto [results, error] = adapter_->batch_lease_next(queue, "worker", 30, max_messages);
+		std::vector<std::string> leased;
+		for (const auto& result : results)
+		{
+			leased.push_back(result.message.value_or(MessageEnvelope{}).message_id);
+		}
+		return { leased, error };
+	};
+
+	// The damaged file does not matter while there are enough others.
+	EXPECT_EQ(lease_batch(1), (std::pair{ std::vector{ ids[1] }, std::optional<std::string>() }));
+
+	const auto blocker = queue_dir / "processing" / (ids[3] + ".json");
+	fs::create_directories(blocker / "in_use");
+	const auto [leased, move_error] = lease_batch(10);
+	EXPECT_EQ(leased, std::vector{ ids[2] });
+	EXPECT_TRUE(move_error.value_or("no error").starts_with("move failed: ")) << move_error.value_or("no error");
+	fs::remove_all(blocker);
+
+	// It does not matter either if there are just enough, only if a message is lacking.
+	EXPECT_EQ(lease_batch(2), (std::pair{ std::vector{ ids[3], ids[4] }, std::optional<std::string>() }));
+	const auto last = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(last)));
+	EXPECT_EQ(lease_batch(2), (std::pair{ std::vector{ last.message_id }, std::optional<std::string>("invalid stored envelope") }));
+	EXPECT_EQ(lease_batch(1), (std::pair{ std::vector<std::string>(), std::optional<std::string>("invalid stored envelope") }));
+}
+
+// TC-FS-37: a message with the same ID may be in the folder that cannot be reached.
+TEST_F(FileSystemAdapterTest, MessageIsRefusedIfItsIdCannotBeChecked)
+{
+	const auto envelope = make_envelope("away");
+	const auto queue_dir = temp_dir_->path_obj() / "fs/away";
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope(envelope.queue))));
+	for (const std::string folder : { "processing", "delayed", "dlq" })
+	{
+		block_folder(queue_dir / folder);
+		const auto [ok, error] = adapter_->enqueue(envelope);
+		EXPECT_FALSE(ok) << folder;
+		EXPECT_EQ(error, std::format("cannot look for the message ID in {}", folder));
+		EXPECT_FALSE(fs::exists(queue_dir / "inbox" / (envelope.message_id + ".json"))) << folder;
+		restore_folder(queue_dir / folder);
+	}
+
+	const auto [ok, error] = adapter_->enqueue(envelope);
+	EXPECT_TRUE(ok) << error.value_or("");
+}
+
+// TC-FS-38: a message in inbox can be due in the future if the clock was set back after it had become due.
+TEST_F(FileSystemAdapterTest, MessageInInboxWaitsUntilItIsDue)
+{
+	const auto envelope = make_envelope("early");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+	const auto path = temp_dir_->path_obj() / "fs/early/inbox" / (envelope.message_id + ".json");
+	auto stored = nlohmann::json::parse(std::ifstream(path));
+	stored["availableAt"] = envelope.available_at_ms + 60000;
+	std::ofstream(path) << stored.dump();
+
+	const auto single = adapter_->lease_next(envelope.queue, "worker", 30);
+	EXPECT_FALSE(single.leased);
+	EXPECT_EQ(single.error, std::nullopt);
+	const auto [batch, error] = adapter_->batch_lease_next(envelope.queue, "worker", 30, 10);
+	EXPECT_TRUE(batch.empty());
+	EXPECT_EQ(error, std::nullopt);
+
+	stored["availableAt"] = envelope.available_at_ms;
+	std::ofstream(path) << stored.dump();
+	EXPECT_TRUE(adapter_->lease_next(envelope.queue, "worker", 30).leased);
+}
+
+// TC-FS-39: a short list must not read the whole DLQ, but has to be the same as if it had.
+TEST_F(FileSystemAdapterTest, DlqListReadsOnlyTheLatestFiles)
+{
+	const auto dlq_file = [this](const std::string& id) -> fs::path { return temp_dir_->path_obj() / "fs/dead/dlq" / (id + ".json"); };
+	const auto listed = [this](int32_t limit) -> std::string
+	{
+		const auto [messages, error] = adapter_->list_dlq_messages("dead", limit);
+		EXPECT_EQ(error, std::nullopt);
+		std::string ids;
+		for (const auto& message : messages)
+		{
+			ids += message.message_key.substr(message.message_key.rfind(':') + 1);
+		}
+		return ids;
+	};
+
+	// The names are in another order than the times.
+	for (const std::string id : { "b", "d", "a", "c" })
+	{
+		auto envelope = make_envelope("dead");
+		envelope.message_id = id;
+		envelope.key = "msg:dead:" + id;
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(envelope)));
+		ASSERT_TRUE(std::get<0>(adapter_->nack(adapter_->lease_next("dead", "worker", 30).lease.value_or(LeaseToken{}), "failed", false)));
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+
+	// Some file systems cannot tell the times of these files apart.
+	const auto now = fs::file_time_type::clock::now();
+	for (const std::string id : { "a", "b", "c", "d" })
+	{
+		fs::last_write_time(dlq_file(id), now);
+	}
+	EXPECT_EQ(listed(1), "c");
+	EXPECT_EQ(listed(3), "cad");
+
+	// A damaged file does not take the place of a message.
+	std::ofstream(dlq_file("c")) << "{";
+	fs::last_write_time(dlq_file("d"), now - std::chrono::seconds(10));
+	fs::last_write_time(dlq_file("b"), now - std::chrono::seconds(20));
+	EXPECT_EQ(listed(2), "ad");
+
+	// This entry would be the first one if its file, the oldest, were read.
+	auto stored = nlohmann::json::parse(std::ifstream(dlq_file("b")));
+	stored["dlqAt"] = stored.at("dlqAt").get<int64_t>() + 60000;
+	std::ofstream(dlq_file("b")) << stored.dump();
+	fs::last_write_time(dlq_file("b"), now - std::chrono::seconds(20));
+	EXPECT_EQ(listed(2), "ad");
+	EXPECT_EQ(listed(-1), "bad");
+}
+
+// TC-FS-40: a message takes up room in every state, but only a publish can be refused.
+TEST_F(FileSystemAdapterTest, FullQueueRefusesOnlyPublishes)
+{
+	using states = std::vector<uint64_t>;
+	const std::string queue = "full";
+	const std::string error = "queue is full: 1 more would exceed filesystem.maxMessagesPerQueue (4) with ready 1, inflight 1, delayed 1, dlq 1";
+	const auto lease = [&](int32_t visibility_timeout_sec) -> LeaseToken
+	{
+		return adapter_->lease_next(queue, "worker", visibility_timeout_sec).lease.value_or(LeaseToken{});
+	};
+	EXPECT_NE(records_of([this]() -> void { reopen(4); }).find("maxMessagesPerQueue: 4"), std::string::npos);
+
+	ASSERT_EQ(publish_error(queue), std::nullopt);
+	// A write that was cut short leaves such a file, which is no message.
+	std::ofstream(temp_dir_->path_obj() / "fs/full/inbox/cut-short.json.tmp") << "{";
+	const auto dead = lease(30);
+	ASSERT_TRUE(std::get<0>(adapter_->nack(dead, "failed", false)));
+	ASSERT_EQ(publish_error(queue), std::nullopt);
+	const auto held = lease(30);
+	ASSERT_EQ(publish_error(queue, 300), std::nullopt);
+	ASSERT_EQ(publish_error(queue), std::nullopt);
+	EXPECT_EQ(publish_error(queue), error);
+	EXPECT_EQ(publish_error(queue, 60000), error);
+	EXPECT_EQ(counts(queue), (states{ 1, 1, 1, 1 }));
+	EXPECT_EQ(publish_error("other"), std::nullopt);
+
+	// The files count, not what the adapter remembers.
+	reopen(4);
+	EXPECT_EQ(publish_error(queue), error);
+
+	EXPECT_TRUE(std::get<0>(adapter_->nack(held, "again", true)));
+	EXPECT_EQ(counts(queue), (states{ 2, 0, 1, 1 }));
+	EXPECT_TRUE(std::get<0>(adapter_->move_to_dlq(lease(0).message_key, "expired")));
+	EXPECT_EQ(counts(queue), (states{ 1, 0, 1, 2 }));
+	EXPECT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(dead.message_key)));
+	std::this_thread::sleep_for(std::chrono::milliseconds(310));
+	EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 1);
+	EXPECT_EQ(counts(queue), (states{ 3, 0, 0, 1 }));
+	EXPECT_TRUE(publish_error(queue).value_or("").starts_with(queue_full));
+
+	// An acknowledged message is only kept in archive, which does not count.
+	EXPECT_TRUE(std::get<0>(adapter_->ack(lease(30))));
+	EXPECT_EQ(publish_error(queue), std::nullopt);
+	EXPECT_TRUE(publish_error(queue).value_or("").starts_with(queue_full));
+
+	reopen(3);
+	EXPECT_TRUE(publish_error(queue).value_or("").starts_with(queue_full));
+	EXPECT_EQ(counts(queue), (states{ 3, 0, 0, 1 }));
+	reopen(0);
+	EXPECT_EQ(publish_error(queue), std::nullopt);
+}
+
+// TC-FS-40
+TEST_F(FileSystemAdapterTest, PurgedMessagesMakeRoom)
+{
+	reopen(2);
+	store_message("full", "inbox", fs_now_ms() - 1000);
+	store_message("full", "delayed", fs_now_ms() - 1000);
+	EXPECT_TRUE(publish_error("full").value_or("").starts_with(queue_full));
+	EXPECT_EQ(std::get<0>(adapter_->purge_expired_messages()), 2);
+	EXPECT_EQ(publish_error("full"), std::nullopt);
+}
+
+// TC-FS-41: whoever publishes a batch that does not fit can send all of it again.
+TEST_F(FileSystemAdapterTest, BatchWithoutRoomIsRefusedAsAWhole)
+{
+	using result = std::tuple<int32_t, std::optional<std::string>>;
+	const auto publish = [this](const std::vector<std::string>& queues) -> result
+	{
+		std::vector<MessageEnvelope> messages;
+		for (const auto& queue : queues)
+		{
+			messages.push_back(make_envelope(queue));
+		}
+		return adapter_->batch_enqueue(messages);
+	};
+	const auto refusal = [](int32_t count, int32_t ready) -> result
+	{
+		return { 0, std::format("queue is full: {} more would exceed filesystem.maxMessagesPerQueue (3) with ready {}, inflight 0, delayed 0, dlq 0", count, ready) };
+	};
+	const auto ready = [this](const std::string& queue) -> uint64_t { return counts(queue).front(); };
+	reopen(3);
+
+	EXPECT_EQ(publish({ "full", "full" }), (result{ 2, std::nullopt }));
+	EXPECT_EQ(publish({ "full", "full" }), refusal(2, 2));
+	EXPECT_EQ(ready("full"), 2u);
+	EXPECT_EQ(publish({ "full" }), (result{ 1, std::nullopt }));
+
+	// One queue without room is enough, wherever it stands in the batch.
+	EXPECT_EQ(publish({ "a", "full", "z" }), refusal(1, 3));
+	EXPECT_EQ(publish({ "a", "a", "a", "a" }), refusal(4, 0));
+	EXPECT_EQ(ready("a") + ready("z"), 0u);
+	EXPECT_EQ(publish({ "a", "z", "a", "z", "a" }), (result{ 5, std::nullopt }));
+
+	// Any other failure leaves the rest of the batch stored.
+	const auto message = make_envelope("ids");
+	EXPECT_EQ(adapter_->batch_enqueue({ message, message, make_envelope("ids") }), (result{ 2, "message ID already exists" }));
+	EXPECT_EQ(ready("ids"), 2u);
+}
+
+// TC-FS-42: a queue that cannot be counted may have room, so its publisher must not be told that it is full.
+TEST_F(FileSystemAdapterTest, QueueThatCannotBeCountedIsNotFull)
+{
+	const auto folder = temp_dir_->path_obj() / "fs/away/dlq";
+	reopen(3);
+	ASSERT_EQ(publish_error("away"), std::nullopt);
+	block_folder(folder);
+	const std::string count_error = "cannot count the messages in the queue";
+
+	// Counting takes long in a large queue, so it is left out while there is certainly room.
+	EXPECT_EQ(publish_error("away"), "cannot look for the message ID in dlq");
+	EXPECT_EQ(publish_error("away"), "cannot look for the message ID in dlq");
+	// Only the log names the path.
+	const auto records = records_of([&]() -> void { EXPECT_EQ(publish_error("away"), count_error); });
+	EXPECT_NE(records.find("Cannot count the messages in queue away: cannot list " + folder.string()), std::string::npos) << records;
+	EXPECT_EQ(adapter_->batch_enqueue({ make_envelope("away") }), (std::tuple{ 0, std::optional(count_error) }));
+	// Nothing is known about a queue at the start.
+	reopen(10);
+	EXPECT_EQ(publish_error("away"), count_error);
+
+	restore_folder(folder);
+	EXPECT_EQ(publish_error("away"), std::nullopt);
+	EXPECT_EQ(counts("away"), (std::vector<uint64_t>{ 2, 0, 0, 0 }));
 }

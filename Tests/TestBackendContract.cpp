@@ -518,22 +518,46 @@ TEST_P(BackendContractTest, BatchEnqueue)
 // ============================================================
 TEST_P(BackendContractTest, BatchLeaseNext)
 {
-	for (int i = 0; i < 3; ++i)
+	const auto store = [this](int32_t priority, int age_ms, const std::string& target = "", int expires_in_ms = 0) -> std::string
 	{
-		backend_->enqueue(make_envelope("contract-q", std::format(R"({{"n":{}}})", i)));
-	}
+		auto envelope = make_envelope("contract-q", "{}", priority, target);
+		envelope.available_at_ms -= age_ms;
+		envelope.expired_at_ms = expires_in_ms != 0 ? envelope.created_at_ms + expires_in_ms : 0;
+		EXPECT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		return envelope.key;
+	};
+	const auto low = store(1, 4000);
+	const auto high_late = store(9, 1000);
+	const auto high_early = store(9, 3000, "", 60000);
+	const auto middle_late = store(5, 1000, "worker-1");
+	const auto middle_early = store(5, 2000);
+	store(9, 5000, "worker-2");
+	store(9, 5000, "", -1000);
+	store(9, -60000);
 
-	auto [results, error] = backend_->batch_lease_next("contract-q", "worker-1", 30, 10);
-	EXPECT_EQ(static_cast<int32_t>(results.size()), 3);
-
-	for (const auto& r : results)
+	const auto lease_batch = [this](int32_t max_messages) -> std::vector<std::string>
 	{
-		EXPECT_TRUE(r.leased);
-	}
+		const auto [results, error] = backend_->batch_lease_next("contract-q", "worker-1", 30, max_messages);
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		std::vector<std::string> keys;
+		for (const auto& result : results)
+		{
+			EXPECT_TRUE(result.leased);
+			EXPECT_EQ(result.message.value_or(MessageEnvelope{}).attempt, 1);
+			const auto lease = result.lease.value_or(LeaseToken{});
+			EXPECT_TRUE(std::get<0>(backend_->extend_lease(lease, 30))) << lease.message_key;
+			keys.push_back(lease.message_key);
+		}
+		return keys;
+	};
+	EXPECT_EQ(lease_batch(2), (std::vector{ high_early, high_late }));
+	EXPECT_EQ(lease_batch(3), (std::vector{ middle_early, middle_late, low }));
+	EXPECT_TRUE(lease_batch(10).empty());
 
 	auto [metrics, m_error] = backend_->metrics("contract-q");
-	EXPECT_EQ(metrics.ready, 0u);
-	EXPECT_EQ(metrics.inflight, 3u);
+	EXPECT_EQ(metrics.ready, 2u);
+	EXPECT_EQ(metrics.inflight, 5u);
+	EXPECT_EQ(metrics.delayed, 1u);
 }
 
 // ============================================================
@@ -607,12 +631,12 @@ TEST_P(BackendContractTest, RejectReprocessOutsideDlq)
 	ASSERT_TRUE(enqueued) << enqueue_error.value_or("");
 	auto [ready_ok, ready_error] = backend_->reprocess_dlq_message(envelope.key);
 	EXPECT_FALSE(ready_ok);
-	EXPECT_TRUE(ready_error.has_value());
+	EXPECT_EQ(ready_error, "DLQ message not found");
 	auto leased = backend_->lease_next("contract-q", "worker", 30);
 	ASSERT_TRUE(leased.leased);
 	auto [inflight_ok, inflight_error] = backend_->reprocess_dlq_message(envelope.key);
 	EXPECT_FALSE(inflight_ok);
-	EXPECT_TRUE(inflight_error.has_value());
+	EXPECT_EQ(inflight_error, "DLQ message not found");
 	auto [acked, ack_error] = backend_->ack(leased.lease.value());
 	EXPECT_TRUE(acked) << ack_error.value_or("");
 }
@@ -946,6 +970,180 @@ TEST_P(BackendContractTest, RefusedLeaseIsReportedAsSuch)
 	expect_messages(0, 1, 1);
 	EXPECT_TRUE(std::get<0>(backend_->nack(lease_unnamed(make_envelope("contract-q")), "requeue", true)));
 	expect_messages(1, 1, 1);
+}
+
+// TC-CONTRACT-30: FileSystem names the lease file after the queue and the message ID, which has 24 characters in the daemon.
+// With the ending of the temporary file, 217 characters are the longest queue name that fits.
+TEST_P(BackendContractTest, MessagesOfLongQueueNamesAreSettled)
+{
+	const auto expect_ok = [](const std::tuple<bool, std::optional<std::string>>& result) -> void
+	{
+		EXPECT_TRUE(std::get<0>(result)) << std::get<1>(result).value_or("");
+	};
+	for (const size_t length : { 217, 218, 255 })
+	{
+		SCOPED_TRACE(length);
+		const std::string queue(length, 'q');
+		const auto make_message = [&](const std::string& message_id) -> MessageEnvelope
+		{
+			auto envelope = make_envelope(queue);
+			envelope.message_id = message_id;
+			envelope.key = std::format("msg:{}:{}", queue, message_id);
+			return envelope;
+		};
+		const auto lease_again = [&]() -> LeaseToken
+		{
+			const auto result = backend_->lease_next(queue, "worker", 30);
+			EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+			return result.lease.value_or(LeaseToken{});
+		};
+
+		const auto held = make_message("0123-4567-89AB-CDEF-0001");
+		const auto lease = enqueue_and_lease(held, 30);
+		expect_ok(backend_->extend_lease(lease, 30));
+		expect_ok(backend_->nack(lease, "requeue", true));
+		expect_ok(backend_->nack(lease_again(), "reject", false));
+		const auto rejected = std::get<0>(backend_->list_dlq_messages(queue, 10));
+		ASSERT_EQ(rejected.size(), 1u);
+		EXPECT_EQ(rejected.front().message_key, held.key);
+		expect_ok(backend_->reprocess_dlq_message(held.key));
+		const auto kept = lease_again();
+		backend_->close();
+		expect_ok(backend_->open(config_));
+		expect_ok(backend_->ack(kept));
+
+		const auto expired = make_message("0123-4567-89AB-CDEF-0002");
+		enqueue_and_lease(expired, 0);
+		const auto listed = std::get<0>(backend_->get_expired_inflight_messages());
+		ASSERT_EQ(listed.size(), 1u);
+		EXPECT_EQ(listed.front().message_key, expired.key);
+		expect_ok(backend_->delay_message(expired.key, 1));
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		EXPECT_EQ(std::get<0>(backend_->process_delayed_messages()), 1);
+		expect_ok(backend_->ack(lease_again()));
+
+		const auto swept = make_message("0123-4567-89AB-CDEF-0003");
+		enqueue_and_lease(swept, 0);
+		expect_ok(backend_->move_to_dlq(swept.key, "swept"));
+		const auto [metrics, error] = backend_->metrics(queue);
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		EXPECT_EQ(metrics.dlq, 1u);
+		EXPECT_EQ(metrics.ready + metrics.inflight + metrics.delayed, 0u);
+	}
+}
+
+// TC-CONTRACT-31: a consumer that gives a message back at once would otherwise get the same one again and never reach the others.
+TEST_P(BackendContractTest, RequeuedMessageGoesBehindWaitingOnes)
+{
+	std::vector<std::string> keys;
+	for (const int age_ms : { 3000, 2000, 1000 })
+	{
+		auto envelope = make_envelope("contract-q");
+		envelope.available_at_ms -= age_ms;
+		ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+		keys.push_back(envelope.key);
+	}
+
+	const auto first = backend_->lease_next("contract-q", "worker", 30);
+	ASSERT_TRUE(first.lease.has_value()) << first.error.value_or("no message");
+	EXPECT_EQ(first.lease->message_key, keys[0]);
+	const auto [ok, error] = backend_->nack(*first.lease, "busy", true);
+	EXPECT_TRUE(ok) << error.value_or("");
+
+	for (const auto& [key, attempt] : { std::pair{ keys[1], 1 }, std::pair{ keys[2], 1 }, std::pair{ keys[0], 2 } })
+	{
+		const auto result = backend_->lease_next("contract-q", "worker", 30);
+		ASSERT_TRUE(result.message.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.message->key, key);
+		EXPECT_EQ(result.message->attempt, attempt);
+	}
+}
+
+// TC-CONTRACT-32: whoever asks for a few entries, such as the agent, wants to see the latest ones.
+TEST_P(BackendContractTest, DlqListStartsWithTheLatest)
+{
+	std::vector<LeaseToken> leases;
+	for (int i = 0; i < 5; ++i)
+	{
+		leases.push_back(enqueue_and_lease(make_envelope("contract-q"), 30));
+	}
+
+	// Another order than that of the message IDs
+	std::vector<std::string> latest_first;
+	for (const int index : { 2, 0, 4, 1, 3 })
+	{
+		ASSERT_TRUE(std::get<0>(backend_->nack(leases[index], "failed", false)));
+		latest_first.insert(latest_first.begin(), leases[index].message_key);
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+
+	const auto listed = [this](int32_t limit) -> std::vector<std::string>
+	{
+		const auto [messages, error] = backend_->list_dlq_messages("contract-q", limit);
+		EXPECT_FALSE(error.has_value()) << error.value_or("");
+		std::vector<std::string> keys;
+		for (const auto& message : messages)
+		{
+			keys.push_back(message.message_key);
+		}
+		return keys;
+	};
+	EXPECT_EQ(listed(2), std::vector(latest_first.begin(), latest_first.begin() + 2));
+	EXPECT_EQ(listed(10), latest_first);
+	EXPECT_EQ(listed(-1), latest_first);
+	EXPECT_TRUE(listed(0).empty());
+}
+
+// TC-CONTRACT-33: message IDs are random, so they can repeat. The first message must not be replaced.
+TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
+{
+	const auto expect_refused = [this](const MessageEnvelope& stored) -> void
+	{
+		const auto counts = [&]() -> std::vector<uint64_t>
+		{
+			const auto metrics = std::get<0>(backend_->metrics(stored.queue));
+			return { metrics.ready, metrics.inflight, metrics.delayed, metrics.dlq };
+		};
+		const auto counts_before = counts();
+		for (const int delay_ms : { 0, 60000 })
+		{
+			auto again = stored;
+			again.payload_json = R"({"v":"second"})";
+			again.available_at_ms = make_envelope().created_at_ms + delay_ms;
+			const auto [ok, error] = backend_->enqueue(again);
+			EXPECT_FALSE(ok) << delay_ms;
+			if (GetParam() == TestBackendType::FileSystem)
+			{
+				EXPECT_EQ(error, "message ID already exists");
+			}
+			EXPECT_EQ(counts(), counts_before) << delay_ms;
+		}
+	};
+	const auto lease_first = [this](const MessageEnvelope& stored) -> LeaseToken
+	{
+		const auto result = backend_->lease_next(stored.queue, "worker", 30);
+		EXPECT_TRUE(result.lease.has_value()) << result.error.value_or("no message");
+		EXPECT_EQ(result.message.value_or(MessageEnvelope{}).payload_json, stored.payload_json);
+		return result.lease.value_or(LeaseToken{});
+	};
+
+	const auto envelope = make_envelope("contract-q", R"({"v":"first"})");
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+	expect_refused(envelope);
+	const auto lease = lease_first(envelope);
+	expect_refused(envelope);
+	ASSERT_TRUE(std::get<0>(backend_->nack(lease, "failed", false)));
+	expect_refused(envelope);
+	ASSERT_TRUE(std::get<0>(backend_->reprocess_dlq_message(envelope.key)));
+	EXPECT_TRUE(std::get<0>(backend_->ack(lease_first(envelope))));
+
+	auto delayed = make_envelope("contract-q", R"({"v":"first"})");
+	delayed.available_at_ms += 200;
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(delayed)));
+	expect_refused(delayed);
+	std::this_thread::sleep_for(std::chrono::milliseconds(210));
+	EXPECT_EQ(std::get<0>(backend_->process_delayed_messages()), 1);
+	lease_first(delayed);
 }
 
 // The FileSystem backend has no database.

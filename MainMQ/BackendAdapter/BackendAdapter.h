@@ -54,6 +54,7 @@ struct FileSystemConfig
 	std::string archive_dir;
 	std::string dlq_dir;
 	std::string meta_dir;
+	int64_t max_messages_per_queue = 0;  // 0 = unlimited
 };
 
 struct SQLiteConfig
@@ -159,6 +160,9 @@ struct ConsistencyReport
 // The error of ack(), nack() and extend_lease() if the caller does not hold the lease. The consumer gives the message up then,
 // so a store must be certain. After any other error the consumer may try again.
 constexpr const char* lease_not_held = "lease not held, already expired, or held by another consumer";
+
+// The error of enqueue() and batch_enqueue() starts with this if the queue has no room. Nothing has been stored then.
+constexpr const char* queue_full = "queue is full";
 
 class BackendAdapter
 {

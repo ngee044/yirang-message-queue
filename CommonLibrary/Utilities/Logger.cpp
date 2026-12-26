@@ -12,6 +12,10 @@
 #include <fstream>
 #include <format>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 namespace Utilities
 {
 	Logger::Logger(void)
@@ -115,6 +119,19 @@ namespace Utilities
 		log_name_ = name;
 
 		thread_stop_.store(false);
+
+#if defined(__unix__) || defined(__APPLE__)
+		// The next file to be opened would get the descriptor of a closed standard output, and the console log with it.
+		if (::fcntl(STDOUT_FILENO, F_GETFD) < 0)
+		{
+			const int fd = ::open("/dev/null", O_WRONLY);
+			if (fd >= 0 && fd != STDOUT_FILENO)
+			{
+				::dup2(fd, STDOUT_FILENO);
+				::close(fd);
+			}
+		}
+#endif
 
 		thread_ = std::make_unique<std::thread>(&Logger::run, this);
 	}
@@ -338,10 +355,15 @@ namespace Utilities
 			return;
 		}
 
+		// After a write has failed, as on a full disk, the stream drops everything until its error is cleared.
+		std::cout.clear();
 		for (const auto& msg : messages)
 		{
 			std::cout << msg;
 		}
+
+		// A file or a pipe gets nothing before the buffer is full, and a killed process loses what is in it.
+		std::cout.flush();
 	}
 
 	void Logger::write_database(const std::vector<std::string>& messages)

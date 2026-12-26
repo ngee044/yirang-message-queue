@@ -357,7 +357,7 @@ namespace
 					}
 					if (ipc.contains("deadRetentionMs") && ipc["deadRetentionMs"].is_number())
 					{
-						mailbox_config_.dead_retention_ms = ipc["deadRetentionMs"].get<int32_t>();
+						mailbox_config_.dead_retention_ms = ipc["deadRetentionMs"].get<int64_t>();
 					}
 					if (ipc.contains("useFolderWatcher") && ipc["useFolderWatcher"].is_boolean())
 					{
@@ -611,6 +611,13 @@ namespace
 				Logger::handle().write(LogTypes::Information,
 					std::format("Invalid ipc.staleTimeoutMs ({}), using default 30000", mailbox_config_.stale_timeout_ms));
 				mailbox_config_.stale_timeout_ms = 30000;
+			}
+
+			if (mailbox_config_.dead_retention_ms < 0)
+			{
+				Logger::handle().write(LogTypes::Information,
+					std::format("Invalid ipc.deadRetentionMs ({}), using default 86400000", mailbox_config_.dead_retention_ms));
+				mailbox_config_.dead_retention_ms = 86400000;
 			}
 
 			if (filesystem_config_.max_messages_per_queue < 0)

@@ -562,6 +562,22 @@ TEST_F(ConfigurationsTest, PositiveMailboxTimingsArePreserved)
 	EXPECT_EQ(mailbox.poll_interval_ms, 1);
 }
 
+// 30 days in milliseconds need more than 32 bits.
+TEST_F(ConfigurationsTest, DeadRetentionParsing)
+{
+	using records = std::vector<std::string>;
+	for (const auto& [configured, used, logged] : {
+		std::tuple{ int64_t{ 2592000000 }, int64_t{ 2592000000 }, records() },
+		std::tuple{ int64_t{ 0 }, int64_t{ 0 }, records() },
+		std::tuple{ int64_t{ -1 }, int64_t{ 86400000 }, records{ "INFORMATION: Invalid ipc.deadRetentionMs (-1), using default 86400000" } } })
+	{
+		ConfigFileGuard guard(json({ { "ipc", { { "deadRetentionMs", configured } } } }));
+		std::unique_ptr<Configurations> cfg;
+		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(); }), logged) << configured;
+		EXPECT_EQ(cfg->mailbox_config().dead_retention_ms, used) << configured;
+	}
+}
+
 // =============================================================================
 // LeaseConfigParsing
 // =============================================================================

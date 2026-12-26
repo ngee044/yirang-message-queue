@@ -712,6 +712,7 @@ def refused_settings(mq):
     weaker = {**config["sqlite"], "journalMode": "WALL", "synchronous": "FULLL"}
     for changes, arguments, reasons in (
             ({"backend": "mysql"}, [], ["backend (mysql)"]),
+            ({"backend": "mysql"}, ["--backend", "sqlite"], ["backend (mysql)"]),
             ({}, ["--backend", "hybrid"], ["--backend (hybrid)"]),
             ({"backend": "hybrid", "sqlite": weaker}, [], ["sqlite.journalMode (WALL)", "sqlite.synchronous (FULLL)"]),
             ({"backend": 7}, ["--backend", "redis"], ["backend (7)", "--backend (redis)"])):

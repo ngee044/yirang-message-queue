@@ -246,14 +246,11 @@ TEST_F(ConfigurationsTest, BackendTypeHybrid)
 TEST_F(ConfigurationsTest, UnknownBackendStopsTheStart)
 {
 	using records = std::vector<std::string>;
-	const auto expect = [this](const json& file, const std::vector<std::string>& arguments, const records& errors, const records& logged) -> std::unique_ptr<Configurations>
+	const auto expect = [](const json& file, const std::vector<std::string>& arguments, const records& errors) -> void
 	{
 		SCOPED_TRACE(file.dump() + (arguments.empty() ? "" : " " + arguments.back()));
 		ConfigFileGuard guard(json({{"backend", file}}));
-		std::unique_ptr<Configurations> cfg;
-		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(arguments); }), logged);
-		EXPECT_EQ(cfg->startup_errors(), errors);
-		return cfg;
+		EXPECT_EQ(guard.make_configurations(arguments)->startup_errors(), errors);
 	};
 	const auto in_file = [](const std::string& value) -> std::string { return std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", value); };
 	const auto in_arguments = [](const std::string& value) -> std::string
@@ -263,24 +260,23 @@ TEST_F(ConfigurationsTest, UnknownBackendStopsTheStart)
 
 	for (const json file : { json("FileSystem"), json(""), json(7), json(true), json(nullptr), json::array({ "sqlite" }) })
 	{
-		expect(file, {}, { in_file(file.is_string() ? file.get<std::string>() : file.dump()) }, {});
+		expect(file, {}, { in_file(file.is_string() ? file.get<std::string>() : file.dump()) });
 	}
-	expect("fs", { "--backend", "hybrid" }, { in_arguments("hybrid") }, {});
-	expect("hybrid", { "--backend", "SQLite" }, { in_arguments("SQLite") }, {});
-	expect("mysql", { "--backend", "redis" }, { in_arguments("redis"), in_file("mysql") }, {});
+	expect("fs", { "--backend", "hybrid" }, { in_arguments("hybrid") });
+	expect("hybrid", { "--backend", "SQLite" }, { in_arguments("SQLite") });
+	expect("mysql", { "--backend", "redis" }, { in_file("mysql"), in_arguments("redis") });
 
-	// The command line has the last word, so the file does no harm.
-	EXPECT_EQ(expect("FileSystem", { "--backend", "fs" }, {}, { "INFORMATION: Invalid backend (FileSystem), using filesystem" })->backend_type(),
-		BackendType::FileSystem);
-	EXPECT_EQ(expect(7, { "--backend", "sqlite" }, {}, { "INFORMATION: Invalid backend (7), using sqlite" })->backend_type(), BackendType::SQLite);
+	// A valid --backend does not make up for the file.
+	expect("FileSystem", { "--backend", "fs" }, { in_file("FileSystem") });
+	expect(7, { "--backend", "sqlite" }, { in_file("7") });
 
 	for (const std::string backend : { "sqlite", "filesystem", "fs", "hybrid" })
 	{
-		expect(backend, {}, {}, {});
+		expect(backend, {}, {});
 	}
 	for (const std::string backend : { "sqlite", "filesystem", "fs" })
 	{
-		expect("hybrid", { "--backend", backend }, {}, {});
+		expect("hybrid", { "--backend", backend }, {});
 	}
 	ConfigFileGuard guard(json::object());
 	EXPECT_EQ(guard.make_configurations()->startup_errors(), records());

@@ -223,7 +223,7 @@ namespace
 					}
 					else
 					{
-						invalid_backend_ = backend;
+						startup_errors_.push_back(std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", backend));
 					}
 				}
 
@@ -435,19 +435,6 @@ namespace
 				{
 					startup_errors_.push_back(std::format(
 						"invalid --backend ({}), must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)", string_target.value()));
-				}
-			}
-
-			if (invalid_backend_.has_value())
-			{
-				if (string_target != std::nullopt && startup_errors_.empty())
-				{
-					Logger::handle().write(LogTypes::Information,
-						std::format("Invalid backend ({}), using {}", *invalid_backend_, backend_type_ == BackendType::SQLite ? "sqlite" : "filesystem"));
-				}
-				else
-				{
-					startup_errors_.push_back(std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", *invalid_backend_));
 				}
 			}
 

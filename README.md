@@ -197,15 +197,17 @@ sequenceDiagram
     participant MQ as MainMQ
     participant OP as 운영 도구
 
-    loop 재시도 (정책 retry.limit 까지)
+    loop attempt가 retry.limit에 도달하기 전
         W->>MQ: consume_next
         MQ-->>W: attempt = N
         W->>MQ: nack { reason, requeue: true }
         MQ-->>W: ok — state = ready
     end
 
-    W->>MQ: nack (attempt 가 retry.limit 도달)
-    Note over MQ: 정책 한도 초과 → DLQ 강제 라우팅<br/>(poison loop 방지)
+    W->>MQ: consume_next
+    MQ-->>W: attempt = retry.limit
+    W->>MQ: nack { reason, requeue: true }
+    Note over MQ: 재시도 한도 도달 → DLQ 이동
     MQ-->>W: ok — state = dlq
 
     OP->>MQ: list_dlq { queue }
@@ -238,19 +240,19 @@ stateDiagram-v2
     ready --> inflight : consume_next — lease 획득
     inflight --> [*] : ack — 삭제 (FileSystem·Hybrid는 archive/로 이동)
 
-    inflight --> ready : nack (requeue true) — 즉시 재획득 가능
-    inflight --> delayed : lease 만료 — 백오프 적용
+    inflight --> ready : 한도 미만에서 nack (requeue true) — 즉시 재획득 가능
+    inflight --> delayed : 한도 미만에서 lease 만료 — 백오프 적용
     delayed --> ready : retry 스윕
 
-    inflight --> dlq : nack (requeue false) 또는 retry.limit 초과
-    inflight --> [*] : retry.limit 초과 — dlq.enabled가 false이면 파일로 저장
+    inflight --> dlq : nack (requeue false) 또는 DLQ 사용 시 retry.limit 도달
+    inflight --> [*] : retry.limit 도달 — dlq.enabled가 false이면 파일로 저장
     dlq --> ready : reprocess_dlq — attempt 리셋, TTL 재시작
 
     ready --> [*] : TTL 만료 — ttl 스윕이 purge
     delayed --> [*] : TTL 만료
 ```
 
-`nack requeue=true`는 백오프 없이 즉시 `ready`가 되어 우선순위가 같은 대기 메시지의 뒤에 서고, 백오프는 **lease 만료 경로에만** 적용됩니다. 재시도 간격을 두려면 lease 만료에 맡기거나 애플리케이션에서 대기하십시오.
+재시도 한도에 도달하기 전에는 `nack requeue=true`로 메시지를 즉시 `ready` 상태로 되돌릴 수 있습니다. 백오프는 **lease 만료 경로에만** 적용됩니다. 재시도 간격을 두려면 lease 만료에 맡기거나 애플리케이션에서 대기하십시오.
 
 ---
 
@@ -547,6 +549,8 @@ cd build/out
 
 설정은 실행 파일 옆의 `agent_configuration.json`에서 읽습니다. 감시할 큐는 `queues[]`에 적거나, `daemonConfigPath`에 데몬 설정 파일 경로를 주어 등록된 큐를 가져옵니다. 조회 주기는 `watch.pollIntervalMs`(기본 5000)입니다.
 
+POSIX 환경에서 `ask`가 변경 작업의 승인을 요청할 때는 입력과 같은 터미널에 안내를 표시합니다. 표준 오류와 표준 출력 중 어느 쪽으로도 안내를 표시할 수 없으면 입력을 받지 않고 취소합니다.
+
 | 이벤트 | 조건 (기본값) |
 |--------|---------------|
 | `daemon.unreachable` | `health`가 2주기 연속 실패 |
@@ -747,6 +751,8 @@ cd build/out
 Hybrid는 본문 파일을 항상 데몬의 작업 폴더 아래 `./data/payloads`에 둡니다. 본문을 둘 볼륨이 붙은 뒤에, 늘 같은 폴더에서 기동하십시오. 그러지 않으면 그동안 발행한 메시지의 본문이 다른 곳에 저장되어 배달되지 않습니다(DB가 같은 파일이면 손상된 메시지로 보고 DLQ로 옮깁니다). SQLite 저장소를 그대로 둔 채 `hybrid`로 바꾸면 메시지가 남은 큐의 발행과 소비가 오류로 끝나거나, 전에 Hybrid를 쓴 폴더이면 남은 메시지가 DLQ로 옮겨집니다. 큐를 비운 뒤에 바꾸십시오.
 
 FileSystem과 Hybrid는 확정(`ack`)한 메시지를 지우지 않고 큐별 `archive/` 폴더로 옮기며, 데몬은 이 폴더를 정리하지 않습니다. 저장 공간이 작은 장비에서는 오래된 파일을 주기적으로 직접 지워야 합니다. SQLite는 확정할 때 행을 삭제합니다.
+
+FileSystem 큐 이름이 `filesystem.metaDir`(기본 `meta`)과 같아도 기존 큐와 파일을 그대로 사용합니다. 데몬은 공유 폴더에서 메시지와 정책·임대·지연 기록을 구분합니다. 이전 버전에서 지연 배달이나 만료 정리가 멈춰 있었다면 데몬을 갱신한 뒤 `status`로 상태를 확인하십시오. 감시 에이전트의 `INC-26` 경고는 구버전 데몬과 함께 쓸 때의 주의 사항입니다.
 
 ### FileSystem의 최대 건수
 
@@ -950,7 +956,7 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | 스위트 | 대상 |
 |--------|------|
 | `TestSQLiteAdapter` / `TestFileSystemAdapter` / `TestHybridAdapter` | 백엔드별 저장·lease·재시도·DLQ 동작 |
-| `TestBackendContract` | 31개 계약을 SQLite/FileSystem/Hybrid에, DB를 읽지 못할 때의 계약 2개를 SQLite/Hybrid에 적용하는 파라미터화 스위트 |
+| `TestBackendContract` | SQLite·FileSystem·Hybrid의 공통 동작과 SQLite·Hybrid의 DB 읽기 오류 처리를 검증하는 파라미터화 스위트 |
 | `TestQueueManager` | lease 회수, 백오프 계산, TTL purge, 종료 |
 | `TestMailboxHandler` | 요청 파싱, 명령 디스패치, 응답 생성, 격리 처리 |
 | `TestMessageValidator` | 스키마 규칙 |
@@ -959,7 +965,9 @@ cd docker && ./docker-compose.sh demo          # 시연 (실행 중인 서비스
 | `TestThreadPool` | 워커 실행·종료와 잡 재등록 |
 | `TestAgentRules` / `TestAgentWatcher` / `TestAgentEventQueue` / `TestAgentLoop` / `TestAgentProvider` / `TestAgentTools` | 감시 에이전트의 탐지 규칙, 큐 폴링, 이벤트 큐, 진단 루프, provider 연동(HTTP 전송은 대역 사용), MQ 도구 (`-DYIRANG_BUILD_AGENT=OFF`이면 빌드하지 않음) |
 
-단위·계약 테스트는 496개이며, 기본 빌드에서는 감시 에이전트 시험 48개(실행 파일 6개)를 더해 544개를 실행합니다. 그 가운데 2개는 읽기 오류를 만들 수 없는 macOS에서, 1개는 권한 제한이 적용되지 않는 root(Docker)에서 건너뜁니다. 통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·인자·설정, 다른 소유자와 lease, 중복 ACK, 가득 찬 큐, 재시도 소진과 재처리, 지연·TTL, 동시 소비, 정상 재시작, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
+빌드에 등록된 단위·계약·에이전트 시험은 `./test.sh --list`로 확인합니다. macOS에서는 `/proc/self/mem`을 이용해 읽기 오류를 만드는 시험을, Linux의 root 계정에서는 디렉터리 쓰기 금지에 의존하는 시험을 건너뜁니다.
+
+통합 드라이버 `Tests/integration_scenarios.py`는 실제 데몬·CLI와 파일 IPC를 사용하여 13개 시나리오를 백엔드 3종 × 폴링/이벤트 모드 × 정순/역순 2회로 실행합니다(156건). 매번 다른 큐에 ready/inflight/delayed/DLQ 메시지를 유지하고 각 시나리오 후 보존 여부를 검사합니다. 잘못된 요청·인자·설정, 다른 소유자와 lease, 중복 ACK, 가득 찬 큐, 재시도 소진과 재처리, 메타데이터와 폴더를 공유하는 큐의 지연 배달, TTL, 동시 소비, 정상 재시작, 기동 중 종료와 연속 종료 신호, 데몬 부재 시 타임아웃을 검증합니다. 이어서 메시지를 옮기던 중에 멈춘 저장소를 만들어 다시 기동한 데몬이 복구하는지(IT-17, Hybrid와 FileSystem 2건), 같은 저장소나 IPC 폴더로 띄운 두 번째 데몬이 기동을 거부하는지(IT-18, 백엔드 3종 3건) 확인하고, 감시 에이전트 시나리오 3개(IT-14~16)를 백엔드 3종으로 실행합니다(9건). 에이전트 시나리오는 `-DYIRANG_BUILD_AGENT=OFF` 빌드에서 건너뜁니다.
 
 정상 종료 6건과 테스트 도구가 실패를 성공으로 오판하지 않는지 확인하는 프로토콜 대역 검사 7건을 별도로 실행합니다. 실제 정전과 장시간 부하 시험은 이 실행 범위에 포함하지 않습니다.
 

@@ -195,7 +195,7 @@ auto evaluate(const std::optional<Snapshot>& previous, const Snapshot& current, 
 			emit("backlog.stalled", name, "suspect",
 				 {{"ready", ready}, {"consumeDelta", consume}, {"cycles", streak.stalled}});
 		}
-		if (streak.retry >= settings.retry && std::ranges::find(settings.collisions, name) == settings.collisions.end())
+		if (streak.retry >= settings.retry)
 		{
 			emit("retry.storm", name, "suspect", {{"delayed", m.at("delayed")}, {"cycles", streak.retry}});
 		}

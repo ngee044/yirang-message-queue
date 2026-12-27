@@ -626,9 +626,12 @@ TEST_F(QueueManagerTest, BackoffLinearCappedAtMax)
 	// initial=5s, max=10s, attempt=4: 5*4=20s -> capped to 10s
 	auto policy = make_policy(30, 10, "linear", 5, 10);
 	queue_manager_->register_queue("test-queue", policy);
+	queue_manager_->register_queue("large", make_policy(30, 10, "linear", 1100000000, 1200000000));
 
 	std::vector<ExpiredLeaseInfo> expired;
 	expired.push_back({ "msg-lin-cap", "test-queue", 4 });
+	expired.push_back({ "msg-large", "large", 2 });
+	expired.push_back({ "invalid", "large", -1 });
 	mock_backend_->set_expired_inflight_messages(expired);
 
 	auto [started, err] = queue_manager_->start();
@@ -640,15 +643,22 @@ TEST_F(QueueManagerTest, BackoffLinearCappedAtMax)
 
 	auto delay_calls = mock_backend_->get_delay_message_calls();
 	bool found = false;
+	bool found_large = false;
 	for (const auto& call : delay_calls)
 	{
+		EXPECT_NE(call.message_key, "invalid");
 		if (call.message_key == "msg-lin-cap")
 		{
 			EXPECT_EQ(call.delay_ms, 10000);
 			found = true;
-			break;
+		}
+		if (call.message_key == "msg-large")
+		{
+			EXPECT_EQ(call.delay_ms, 1200000000000LL);
+			found_large = true;
 		}
 	}
+	EXPECT_TRUE(found_large);
 	EXPECT_TRUE(found) << "Expected delay_message call for msg-lin-cap (capped at max)";
 }
 

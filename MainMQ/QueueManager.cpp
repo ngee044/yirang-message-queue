@@ -376,6 +376,10 @@ auto QueueManager::purge_dlq_retentions(void) -> void
 auto QueueManager::apply_retry_or_dlq(const std::string& message_key, int32_t attempt, const QueuePolicy& policy)
 	-> std::tuple<bool, std::optional<std::string>>
 {
+	if (attempt <= 0)
+	{
+		return { false, "invalid delivery attempt in expired lease" };
+	}
 	if (attempt >= policy.retry.limit)
 	{
 		const auto reason = std::format("retry limit exceeded (attempt {})", attempt);
@@ -440,9 +444,8 @@ auto QueueManager::calculate_backoff_delay(int32_t attempt, const RetryPolicy& p
 	else if (policy.backoff == "linear")
 	{
 		// Linear backoff: initial * attempt
-		int32_t delay_sec = policy.initial_delay_sec * attempt;
-		delay_sec = std::min(delay_sec, policy.max_delay_sec);
-		return static_cast<int64_t>(delay_sec) * 1000;
+		const auto delay_sec = static_cast<int64_t>(policy.initial_delay_sec) * attempt;
+		return std::min<int64_t>(delay_sec, policy.max_delay_sec) * 1000;
 	}
 	else
 	{

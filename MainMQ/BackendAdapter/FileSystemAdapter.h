@@ -63,9 +63,15 @@ private:
 	auto move_file(const std::string& src, const std::string& dest) -> std::tuple<bool, std::optional<std::string>>;
 	auto delete_file(const std::string& file_path) -> std::tuple<bool, std::optional<std::string>>;
 	auto is_missing(const std::string& file_path) -> bool;
-	auto visit_json_files(const std::string& dir_path, const std::function<void(const std::filesystem::path&)>& visit)
+	enum class Record
+	{
+		Message,
+		Lease
+	};
+	auto visit_json_files(const std::string& dir_path, const std::function<void(const std::filesystem::path&)>& visit, Record record = Record::Message)
 		-> std::optional<std::string>;
-	auto list_json_files(const std::string& dir_path) -> std::tuple<std::vector<std::string>, std::optional<std::string>>;
+	auto list_json_files(const std::string& dir_path, Record record = Record::Message)
+		-> std::tuple<std::vector<std::string>, std::optional<std::string>>;
 
 	// Message serialization
 	auto serialize_envelope(const MessageEnvelope& envelope) -> std::string;
@@ -74,6 +80,7 @@ private:
 	// Lease meta operations
 	struct LeaseMeta
 	{
+		std::string message_key;
 		std::string consumer_id;
 		std::string lease_id;
 		int64_t lease_until_ms = 0;
@@ -81,8 +88,10 @@ private:
 		std::string queue;
 	};
 
-	auto write_lease_meta(const std::string& message_key, const LeaseMeta& meta) -> std::tuple<bool, std::optional<std::string>>;
-	auto read_lease_meta(const std::string& message_key) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
+	auto list_expired_leases(void) -> std::tuple<std::vector<ExpiredLeaseInfo>, std::optional<std::string>>;
+	auto write_lease_meta(const LeaseMeta& meta) -> std::tuple<bool, std::optional<std::string>>;
+	auto read_lease_meta(const std::string& meta_file, const std::string& expected_key = {})
+		-> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
 	auto read_held_lease_meta(const LeaseToken& lease) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
 	auto read_expired_lease_meta(const std::string& message_key) -> std::tuple<std::optional<LeaseMeta>, std::optional<std::string>>;
 	auto delete_lease_meta(const std::string& message_key) -> std::tuple<bool, std::optional<std::string>>;
@@ -107,7 +116,7 @@ private:
 		const int32_t& visibility_timeout_sec) -> LeaseResult;
 
 	// Expect mutex_ to be held and the lease to have been checked.
-	auto move_message_to_dlq(const std::string& message_key, const std::string& queue, const std::string& reason)
+	auto move_message_to_dlq(const std::string& message_key, const std::string& queue, const std::string& reason, bool remove_stale = false)
 		-> std::tuple<bool, std::optional<std::string>>;
 	auto move_message_to_file(const std::string& message_key, const LeaseMeta& meta, const std::string& reason)
 		-> std::tuple<bool, std::optional<std::string>>;

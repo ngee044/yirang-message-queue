@@ -15,55 +15,6 @@
 namespace fs = std::filesystem;
 
 // ---------------------------------------------------------------------------
-// Helper: locate sqlite_schema.sql next to executable or in current directory
-// ---------------------------------------------------------------------------
-static auto find_schema_path() -> std::string
-{
-	// Check current directory (use absolute path for Docker compatibility)
-	auto cwd_candidate = fs::current_path() / "sqlite_schema.sql";
-	if (fs::exists(cwd_candidate))
-	{
-		return cwd_candidate.string();
-	}
-
-	// Check next to executable (common when run via ctest from build/out)
-	auto exe_dir = fs::current_path();
-	auto candidate = exe_dir / "sqlite_schema.sql";
-	if (fs::exists(candidate))
-	{
-		return candidate.string();
-	}
-
-	// Fallback: walk up to project root and find in MainMQ/BackendAdapter
-	auto search = exe_dir;
-	for (int i = 0; i < 5; ++i)
-	{
-		auto deep = search / "MainMQ" / "BackendAdapter" / "sqlite_schema.sql";
-		if (fs::exists(deep))
-		{
-			return deep.string();
-		}
-
-		auto shallow = search / "MainMQ" / "sqlite_schema.sql";
-		if (fs::exists(shallow))
-		{
-			return shallow.string();
-		}
-
-		if (search.has_parent_path() && search.parent_path() != search)
-		{
-			search = search.parent_path();
-		}
-		else
-		{
-			break;
-		}
-	}
-
-	return "sqlite_schema.sql";
-}
-
-// ---------------------------------------------------------------------------
 // Test fixture
 // ---------------------------------------------------------------------------
 class HybridAdapterTest : public ::testing::Test

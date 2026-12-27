@@ -24,7 +24,8 @@ retry a denied tool call. In unattended watch mode they are denied by policy.
 - With DLQ disabled, messages that reach the retry limit are saved as `<dataRoot>/failed/<queue>/<messageId>.json`
   and leave the queue. If `inflight` does not go down there, saving them may be failing (INC-24). `dlq` can still
   grow through an explicit `nack` without requeue and through damaged messages.
-- On the FileSystem backend, a queue named like `filesystem.metaDir` over-reports `delayed` (INC-26).
+- Older FileSystem daemons may count delay records as messages when the queue shares `filesystem.metaDir`
+  (INC-26). Current daemons count only messages. Check the daemon version before attributing a spike to this issue.
 - A failed `reprocess_dlq` reports `ERR_DLQ_NOT_FOUND` for any cause; read the error message.
 
 ## Report format

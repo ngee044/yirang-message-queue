@@ -18,34 +18,6 @@
 #include <utility>
 #include <vector>
 
-namespace
-{
-	auto find_schema_path() -> std::string
-	{
-		namespace fs = std::filesystem;
-
-		auto candidate = fs::current_path() / "sqlite_schema.sql";
-		if (fs::exists(candidate))
-		{
-			return candidate.string();
-		}
-
-		candidate = fs::current_path() / "build" / "out" / "sqlite_schema.sql";
-		if (fs::exists(candidate))
-		{
-			return candidate.string();
-		}
-
-		candidate = fs::current_path() / ".." / "out" / "sqlite_schema.sql";
-		if (fs::exists(candidate))
-		{
-			return candidate.string();
-		}
-
-		return "sqlite_schema.sql";
-	}
-}
-
 // ============================================================
 // Backend Contract Test (P0-4)
 //
@@ -1144,6 +1116,26 @@ TEST_P(BackendContractTest, MessageWithKnownIdIsRefused)
 	std::this_thread::sleep_for(std::chrono::milliseconds(210));
 	EXPECT_EQ(std::get<0>(backend_->process_delayed_messages()), 1);
 	lease_first(delayed);
+}
+
+TEST_P(BackendContractTest, EmbeddedNullsSurviveDlqAndFailedFile)
+{
+	const std::string reason("first\0last", 10);
+	const std::string target("worker\0A", 8);
+	const auto envelope = make_envelope("contract-q", "{}", 0, target);
+	ASSERT_TRUE(std::get<0>(backend_->enqueue(envelope)));
+	ASSERT_FALSE(backend_->lease_next(envelope.queue, "worker", 30).leased);
+	const auto first = backend_->lease_next(envelope.queue, target, 30);
+	ASSERT_TRUE(first.lease.has_value()) << first.error.value_or("");
+	ASSERT_TRUE(std::get<0>(backend_->nack(*first.lease, reason, false)));
+	const auto entries = std::get<0>(backend_->list_dlq_messages(envelope.queue, 1));
+	ASSERT_EQ(entries.size(), 1u);
+	EXPECT_EQ(entries.front().reason, reason);
+	ASSERT_TRUE(std::get<0>(backend_->reprocess_dlq_message(envelope.key)));
+	const auto second = backend_->lease_next(envelope.queue, target, 30);
+	ASSERT_TRUE(second.lease.has_value()) << second.error.value_or("");
+	ASSERT_TRUE(std::get<0>(backend_->nack(*second.lease, reason, true, 1, false)));
+	expect_saved(envelope, 1, reason);
 }
 
 // The FileSystem backend has no database.

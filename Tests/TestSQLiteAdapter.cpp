@@ -12,34 +12,6 @@ namespace fs = std::filesystem;
 
 namespace
 {
-	// Helper: find sqlite_schema.sql relative to the test executable or cwd
-	auto find_schema_path() -> std::string
-	{
-		// Check current working directory
-		auto candidate = fs::current_path() / "sqlite_schema.sql";
-		if (fs::exists(candidate))
-		{
-			return candidate.string();
-		}
-
-		// Check build/out directory
-		candidate = fs::current_path() / "build" / "out" / "sqlite_schema.sql";
-		if (fs::exists(candidate))
-		{
-			return candidate.string();
-		}
-
-		// Try ../out relative to cwd (if running from build dir)
-		candidate = fs::current_path() / ".." / "out" / "sqlite_schema.sql";
-		if (fs::exists(candidate))
-		{
-			return fs::canonical(candidate).string();
-		}
-
-		// Last resort: return the name and hope it's findable at runtime
-		return "sqlite_schema.sql";
-	}
-
 	auto now_ms() -> int64_t
 	{
 		return std::chrono::duration_cast<std::chrono::milliseconds>(

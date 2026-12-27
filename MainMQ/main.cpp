@@ -15,12 +15,11 @@
 #include <memory>
 #include <string>
 #include <thread>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 using namespace Utilities;
-
-void register_signal(void);
-void deregister_signal(void);
-void signal_callback(int32_t signum);
 
 auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> bool;
 auto create_backend_adapter(Configurations& config) -> std::tuple<std::shared_ptr<BackendAdapter>, std::optional<std::string>>;
@@ -28,17 +27,33 @@ auto create_backend_adapter(Configurations& config) -> std::tuple<std::shared_pt
 std::shared_ptr<Configurations> configurations_ = nullptr;
 std::shared_ptr<QueueManager> queue_manager_ = nullptr;
 std::shared_ptr<MailboxHandler> mailbox_handler_ = nullptr;
-std::atomic<bool> shutdown_requested_ = false;
 
 auto main(int argc, char* argv[]) -> int
 {
-	// Initialize Configurations
-	configurations_ = std::make_shared<Configurations>(ArgumentParser(argc, argv));
-
-#ifndef _WIN32
+#ifdef _WIN32
+	static std::atomic_flag shutdown_requested = ATOMIC_FLAG_INIT;
+	const auto request_shutdown = [](int) { shutdown_requested.test_and_set(); };
+	std::signal(SIGINT, request_shutdown);
+	std::signal(SIGTERM, request_shutdown);
+#else
+	// The logger and workers inherit this mask. Keep later signals blocked through shutdown.
+	sigset_t stop_signals;
+	sigemptyset(&stop_signals);
+	sigaddset(&stop_signals, SIGINT);
+	sigaddset(&stop_signals, SIGTERM);
+	if (const auto error = pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr); error != 0)
+	{
+		std::cerr << std::format("Failed to block shutdown signals: {}\n", error);
+		return 1;
+	}
+	// A background process can inherit an ignored SIGINT from the shell.
+	std::signal(SIGINT, SIG_DFL);
+	std::signal(SIGTERM, SIG_DFL);
 	// The program that reads the log may end first, as in "MainMQ | tee". That must not end the daemon.
 	signal(SIGPIPE, SIG_IGN);
 #endif
+
+	configurations_ = std::make_shared<Configurations>(ArgumentParser(argc, argv));
 
 	// Setup Logger from configurations
 	Logger::handle().file_mode(configurations_->write_file());
@@ -120,9 +135,6 @@ auto main(int argc, char* argv[]) -> int
 		queue_manager_->register_queue(queue_config.name, queue_config.policy);
 	}
 
-	// Before the first worker thread starts, so that a stop request during startup also shuts down cleanly.
-	register_signal();
-
 	// Start QueueManager
 	auto [started, start_error] = queue_manager_->start();
 	if (!started)
@@ -172,11 +184,20 @@ auto main(int argc, char* argv[]) -> int
 
 	Logger::handle().write(LogTypes::Information, "Yi-Rang MQ is running. Press Ctrl+C to stop.");
 
-	// Keep running until shutdown requested
-	while (!shutdown_requested_.load())
+	int exit_code = 0;
+#ifdef _WIN32
+	while (!shutdown_requested.test())
 	{
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
+#else
+	int received = 0;
+	if (const auto error = sigwait(&stop_signals, &received); error != 0)
+	{
+		Logger::handle().write(LogTypes::Error, std::format("Failed to wait for shutdown signal: {}", error));
+		exit_code = 1;
+	}
+#endif
 
 	// Stop MailboxHandler gracefully
 	if (mailbox_handler_)
@@ -199,27 +220,7 @@ auto main(int argc, char* argv[]) -> int
 	Logger::handle().stop();
 	Logger::destroy();
 
-	return 0;
-}
-
-void register_signal(void)
-{
-	signal(SIGINT, signal_callback);
-	signal(SIGTERM, signal_callback);
-}
-
-void deregister_signal(void)
-{
-	signal(SIGINT, nullptr);
-	signal(SIGTERM, nullptr);
-}
-
-void signal_callback(int32_t signum)
-{
-	deregister_signal();
-
-	// Use atomic flag for async-signal-safe shutdown request
-	shutdown_requested_.store(true);
+	return exit_code;
 }
 
 auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> bool

@@ -7,34 +7,11 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
-
 using json = nlohmann::json;
 
 using namespace Utilities;
 
 namespace fs = std::filesystem;
-
-// Helper: get the directory containing the test executable
-// (ArgumentParser::program_folder uses _NSGetExecutablePath / /proc/self/exe,
-//  so argv[0] is ignored — the config file must be placed next to the real executable)
-static auto get_exe_dir() -> std::string
-{
-#if defined(__APPLE__)
-	char buf[4096];
-	uint32_t size = sizeof(buf);
-	if (_NSGetExecutablePath(buf, &size) == 0)
-	{
-		return fs::path(buf).parent_path().string();
-	}
-#elif defined(__linux__)
-	auto exe = fs::read_symlink("/proc/self/exe");
-	return exe.parent_path().string();
-#endif
-	return fs::current_path().string();
-}
 
 static const std::string CONFIG_FILENAME = "main_mq_configuration.json";
 

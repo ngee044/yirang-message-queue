@@ -21,6 +21,7 @@
 #else
 #include <fcntl.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -72,6 +73,35 @@ auto is_terminal(std::FILE* stream) -> bool
 #else
 	return isatty(fileno(stream)) != 0;
 #endif
+}
+
+auto is_input_terminal(std::FILE* output) -> bool
+{
+#ifdef _WIN32
+	return is_terminal(output);
+#else
+	const int fd = fileno(output);
+	if (!is_terminal(output))
+	{
+		return false;
+	}
+	struct stat input_info{}, output_info{};
+	if (fstat(STDIN_FILENO, &input_info) == 0 && fstat(fd, &output_info) == 0 &&
+		input_info.st_dev == output_info.st_dev && input_info.st_rdev == output_info.st_rdev)
+	{
+		return true;
+	}
+	// /dev/tty may refer to the same controlling terminal under a different device number.
+	const auto session = tcgetsid(STDIN_FILENO);
+	return session > 0 && session == tcgetsid(fd);
+#endif
+}
+
+// The logger owns std::cout's formatting and error state while its thread runs.
+auto write_output(std::FILE* stream, const std::string& text) -> bool
+{
+	return std::fwrite(text.data(), 1, text.size(), stream) == text.size() && std::fflush(stream) == 0 &&
+		   std::ferror(stream) == 0;
 }
 
 // The signal handler only sets a flag; this thread turns it into a stop request.
@@ -136,6 +166,12 @@ auto read_terminal_line(int terminal) -> std::optional<std::string>
 
 auto ask_terminal(const std::string& prompt, std::stop_source& stop) -> std::optional<std::string>
 {
+	auto* output = is_input_terminal(stderr) ? stderr : stdout;
+	if (output == stdout && !is_input_terminal(stdout))
+	{
+		stop.request_stop();
+		return std::nullopt;
+	}
 	std::optional<std::string> line;
 	handle_interrupts(false);
 #ifndef _WIN32
@@ -145,12 +181,16 @@ auto ask_terminal(const std::string& prompt, std::stop_source& stop) -> std::opt
 		tcflush(STDIN_FILENO, TCIFLUSH);
 	}
 #endif
-	if (!interrupted.test())
+	// A failed prompt must never turn the next terminal input into an approval.
+	if (!interrupted.test() && !write_output(output, prompt))
 	{
-		// With stderr redirected the operator would be asked without seeing it.
-		(is_terminal(stderr) ? std::cerr : std::cout) << prompt << std::flush;
+		stop.request_stop();
+	}
+	if (!interrupted.test() && !stop.stop_requested())
+	{
 #ifdef _WIN32
 		// Ctrl-C ends a blocked console read by itself.
+		std::cin.tie(nullptr);
 		if (std::string input; std::getline(std::cin, input))
 		{
 			line = std::move(input);
@@ -344,12 +384,11 @@ auto ask(const AgentConfigurations& config) -> Result
 	}
 	if (outcome->succeeded())
 	{
-		// One write, so the log writer cannot get in before the newline.
-		std::cout << std::format("{}\n", outcome->assistant_text);
+		write_output(stdout, std::format("{}\n", outcome->assistant_text));
 	}
 	if (outcome->status != "completed")
 	{
-		std::cerr << std::format("ask ended without a diagnosis: {}\n", outcome->status);
+		write_output(stderr, std::format("ask ended without a diagnosis: {}\n", outcome->status));
 	}
 	if (outcome->succeeded() || outcome->status == "cancelled")
 	{
@@ -391,9 +430,12 @@ auto main(int argc, char* argv[]) -> int
 	block_interrupts(true);
 	Logger::handle().start("yirangmq-agent");
 	block_interrupts(false);
-	for (const auto& name : config->rules.collisions)
+	if (!config->rules.collisions.empty())
 	{
-		Logger::handle().write(LogTypes::Information, std::format("WARNING INC-26: {} collides with metaDir", name));
+		for (const auto& note : config->notes)
+		{
+			Logger::handle().write(LogTypes::Information, note);
+		}
 	}
 	const auto result = config->command == Command::Ask ? ask(*config) : watch(*config);
 	if (!result)

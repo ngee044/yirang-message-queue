@@ -177,7 +177,7 @@ TEST(AgentRulesTest, SelfTrafficRestartAndMetaCollision)
 	EXPECT_TRUE(find_meta_dir_collisions({{"backend", "sqlite"}}, {"meta"}).empty());
 	EXPECT_EQ(find_meta_dir_collisions({{"backend", "fs"}}, {"meta"}).size(), 1u);
 	now.queues.at("q").metrics["delayed"] = 1;
-	EXPECT_TRUE(evaluate(before, now, state, rules).empty());
+	EXPECT_TRUE(has(evaluate(before, now, state, rules), "retry.storm", "queue", "suspect"));
 }
 
 TEST(AgentRulesTest, PartialDlqSampleDoesNotInventKeys)

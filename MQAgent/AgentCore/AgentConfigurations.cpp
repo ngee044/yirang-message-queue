@@ -256,7 +256,7 @@ try
 		rules.collisions = find_meta_dir_collisions(daemon, names);
 		for (const auto& name : rules.collisions)
 		{
-			result.notes.push_back(std::format("WARNING INC-26: {} collides with metaDir", name));
+			result.notes.push_back(std::format("WARNING INC-26: older daemons may miscount delayed messages in {} because it shares metaDir", name));
 		}
 	}
 	return result;

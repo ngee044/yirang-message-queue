@@ -441,6 +441,10 @@ TEST_F(FileSystemAdapterTest, AtomicWriteFailureDoesNotClobberExistingFile)
 		after_content.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 	}
 	EXPECT_EQ(after_content, original_content) << "existing file was clobbered by a failed write";
+	const auto [loaded, load_error] = adapter_->load_policy("dfull_q");
+	ASSERT_TRUE(loaded.has_value()) << load_error.value_or("");
+	EXPECT_EQ(loaded->visibility_timeout_sec, original.visibility_timeout_sec);
+	EXPECT_EQ(loaded->retry.limit, original.retry.limit);
 
 	fs::remove_all(blocking_tmp, ec);
 }
@@ -470,6 +474,23 @@ TEST_F(FileSystemAdapterTest, RecoverExpiredLeases)
 	ASSERT_TRUE(result2.leased);
 	ASSERT_TRUE(result2.message.has_value());
 	EXPECT_EQ(result2.message->payload_json, R"({"data":"recover_me"})");
+}
+
+TEST_F(FileSystemAdapterTest, FailedRecoveryKeepsTheLeaseUntilTheInboxIsRestored)
+{
+	const auto message = make_envelope("recovery");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	ASSERT_TRUE(adapter_->lease_next(message.queue, "worker", 0).leased);
+	const auto inbox = temp_dir_->path_obj() / "fs/recovery/inbox";
+	block_folder(inbox);
+	const auto [count, error] = adapter_->recover_expired_leases();
+	restore_folder(inbox);
+	EXPECT_EQ(count, 0);
+	EXPECT_TRUE(error.has_value());
+	EXPECT_TRUE(fs::exists(lease_path(message)));
+	EXPECT_EQ(std::get<0>(adapter_->recover_expired_leases()), 1);
+	EXPECT_FALSE(fs::exists(lease_path(message)));
+	EXPECT_EQ(counts(message.queue), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,4 +1728,420 @@ TEST_F(FileSystemAdapterTest, QueueThatCannotBeCountedIsNotFull)
 	restore_folder(folder);
 	EXPECT_EQ(publish_error("away"), std::nullopt);
 	EXPECT_EQ(counts("away"), (std::vector<uint64_t>{ 2, 0, 0, 0 }));
+}
+
+TEST_F(FileSystemAdapterTest, AttemptMustBeSavedBeforeDelivery)
+{
+	const auto message = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	const auto blocker = temp_dir_->path_obj() / "fs/jobs/processing" / (message.message_id + ".json.tmp");
+	fs::create_directories(blocker / "in_use");
+
+	const auto refused = adapter_->lease_next("jobs", "worker", 30);
+	EXPECT_FALSE(refused.leased);
+	EXPECT_FALSE(refused.lease.has_value());
+	EXPECT_TRUE(refused.error.has_value());
+	EXPECT_FALSE(fs::exists(lease_path(message)));
+	EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
+
+	const auto first = make_envelope("jobs", "{}", 1);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(first)));
+	const auto [batch, error] = adapter_->batch_lease_next("jobs", "worker", 30, 2);
+	EXPECT_TRUE(error.has_value());
+	ASSERT_EQ(batch.size(), 1u);
+	ASSERT_TRUE(batch.front().lease.has_value());
+	EXPECT_EQ(batch.front().lease->message_key, first.key);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*batch.front().lease)));
+	EXPECT_FALSE(fs::exists(lease_path(message)));
+
+	fs::remove_all(blocker);
+	reopen();
+	for (int attempt : { 1, 2 })
+	{
+		const auto result = adapter_->lease_next("jobs", "worker", 30);
+		ASSERT_TRUE(result.lease && result.message) << result.error.value_or("");
+		EXPECT_EQ(result.message->attempt, attempt);
+		EXPECT_EQ(result.message->payload_json, message.payload_json);
+		ASSERT_TRUE(std::get<0>(adapter_->nack(*result.lease, "failed", true, 2)));
+	}
+	EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 0, 0, 0, 1 }));
+}
+
+TEST_F(FileSystemAdapterTest, FailedBackoffWriteKeepsExpiredLease)
+{
+	const auto message = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	ASSERT_TRUE(adapter_->lease_next("jobs", "worker", 0).leased);
+	const auto blocker = temp_dir_->path_obj() / "fs/jobs/processing" / (message.message_id + ".json.tmp");
+	fs::create_directories(blocker / "in_use");
+
+	const auto [delayed, error] = adapter_->delay_message(message.key, 60000);
+	EXPECT_FALSE(delayed);
+	EXPECT_TRUE(error.has_value());
+	EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 0);
+	EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 0, 1, 0, 0 }));
+	EXPECT_TRUE(fs::exists(lease_path(message)));
+
+	fs::remove_all(blocker);
+	reopen();
+	ASSERT_TRUE(std::get<0>(adapter_->delay_message(message.key, 60000)));
+	EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 0);
+	EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 0, 0, 1, 0 }));
+	EXPECT_FALSE(fs::exists(lease_path(message)));
+}
+
+TEST_F(FileSystemAdapterTest, FailedDlqWriteCanBeRetriedWithTheSameLease)
+{
+	for (int visibility : { 0, 30 })
+	{
+		const auto message = make_envelope("jobs");
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+		const auto result = adapter_->lease_next("jobs", "worker", visibility);
+		ASSERT_TRUE(result.lease);
+		const auto move = [&]()
+		{
+			return visibility == 0 ? adapter_->move_to_dlq(message.key, "expired") : adapter_->nack(*result.lease, "rejected", false);
+		};
+		const auto blocker = temp_dir_->path_obj() / "fs/jobs/processing" / (message.message_id + ".json.tmp");
+		fs::create_directories(blocker / "in_use");
+		const auto [moved, error] = move();
+		EXPECT_FALSE(moved);
+		EXPECT_TRUE(error.has_value());
+		EXPECT_TRUE(fs::exists(lease_path(message)));
+		EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 0, 1, 0, 0 }));
+
+		fs::remove_all(blocker);
+		ASSERT_TRUE(std::get<0>(move()));
+		const auto entries = std::get<0>(adapter_->list_dlq_messages("jobs", 1));
+		ASSERT_EQ(entries.size(), 1u);
+		EXPECT_EQ(entries.front().reason, visibility == 0 ? "expired" : "rejected");
+		EXPECT_GT(entries.front().dlq_at_ms, 0);
+		EXPECT_EQ(std::get<0>(adapter_->purge_dlq_messages("jobs", fs_now_ms())), 1);
+	}
+}
+
+TEST_F(FileSystemAdapterTest, ReprocessRefusesUndeliverableEnvelope)
+{
+	const auto message = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	ASSERT_TRUE(adapter_->lease_next("jobs", "worker", 0).leased);
+	ASSERT_TRUE(std::get<0>(adapter_->move_to_dlq(message.key, "expired")));
+	const auto file = temp_dir_->path_obj() / "fs/jobs/dlq" / (message.message_id + ".json");
+	const auto original = nlohmann::json::parse(std::ifstream(file));
+	for (const std::string field : { "payload", "key", "messageId", "queue" })
+	{
+		auto damaged = original;
+		damaged.erase(field);
+		std::ofstream(file) << damaged;
+		EXPECT_FALSE(std::get<0>(adapter_->reprocess_dlq_message(message.key, 60))) << field;
+		ASSERT_TRUE(fs::exists(file));
+		EXPECT_EQ(nlohmann::json::parse(std::ifstream(file)), damaged);
+	}
+	std::ofstream(file) << original;
+	EXPECT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(message.key, 60)));
+	EXPECT_TRUE(adapter_->lease_next("jobs", "worker", 30).leased);
+}
+
+TEST_F(FileSystemAdapterTest, FailedReprocessPreservesDlqRecord)
+{
+	const auto message = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	ASSERT_TRUE(adapter_->lease_next("jobs", "worker", 0).leased);
+	ASSERT_TRUE(std::get<0>(adapter_->move_to_dlq(message.key, "expired")));
+	const auto queue = temp_dir_->path_obj() / "fs/jobs";
+	const auto file = queue / "dlq" / (message.message_id + ".json");
+	const auto original = nlohmann::json::parse(std::ifstream(file));
+	block_folder(queue / "inbox");
+	EXPECT_FALSE(std::get<0>(adapter_->reprocess_dlq_message(message.key, 60)));
+	EXPECT_EQ(nlohmann::json::parse(std::ifstream(file)), original);
+	restore_folder(queue / "inbox");
+	EXPECT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(message.key, 60)));
+	EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
+}
+
+TEST_F(FileSystemAdapterTest, InvalidIdentityOrAttemptDoesNotBlockTheNextMessage)
+{
+	const auto damaged = make_envelope("jobs", "{}", 1);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(damaged)));
+	const auto file = temp_dir_->path_obj() / "fs/jobs/inbox" / (damaged.message_id + ".json");
+	const auto original = nlohmann::json::parse(std::ifstream(file));
+	for (const auto& change : nlohmann::json::array({ { { "messageId", "" } }, { { "queue", "other" } }, { { "key", "" } },
+		{ { "attempt", -1 } }, { { "attempt", 2147483647 } }, { { "attempt", 4294967296LL } }, { { "attempt", 1.5 } } }))
+	{
+		auto stored = original;
+		stored.update(change);
+		std::ofstream(file) << stored;
+		const auto next = make_envelope("jobs");
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(next)));
+		const auto result = adapter_->lease_next("jobs", "worker", 30);
+		ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("");
+		ASSERT_EQ(result.lease->message_key, next.key) << change;
+		ASSERT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+		EXPECT_TRUE(adapter_->lease_next("jobs", "worker", 30).error.has_value());
+		ASSERT_TRUE(fs::exists(file));
+	}
+	std::ofstream(file) << original;
+	EXPECT_TRUE(adapter_->lease_next("jobs", "worker", 30).leased);
+}
+
+TEST_F(FileSystemAdapterTest, FailedDlqMoveKeepsTheOriginalListOrder)
+{
+	if (::geteuid() == 0)
+	{
+		GTEST_SKIP() << "root can write to a read-only folder";
+	}
+	const auto queue = temp_dir_->path_obj() / "fs/jobs";
+	const auto first = make_envelope("jobs");
+	const auto second = make_envelope("jobs");
+	for (const auto& entry : { first, second })
+	{
+		ASSERT_TRUE(std::get<0>(adapter_->enqueue(entry)));
+		ASSERT_TRUE(adapter_->lease_next("jobs", "worker", 0).leased);
+		ASSERT_TRUE(std::get<0>(adapter_->move_to_dlq(entry.key, "failed")));
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	const auto file = queue / "dlq" / (first.message_id + ".json");
+	const auto original = nlohmann::json::parse(std::ifstream(file));
+	const auto modified = fs::last_write_time(file);
+	fs::permissions(queue / "inbox", fs::perms::owner_read | fs::perms::owner_exec);
+	const auto [ok, error] = adapter_->reprocess_dlq_message(first.key, 60);
+	fs::permissions(queue / "inbox", fs::perms::owner_all);
+	EXPECT_FALSE(ok);
+	EXPECT_TRUE(error.has_value());
+	EXPECT_EQ(nlohmann::json::parse(std::ifstream(file)), original);
+	EXPECT_EQ(fs::last_write_time(file), modified);
+	const auto latest = std::get<0>(adapter_->list_dlq_messages("jobs", 1));
+	ASSERT_EQ(latest.size(), 1u);
+	EXPECT_EQ(latest.front().message_key, second.key);
+}
+
+TEST_F(FileSystemAdapterTest, IncompleteAttemptAndUnusableKeysAreNotLeased)
+{
+	const auto message = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	const auto file = temp_dir_->path_obj() / "fs/jobs/inbox" / (message.message_id + ".json");
+	auto stored = nlohmann::json::parse(std::ifstream(file));
+	stored.erase("attempt");
+	std::ofstream(file) << stored;
+	EXPECT_FALSE(adapter_->lease_next("jobs", "worker", 30).leased);
+	stored["attempt"] = 1;
+	for (const std::string id : { "bad id", ".", "..", "a:b" })
+	{
+		stored["messageId"] = id;
+		stored["key"] = "msg:jobs:" + id;
+		std::ofstream(file.parent_path() / (id + ".json")) << stored;
+		EXPECT_FALSE(adapter_->lease_next("jobs", "worker", 30).leased) << id;
+	}
+	const auto next = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(next)));
+	const auto lease = adapter_->lease_next("jobs", "worker", 30);
+	ASSERT_TRUE(lease.lease.has_value());
+	EXPECT_EQ(lease.lease->message_key, next.key);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*lease.lease)));
+}
+
+TEST_F(FileSystemAdapterTest, InconsistentLeaseIsKeptUntilRepaired)
+{
+	const auto message = make_envelope("jobs");
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(make_envelope("other"))));
+	ASSERT_TRUE(adapter_->lease_next(message.queue, "worker", 0).leased);
+	const auto file = lease_path(message);
+	const auto original = nlohmann::json::parse(std::ifstream(file));
+	for (const auto& change : nlohmann::json::array({ { { "queue", "other" } }, { { "messageKey", "msg:jobs:other" } },
+		{ { "attempt", -1 } }, { { "attempt", 4294967297LL } }, { { "leaseUntil", 0.5 } } }))
+	{
+		auto damaged = original;
+		damaged.update(change);
+		std::ofstream(file) << damaged;
+		EXPECT_TRUE(std::get<0>(adapter_->get_expired_inflight_messages()).empty()) << change;
+		EXPECT_FALSE(std::get<0>(adapter_->delay_message(message.key, 0))) << change;
+		EXPECT_EQ(std::get<0>(adapter_->recover_expired_leases()), 0) << change;
+		EXPECT_TRUE(fs::exists(file)) << change;
+		EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 0, 1, 0, 0 }));
+	}
+	const auto healthy = adapter_->lease_next("other", "worker", 0);
+	ASSERT_TRUE(healthy.lease.has_value());
+	const auto [expired, scan_error] = adapter_->get_expired_inflight_messages();
+	EXPECT_TRUE(scan_error.has_value());
+	ASSERT_EQ(expired.size(), 1u);
+	EXPECT_EQ(expired.front().message_key, healthy.lease->message_key);
+	const auto [recovered, recovery_error] = adapter_->recover_expired_leases();
+	EXPECT_TRUE(recovery_error.has_value());
+	EXPECT_EQ(recovered, 1);
+	EXPECT_TRUE(fs::exists(file));
+	EXPECT_EQ(counts("other"), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
+
+	std::ofstream(file) << original;
+	EXPECT_EQ(std::get<0>(adapter_->get_expired_inflight_messages()).size(), 1u);
+	EXPECT_TRUE(std::get<0>(adapter_->delay_message(message.key, 0)));
+	EXPECT_FALSE(fs::exists(file));
+	EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
+}
+
+TEST_F(FileSystemAdapterTest, MetaQueueCountsOnlyItsOwnDelayedMessages)
+{
+	reopen(1);
+	ASSERT_FALSE(publish_error("other", 60000).has_value());
+	ASSERT_FALSE(publish_error(std::string(240, 'q'), 60000).has_value());
+	EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 0, 0, 0, 0 }));
+
+	auto own = make_envelope("meta");
+	own.available_at_ms += 60000;
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(own)));
+	reopen(1);
+	EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 0, 0, 1, 0 }));
+	EXPECT_TRUE(publish_error("meta").has_value());
+	EXPECT_EQ(counts("other"), (std::vector<uint64_t>{ 0, 0, 1, 0 }));
+
+	const auto path = temp_dir_->path_obj() / "fs/meta/delayed" / (own.message_id + ".json");
+	auto stored = nlohmann::json::parse(std::ifstream(path));
+	stored.erase("key");
+	std::ofstream(path) << stored;
+	reopen(1);
+	EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 0, 0, 1, 0 }));
+	EXPECT_TRUE(publish_error("meta").has_value());
+}
+
+TEST_F(FileSystemAdapterTest, MetaQueueDeliversExistingMessagesAndLeavesMetadataInPlace)
+{
+	const auto root = temp_dir_->path_obj() / "fs/meta";
+	const auto delayed = root / "delayed";
+	auto message = make_envelope("meta");
+	// The adapter accepts IDs with the same prefix as the metadata file names.
+	message.message_id = "msg_local_1";
+	message.key = "msg:meta:" + message.message_id;
+	message.available_at_ms += 60000;
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(message)));
+	const auto path = delayed / (message.message_id + ".json");
+	auto stored = nlohmann::json::parse(std::ifstream(path));
+	stored["availableAt"] = 0;
+	std::ofstream(path) << stored;
+	const auto orphan = delayed / "msg_other_missing.json";
+	const auto metadata = R"({"messageKey":"msg:other:missing","queue":"other","availableAt":0,"attempt":0})";
+	std::ofstream(orphan) << metadata;
+
+	reopen();
+	const auto [processed, error] = adapter_->process_delayed_messages();
+	EXPECT_EQ(error, std::nullopt);
+	EXPECT_EQ(processed, 1);
+	EXPECT_TRUE(fs::exists(orphan));
+	EXPECT_FALSE(fs::exists(delayed / "msg_meta_msg_local_1.json"));
+	EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
+	const auto result = adapter_->lease_next("meta", "worker", 30);
+	ASSERT_TRUE(result.lease.has_value()) << result.error.value_or("");
+	EXPECT_EQ(result.lease->message_key, message.key);
+	ASSERT_TRUE(std::get<0>(adapter_->ack(*result.lease)));
+	EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 0, 0, 0, 0 }));
+}
+
+TEST_F(FileSystemAdapterTest, CustomMetaQueuePurgesExpiredAndRecoversUnleasedMessages)
+{
+	auto config = make_fs_config(temp_dir_->path());
+	const std::string queue = "auxdata";
+	config.filesystem.meta_dir = queue;
+	adapter_->close();
+	ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+	const auto held = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(held)));
+	const auto lease = adapter_->lease_next(queue, "worker", 300);
+	ASSERT_TRUE(lease.lease.has_value());
+	const auto lost = make_envelope(queue);
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(lost)));
+	ASSERT_TRUE(adapter_->lease_next(queue, "worker", 300).leased);
+	const auto root = temp_dir_->path_obj() / "fs" / queue;
+	ASSERT_TRUE(fs::remove(root / "leases" / lease_path(lost).filename()));
+	auto expired = make_envelope(queue);
+	expired.expired_at_ms = 1;
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(expired)));
+	auto later = make_envelope(queue);
+	later.expired_at_ms = 1;
+	later.available_at_ms += 60000;
+	ASSERT_TRUE(std::get<0>(adapter_->enqueue(later)));
+	ASSERT_FALSE(publish_error("control", 60000).has_value());
+
+	adapter_->close();
+	ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+	const auto [purged, error] = adapter_->purge_expired_messages();
+	EXPECT_EQ(error, std::nullopt);
+	EXPECT_EQ(purged, 2);
+	EXPECT_EQ(counts(queue), (std::vector<uint64_t>{ 1, 1, 0, 0 }));
+	EXPECT_EQ(counts("control"), (std::vector<uint64_t>{ 0, 0, 1, 0 }));
+	ASSERT_TRUE(std::get<0>(adapter_->ack(*lease.lease)));
+	const auto redelivered = adapter_->lease_next(queue, "worker", 30);
+	ASSERT_TRUE(redelivered.lease.has_value());
+	EXPECT_EQ(redelivered.lease->message_key, lost.key);
+	EXPECT_TRUE(std::get<0>(adapter_->ack(*redelivered.lease)));
+}
+
+TEST_F(FileSystemAdapterTest, SharedLeaseFolderSeparatesMessagesAndLeaseRecords)
+{
+	for (const std::string state : { "inbox", "processing", "dlq", "archive" })
+	{
+		SCOPED_TRACE(state);
+		auto config = make_fs_config(temp_dir_->path());
+		auto& dirs = config.filesystem;
+		dirs.root += "-" + state;
+		dirs.max_messages_per_queue = 1;
+		for (auto* folder : { &dirs.inbox_dir, &dirs.processing_dir, &dirs.dlq_dir, &dirs.archive_dir })
+		{
+			if (*folder == state)
+			{
+				*folder = "leases/";
+			}
+		}
+		adapter_->close();
+		ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+		ASSERT_FALSE(publish_error("other").has_value());
+		const auto other = adapter_->lease_next("other", "reader", 300);
+		ASSERT_TRUE(other.lease.has_value());
+		EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 0, 0, 0, 0 }));
+		ASSERT_FALSE(publish_error("meta").has_value());
+		EXPECT_EQ(std::get<1>(adapter_->get_expired_inflight_messages()), std::nullopt);
+		const auto item = adapter_->lease_next("meta", "reader", 300);
+		ASSERT_TRUE(item.lease.has_value()) << item.error.value_or("");
+		EXPECT_EQ(counts("meta"), (std::vector<uint64_t>{ 0, 1, 0, 0 }));
+		EXPECT_EQ(std::get<1>(adapter_->get_expired_inflight_messages()), std::nullopt);
+		ASSERT_TRUE(std::get<0>(adapter_->nack(*item.lease, "reject", false)));
+		const auto [dead, error] = adapter_->list_dlq_messages("meta", 10);
+		EXPECT_EQ(error, std::nullopt);
+		ASSERT_EQ(dead.size(), 1u);
+		EXPECT_EQ(dead.front().message_key, item.lease->message_key);
+		EXPECT_EQ(std::get<1>(adapter_->get_expired_inflight_messages()), std::nullopt);
+		ASSERT_TRUE(std::get<0>(adapter_->reprocess_dlq_message(dead.front().message_key)));
+		const auto retry = adapter_->lease_next("meta", "reader", 300);
+		ASSERT_TRUE(retry.lease.has_value());
+		ASSERT_TRUE(std::get<0>(adapter_->ack(*retry.lease)));
+		EXPECT_EQ(std::get<1>(adapter_->get_expired_inflight_messages()), std::nullopt);
+		ASSERT_TRUE(std::get<0>(adapter_->ack(*other.lease)));
+	}
+}
+
+TEST_F(FileSystemAdapterTest, NestedMetaDirectoryKeepsPoliciesOutOfTheQueue)
+{
+	for (const std::string state : { "inbox", "processing", "delayed", "dlq" })
+	{
+		SCOPED_TRACE(state);
+		auto config = make_fs_config(temp_dir_->path());
+		config.filesystem.root += "-" + state;
+		config.filesystem.meta_dir = "jobs/" + state;
+		adapter_->close();
+		ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+		QueuePolicy policy;
+		policy.visibility_timeout_sec = 47;
+		ASSERT_TRUE(std::get<0>(adapter_->save_policy("other", policy)));
+		ASSERT_FALSE(publish_error("jobs").has_value());
+		EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 1, 0, 0, 0 }));
+		EXPECT_EQ(std::get<0>(adapter_->process_delayed_messages()), 0);
+		adapter_->close();
+		ASSERT_TRUE(std::get<0>(adapter_->open(config)));
+		const auto [loaded, error] = adapter_->load_policy("other");
+		EXPECT_EQ(error, std::nullopt);
+		ASSERT_TRUE(loaded.has_value());
+		EXPECT_EQ(loaded->visibility_timeout_sec, 47);
+		const auto item = adapter_->lease_next("jobs", "reader", 30);
+		ASSERT_TRUE(item.lease.has_value()) << item.error.value_or("");
+		ASSERT_TRUE(std::get<0>(adapter_->ack(*item.lease)));
+		EXPECT_EQ(counts("jobs"), (std::vector<uint64_t>{ 0, 0, 0, 0 }));
+	}
 }

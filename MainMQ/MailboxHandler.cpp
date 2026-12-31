@@ -6,6 +6,7 @@
 #include "Job.h"
 #include "Logger.h"
 #include "QueueManager.h"
+#include "StoredMessage.h"
 #include "ThreadWorker.h"
 
 #include <nlohmann/json.hpp>
@@ -682,46 +683,6 @@ auto MailboxHandler::delete_processed(const std::string& processing_file)
 		return { false, std::format("delete failed: {}", ec.message()) };
 	}
 	return { true, std::nullopt };
-}
-
-namespace
-{
-	auto is_safe_path_component(const std::string& value, size_t max_length = 128) -> bool
-	{
-		if (value.empty() || value.size() > max_length)
-		{
-			return false;
-		}
-
-		if (value == "." || value == "..")
-		{
-			return false;
-		}
-
-		for (const char character : value)
-		{
-			const bool allowed = (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z')
-				|| (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-';
-			if (!allowed)
-			{
-				return false;
-			}
-		}
-
-		return true;
-	}
-
-	auto is_safe_message_key(const std::string& value) -> bool
-	{
-		if (!value.starts_with("msg:"))
-		{
-			return false;
-		}
-		auto separator = value.find(':', 4);
-		return separator != std::string::npos
-			&& is_safe_path_component(value.substr(4, separator - 4), 256)
-			&& is_safe_path_component(value.substr(separator + 1), 256);
-	}
 }
 
 auto MailboxHandler::parse_request(const std::string& json_content, const std::string& file_path)

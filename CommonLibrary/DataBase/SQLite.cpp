@@ -258,7 +258,7 @@ namespace DataBase
 		}
 
 		const char* text = reinterpret_cast<const char*>(sqlite3_column_text(statement_, index));
-		return text ? text : "";
+		return text ? std::string(text, sqlite3_column_bytes(statement_, index)) : std::string{};
 	}
 
 	auto SQLiteStatement::column_blob(const int& index) const -> std::vector<uint8_t>

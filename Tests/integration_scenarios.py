@@ -486,6 +486,10 @@ def extended_lease(mq):
 
 
 def delay_ttl(mq):
+    # FileSystem keeps the delay records of all queues under meta/delayed.
+    check(mq.state("meta"), "other queues counted as messages of meta")
+    shared = mq.publish("meta", "shared", delayMs=1000)
+    check(mq.state("meta", delayed=1), "wrong count in the shared folder")
     delayed = mq.publish("delay", "later", delayMs=1000, priority=10)
     ready = mq.publish("delay", "now")
     mq.settle("ack", mq.lease("delay", ready))
@@ -493,6 +497,9 @@ def delay_ttl(mq):
     eventually(lambda: mq.state("delay", ready=1), "delayed message becomes ready")
     mq.settle("ack", mq.lease("delay", delayed))
     mq.empty("delay")
+    eventually(lambda: mq.state("meta", ready=1), "unregistered meta queue becomes ready")
+    mq.settle("ack", mq.lease("meta", shared))
+    mq.empty("meta")
     mq.publish("ttl", "expires-ready")
     mq.publish("ttl", "expires-delayed", delayMs=60000)
     eventually(lambda: mq.state("ttl"), "TTL purge of ready and delayed", timeout=8)
@@ -684,21 +691,28 @@ def restart(mq):
 
 
 def stop_during_start(mq):
-    """Send SIGTERM as soon as the daemon has made its last mailbox folder, before it answers requests."""
+    """Stop on the first console log and again as the last mailbox folder is created."""
     dead = mq.root / "ipc/dead"
-    shutil.rmtree(dead)
-    with subprocess.Popen([str(mq.root / "MainMQ")], cwd=mq.root, stdout=subprocess.PIPE, text=True) as process:
-        try:
-            deadline = time.monotonic() + 5
-            # Do not sleep here, or the daemon has finished starting before the signal is sent.
-            while not dead.exists():
-                check(process.poll() is None and time.monotonic() < deadline, "daemon did not make its mailbox folders")
-            process.terminate()
-            output = process.communicate(timeout=10)[0]
-        finally:
-            process.kill()
-    check(process.returncode == 0 and "Yi-Rang MQ stopped." in output,
-          f"daemon stopped during startup ended with {process.returncode}: {output}")
+    for stage in ("log", "mailbox"):
+        if stage == "mailbox":
+            shutil.rmtree(dead)
+        with subprocess.Popen([str(mq.root / "MainMQ")], cwd=mq.root, stdout=subprocess.PIPE, text=True) as process:
+            try:
+                if stage == "log":
+                    check(select.select([process.stdout], [], [], 5)[0], "daemon did not log its startup")
+                else:
+                    deadline = time.monotonic() + 5
+                    # Do not sleep here, or the daemon has finished starting before the signal is sent.
+                    while not dead.exists():
+                        check(process.poll() is None and time.monotonic() < deadline, "missing mailbox folders")
+                process.terminate()
+                if stage == "mailbox":
+                    process.send_signal(signal.SIGINT)
+                output = process.communicate(timeout=10)[0]
+            finally:
+                process.kill()
+        check(process.returncode == 0 and "Yi-Rang MQ stopped." in output,
+              f"daemon stopped during startup ({stage}) ended with {process.returncode}: {output}")
 
 
 def refused_settings(mq):
@@ -996,18 +1010,20 @@ def scripted_reply(stop_reason, *content):
 def watch_scripted(binary_dir, mq):
     root = mq.root
     script = root / "provider_script.json"
+    diagnosis = "IT-15 diagnosis: a message moved to the DLQ."
     script.write_text(json.dumps([
         scripted_reply("tool_use", {"type": "text", "text": "Inspecting the agent queue."},
                        {"type": "tool_use", "id": "toolu_status", "name": "mq_queue_status",
                         "input": {"queue": "agent"}},
                        {"type": "tool_use", "id": "toolu_dlq", "name": "mq_list_dlq",
                         "input": {"queue": "agent", "limit": 10}}),
-        scripted_reply("end_turn", {"type": "text", "text": "IT-15 diagnosis: a message moved to the DLQ."}),
+        scripted_reply("end_turn", {"type": "text", "text": diagnosis}),
     ]))
     agent = prepare_agent(binary_dir, root, script)
     mq.start()
     asked = subprocess.run([agent, "ask", "why?"], cwd=root, capture_output=True, text=True, timeout=10)
-    check(asked.returncode == 0 and "IT-15 diagnosis" in asked.stdout, f"ask failed: {asked.stdout}{asked.stderr}")
+    check(asked.returncode == 0 and asked.stdout.splitlines().count(diagnosis) == 1,
+          f"ask failed: {asked.stdout}{asked.stderr}")
     rows = [row for row in read_rows(root, "report") if row["type"] == "ask"]
     check(rows, "ask row missing")
     check(rows[0]["status"] == "completed" and rows[0]["turns"] == 2, "bad ask row")
@@ -1081,16 +1097,16 @@ def watch_scripted(binary_dir, mq):
               and ("--no-llm" in output) == rules_offered, f"wrong advice from {args[0]}: {output}")
 
 
-def answer_prompt(root, agent, answer):
+def answer_prompt(root, agent, answer, *, use_stderr=False):
     """Run ask on a real terminal and let answer(pid, terminal) act once the approval prompt is shown.
 
-    The prompt has to reach the terminal although stderr does not, and an approval typed before it is void.
+    The prompt has to reach the input terminal, and an approval typed before it is void.
     """
     terminal, inner = pty.openpty()
     os.write(terminal, b"y\n")
     with (root / "agent.log").open("a") as log:
-        process = subprocess.Popen([agent, "ask", "reprocess the dead letter"], cwd=root, stdin=inner, stdout=inner,
-                                   stderr=log)
+        process = subprocess.Popen([agent, "ask", "reprocess the dead letter"], cwd=root, stdin=inner,
+                                   stdout=log if use_stderr else inner, stderr=inner if use_stderr else log)
     os.close(inner)
     output = b""
     deadline = time.monotonic() + 8
@@ -1188,6 +1204,26 @@ def ask_approval(binary_dir, mq):
           "background ask was not cancelled, or not refused without a shell")
     check(mq.state("agent", dlq=1), "background ask reprocessed the dead letter")
 
+    # Terminal input alone cannot authorize a change when the prompt cannot be displayed.
+    terminal, inner = pty.openpty()
+    other, different_terminal = pty.openpty()
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        with os.fdopen(os.open(os.ttyname(inner), os.O_RDONLY | os.O_NOCTTY), "rb") as read_only:
+            for output in (writer, subprocess.DEVNULL, read_only, different_terminal):
+                asked = subprocess.run([agent, "ask", "reprocess"], cwd=root, stdin=inner, stdout=output,
+                                       stderr=subprocess.PIPE, text=True, timeout=5, check=False)
+                check(asked.returncode == 0 and "without a diagnosis: cancelled" in asked.stderr,
+                      f"lost prompt did not cancel ask: {asked.stderr}")
+                check(mq.state("agent", dlq=1), "lost prompt reprocessed the dead letter")
+    finally:
+        os.close(writer)
+        os.close(different_terminal)
+        os.close(other)
+        os.close(inner)
+        os.close(terminal)
+
     def interrupt(number, reply=b""):
         def act(pid, terminal):
             os.kill(pid, number)
@@ -1208,6 +1244,10 @@ def ask_approval(binary_dir, mq):
         rows = [row for row in read_rows(root, "report") if row["sessionId"] not in before]
         check([row["status"] for row in rows] == [status], f"expected {status}: {rows}")
         check(mq.state("agent", dlq=1) if kept else mq.state("agent", ready=1), f"wrong queue state after {status}")
+
+    mq.settle("nack", mq.lease("agent", key), requeue=False, reason="agent-test")
+    answer_prompt(root, agent, lambda _, terminal: os.write(terminal, b"y\n"), use_stderr=True)
+    check(mq.state("agent", ready=1), "approval on stderr did not reprocess the dead letter")
 
 
 AGENT_CASES = [("IT-14", watch_no_llm), ("IT-15", watch_scripted), ("IT-16", ask_approval)]

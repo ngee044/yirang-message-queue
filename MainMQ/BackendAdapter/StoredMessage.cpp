@@ -5,6 +5,43 @@
 #include <fstream>
 #include <iterator>
 
+auto is_safe_path_component(std::string_view value, size_t max_length) -> bool
+{
+	if (value.empty() || value.size() > max_length)
+	{
+		return false;
+	}
+
+	if (value == "." || value == "..")
+	{
+		return false;
+	}
+
+	for (const char character : value)
+	{
+		const bool allowed = (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z')
+			|| (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-';
+		if (!allowed)
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+auto is_safe_message_key(std::string_view value) -> bool
+{
+	if (!value.starts_with("msg:"))
+	{
+		return false;
+	}
+	auto separator = value.find(':', 4);
+	return separator != std::string_view::npos
+		&& is_safe_path_component(value.substr(4, separator - 4), 256)
+		&& is_safe_path_component(value.substr(separator + 1), 256);
+}
+
 auto is_message_file_missing(const std::string& path) -> bool
 {
 	std::error_code ec;

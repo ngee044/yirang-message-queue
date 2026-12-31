@@ -10,6 +10,30 @@
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+inline auto get_exe_dir() -> std::string
+{
+#if defined(__APPLE__)
+	char buffer[4096];
+	uint32_t size = sizeof(buffer);
+	if (_NSGetExecutablePath(buffer, &size) == 0)
+	{
+		return std::filesystem::canonical(buffer).parent_path().string();
+	}
+#elif defined(__linux__)
+	return std::filesystem::read_symlink("/proc/self/exe").parent_path().string();
+#endif
+	return std::filesystem::current_path().string();
+}
+
+inline auto find_schema_path() -> std::string
+{
+	return (std::filesystem::path(get_exe_dir()) / "sqlite_schema.sql").string();
+}
+
 // Helper: create a MessageEnvelope for testing
 inline auto make_envelope(
 	const std::string& queue = "test-queue",

@@ -335,7 +335,7 @@ TEST_F(ConfigurationsTest, WrongArgumentStopsTheStart)
 		SCOPED_TRACE(error);
 		EXPECT_EQ(guard.make_configurations(wrong)->startup_errors(), records{ error });
 
-		// Not even the valid ones are applied: with this console level, nobody would see the error.
+		// Not even the valid ones are applied.
 		records arguments = { "--write-console-log", "0", "--node-id", "other", "--data-root", "/tmp/other", "--visibility-timeout", "60", "--write-file-log", "3" };
 		arguments.insert(arguments.end(), wrong.begin(), wrong.end());
 		const auto cfg = guard.make_configurations(arguments);

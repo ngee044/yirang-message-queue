@@ -9,19 +9,22 @@
 
 #include <atomic>
 #include <csignal>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 #ifndef _WIN32
 #include <pthread.h>
 #endif
 
 using namespace Utilities;
 
-auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> bool;
+auto lock_for_this_daemon(FileLock& lock, const std::string& path) -> std::expected<void, std::string>;
+auto fail_to_start(const std::vector<std::string>& reasons) -> int;
 auto create_backend_adapter(Configurations& config) -> std::tuple<std::shared_ptr<BackendAdapter>, std::optional<std::string>>;
 
 std::shared_ptr<Configurations> configurations_ = nullptr;
@@ -67,13 +70,12 @@ auto main(int argc, char* argv[]) -> int
 	// would not be found and new ones would go to the wrong place.
 	if (!configurations_->startup_errors().empty())
 	{
+		std::vector<std::string> reasons;
 		for (const auto& startup_error : configurations_->startup_errors())
 		{
-			Logger::handle().write(LogTypes::Error, std::format("Failed to start: {}", startup_error));
+			reasons.push_back(std::format("Failed to start: {}", startup_error));
 		}
-		Logger::handle().stop();
-		Logger::destroy();
-		return 1;
+		return fail_to_start(reasons);
 	}
 
 	Logger::handle().write(LogTypes::Information, std::format("Backend: {}",
@@ -90,34 +92,27 @@ auto main(int argc, char* argv[]) -> int
 
 	// A FileSystem store may share the folder of the mailbox. A second lock on the same file would be refused.
 	std::error_code ec;
-	if (is_locked_by_another_daemon(store_lock, store_lock_path)
-		|| (!std::filesystem::equivalent(store_lock_path, mailbox_lock_path, ec)
-			&& is_locked_by_another_daemon(mailbox_lock, mailbox_lock_path)))
+	auto locked = lock_for_this_daemon(store_lock, store_lock_path);
+	if (locked && !std::filesystem::equivalent(store_lock_path, mailbox_lock_path, ec))
 	{
-		Logger::handle().stop();
-		Logger::destroy();
-		return 1;
+		locked = lock_for_this_daemon(mailbox_lock, mailbox_lock_path);
+	}
+	if (!locked)
+	{
+		return fail_to_start({ locked.error() });
 	}
 
 	// Initialize backend adapter using factory
 	auto [adapter, factory_error] = create_backend_adapter(*configurations_);
 	if (!adapter)
 	{
-		Logger::handle().write(LogTypes::Error, std::format("Failed to create backend adapter: {}",
-			factory_error.value_or("unknown error")));
-		Logger::handle().stop();
-		Logger::destroy();
-		return 1;
+		return fail_to_start({ std::format("Failed to create backend adapter: {}", factory_error.value_or("unknown error")) });
 	}
 
 	auto [opened, open_error] = adapter->open(configurations_->backend_config());
 	if (!opened)
 	{
-		Logger::handle().write(LogTypes::Error, std::format("Failed to initialize backend: {}",
-			open_error.value_or("unknown error")));
-		Logger::handle().stop();
-		Logger::destroy();
-		return 1;
+		return fail_to_start({ std::format("Failed to initialize backend: {}", open_error.value_or("unknown error")) });
 	}
 
 	Logger::handle().write(LogTypes::Information, "Backend initialized successfully");
@@ -139,13 +134,7 @@ auto main(int argc, char* argv[]) -> int
 	auto [started, start_error] = queue_manager_->start();
 	if (!started)
 	{
-		Logger::handle().write(LogTypes::Error, std::format("Failed to start QueueManager: {}",
-			start_error.value_or("unknown error")));
-		queue_manager_.reset();
-		configurations_.reset();
-		Logger::handle().stop();
-		Logger::destroy();
-		return 1;
+		return fail_to_start({ std::format("Failed to start QueueManager: {}", start_error.value_or("unknown error")) });
 	}
 
 	// Initialize and start MailboxHandler
@@ -167,15 +156,7 @@ auto main(int argc, char* argv[]) -> int
 	auto [mailbox_started, mailbox_error] = mailbox_handler_->start();
 	if (!mailbox_started)
 	{
-		Logger::handle().write(LogTypes::Error, std::format("Failed to start MailboxHandler: {}",
-			mailbox_error.value_or("unknown error")));
-		mailbox_handler_.reset();
-		queue_manager_->stop();
-		queue_manager_.reset();
-		configurations_.reset();
-		Logger::handle().stop();
-		Logger::destroy();
-		return 1;
+		return fail_to_start({ std::format("Failed to start MailboxHandler: {}", mailbox_error.value_or("unknown error")) });
 	}
 
 	Logger::handle().write(LogTypes::Information, std::format("Operation mode: {}",
@@ -223,7 +204,7 @@ auto main(int argc, char* argv[]) -> int
 	return exit_code;
 }
 
-auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> bool
+auto lock_for_this_daemon(FileLock& lock, const std::string& path) -> std::expected<void, std::string>
 {
 	auto lock_result = lock.try_lock(path);
 	if (!lock_result)
@@ -231,16 +212,47 @@ auto is_locked_by_another_daemon(FileLock& lock, const std::string& path) -> boo
 		// Not every file system can lock files, so this alone must not keep the daemon from starting.
 		Logger::handle().write(LogTypes::Error, std::format("Cannot keep a second daemon from starting: {}",
 			lock_result.error()));
-		return false;
+		return {};
 	}
 
 	if (!*lock_result)
 	{
-		Logger::handle().write(LogTypes::Error, std::format("Failed to start: another daemon has locked {}", path));
-		return true;
+		return std::unexpected(std::format("Failed to start: another daemon has locked {}", path));
 	}
 
-	return false;
+	return {};
+}
+
+auto fail_to_start(const std::vector<std::string>& reasons) -> int
+{
+	for (const auto& reason : reasons)
+	{
+		Logger::handle().write(LogTypes::Error, reason);
+	}
+
+	mailbox_handler_.reset();
+	if (queue_manager_)
+	{
+		queue_manager_->stop();
+		queue_manager_.reset();
+	}
+	configurations_.reset();
+
+	Logger::handle().stop();
+	const bool hidden = Logger::handle().console_mode() < LogTypes::Error;
+	Logger::destroy();
+
+	// The console level is for a daemon that runs. One that ends at once must say why, whatever the level is.
+	if (hidden)
+	{
+		for (const auto& reason : reasons)
+		{
+			std::cout << reason << '\n';
+		}
+		std::cout.flush();
+	}
+
+	return 1;
 }
 
 auto create_backend_adapter(Configurations& config) -> std::tuple<std::shared_ptr<BackendAdapter>, std::optional<std::string>>

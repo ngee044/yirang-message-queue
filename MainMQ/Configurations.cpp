@@ -424,7 +424,7 @@ namespace
 				{ { "--visibility-timeout", { INT32_MIN, INT32_MAX } }, { "--write-console-log", { 0, 7 } }, { "--write-file-log", { 0, 7 } } }, {});
 			if (!valid)
 			{
-				// Apply none of them: a --write-console-log without its value would be read as 0 and hide this error.
+				// Apply none of them: a --write-console-log without its value would be read as 0.
 				startup_errors_.push_back(valid.error());
 				return;
 			}

@@ -728,12 +728,14 @@ def refused_settings(mq):
     for changes, arguments, reasons in (
             ({"backend": "mysql"}, [], ["invalid backend (mysql), must be"]),
             ({"backend": "mysql"}, ["--backend", "sqlite"], ["invalid backend (mysql), must be"]),
+            # The reason must be seen even if the console log is off, or only shows exceptions.
+            ({"backend": "mysql"}, ["--write-console-log", "0"], ["invalid backend (mysql), must be"]),
+            ({"backend": "mysql"}, ["--write-console-log", "1"], ["invalid backend (mysql), must be"]),
             ({}, ["--backend", "hybrid", "--write-console-log", "0"], ["invalid --backend (hybrid), must be"]),
             ({"backend": "hybrid", "sqlite": weaker}, [],
              ["invalid sqlite.journalMode (WALL), must be", "invalid sqlite.synchronous (FULLL), must be"]),
             ({"backend": 7}, ["--backend", "redis"], ["invalid backend (7), must be", "invalid --backend (redis), must be"]),
             ({}, ["--backend=filesystem"], ["Unknown option: --backend=filesystem"]),
-            # Read as level 0, it would hide the reason.
             ({}, ["--write-console-log"], ["--write-console-log requires a value"])):
         path.write_text(json.dumps({**config, **changes}))
         done = subprocess.run([str(binary), *arguments], cwd=folder, capture_output=True, text=True, timeout=5)
@@ -1375,9 +1377,10 @@ def second_daemon(mq):
     held = mq.lease("restart", mq.publish("restart"))
 
     def refused(folder, lock):
-        done = subprocess.run([str(folder / "MainMQ")], cwd=folder, capture_output=True, text=True, timeout=5)
-        check(done.returncode == 1 and f"another daemon has locked {lock}\n" in done.stdout,
-              f"second daemon in {folder.name} ended with {done.returncode}: {done.stdout}{done.stderr}")
+        for arguments in ([], ["--write-console-log", "0"]):
+            done = subprocess.run([str(folder / "MainMQ"), *arguments], cwd=folder, capture_output=True, text=True, timeout=5)
+            check(done.returncode == 1 and done.stdout.count(f"another daemon has locked {lock}\n") == 1,
+                  f"second daemon in {folder.name} {arguments} ended with {done.returncode}: {done.stdout}{done.stderr}")
         check(mq.state("restart", inflight=1), "second daemon changed the leased message")
 
     def shared(name, *settings):

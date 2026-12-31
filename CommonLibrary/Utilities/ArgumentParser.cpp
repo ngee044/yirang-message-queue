@@ -73,6 +73,8 @@ namespace Utilities
 
 	auto ArgumentParser::program_name(void) const -> std::string { return program_name_; }
 
+	auto ArgumentParser::given_arguments(void) const -> const std::vector<std::string>& { return given_arguments_; }
+
 	auto ArgumentParser::to_string(const std::string& key) const -> std::optional<std::string>
 	{
 		auto target = arguments_.find(key);
@@ -273,6 +275,8 @@ namespace Utilities
 
 	auto ArgumentParser::parse(const std::vector<std::string>& arguments) -> std::map<std::string, std::string>
 	{
+		given_arguments_ = arguments;
+
 		std::map<std::string, std::string> result;
 
 		size_t argc = arguments.size();

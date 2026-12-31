@@ -716,7 +716,8 @@ def stop_during_start(mq):
 
 
 def refused_settings(mq):
-    """The daemon must end before it makes or locks a file if its settings do not say which store to use, or how durable it is."""
+    """The daemon must say why and end before it makes or locks a file if its settings do not say which store to use or how
+    durable it is, or if it would ignore or misread an argument."""
     folder = mq.root / "refused"
     folder.mkdir()
     binary = folder / "MainMQ"
@@ -725,13 +726,18 @@ def refused_settings(mq):
     config = json.loads((mq.root / path.name).read_text())
     weaker = {**config["sqlite"], "journalMode": "WALL", "synchronous": "FULLL"}
     for changes, arguments, reasons in (
-            ({"backend": "mysql"}, [], ["backend (mysql)"]),
-            ({}, ["--backend", "hybrid"], ["--backend (hybrid)"]),
-            ({"backend": "hybrid", "sqlite": weaker}, [], ["sqlite.journalMode (WALL)", "sqlite.synchronous (FULLL)"]),
-            ({"backend": 7}, ["--backend", "redis"], ["backend (7)", "--backend (redis)"])):
+            ({"backend": "mysql"}, [], ["invalid backend (mysql), must be"]),
+            ({"backend": "mysql"}, ["--backend", "sqlite"], ["invalid backend (mysql), must be"]),
+            ({}, ["--backend", "hybrid", "--write-console-log", "0"], ["invalid --backend (hybrid), must be"]),
+            ({"backend": "hybrid", "sqlite": weaker}, [],
+             ["invalid sqlite.journalMode (WALL), must be", "invalid sqlite.synchronous (FULLL), must be"]),
+            ({"backend": 7}, ["--backend", "redis"], ["invalid backend (7), must be", "invalid --backend (redis), must be"]),
+            ({}, ["--backend=filesystem"], ["Unknown option: --backend=filesystem"]),
+            # Read as level 0, it would hide the reason.
+            ({}, ["--write-console-log"], ["--write-console-log requires a value"])):
         path.write_text(json.dumps({**config, **changes}))
         done = subprocess.run([str(binary), *arguments], cwd=folder, capture_output=True, text=True, timeout=5)
-        check(done.returncode == 1 and all(f"Failed to start: invalid {reason}, must be" in done.stdout for reason in reasons),
+        check(done.returncode == 1 and all(f"Failed to start: {reason}" in done.stdout for reason in reasons),
               f"daemon with {changes} {arguments} ended with {done.returncode}: {done.stdout}{done.stderr}")
         check("Backend: " not in done.stdout and set(folder.iterdir()) == {binary, path},
               f"daemon with {changes} {arguments} went on: {done.stdout}{list(folder.iterdir())}")

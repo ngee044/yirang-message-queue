@@ -113,7 +113,6 @@ struct QueueConfig
 			std::string schema_version_;
 			std::string node_id_;
 			BackendType backend_type_;
-			std::optional<std::string> invalid_backend_; // in the file, where --backend can still replace it
 			std::vector<std::string> startup_errors_;
 			OperationMode operation_mode_;
 

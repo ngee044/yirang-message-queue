@@ -223,14 +223,11 @@ TEST_F(ConfigurationsTest, BackendTypeHybrid)
 TEST_F(ConfigurationsTest, UnknownBackendStopsTheStart)
 {
 	using records = std::vector<std::string>;
-	const auto expect = [this](const json& file, const std::vector<std::string>& arguments, const records& errors, const records& logged) -> std::unique_ptr<Configurations>
+	const auto expect = [](const json& file, const std::vector<std::string>& arguments, const records& errors) -> void
 	{
 		SCOPED_TRACE(file.dump() + (arguments.empty() ? "" : " " + arguments.back()));
 		ConfigFileGuard guard(json({{"backend", file}}));
-		std::unique_ptr<Configurations> cfg;
-		EXPECT_EQ(invalid_values([&]() -> void { cfg = guard.make_configurations(arguments); }), logged);
-		EXPECT_EQ(cfg->startup_errors(), errors);
-		return cfg;
+		EXPECT_EQ(guard.make_configurations(arguments)->startup_errors(), errors);
 	};
 	const auto in_file = [](const std::string& value) -> std::string { return std::format("invalid backend ({}), must be sqlite, filesystem, fs or hybrid", value); };
 	const auto in_arguments = [](const std::string& value) -> std::string
@@ -240,24 +237,23 @@ TEST_F(ConfigurationsTest, UnknownBackendStopsTheStart)
 
 	for (const json file : { json("FileSystem"), json(""), json(7), json(true), json(nullptr), json::array({ "sqlite" }) })
 	{
-		expect(file, {}, { in_file(file.is_string() ? file.get<std::string>() : file.dump()) }, {});
+		expect(file, {}, { in_file(file.is_string() ? file.get<std::string>() : file.dump()) });
 	}
-	expect("fs", { "--backend", "hybrid" }, { in_arguments("hybrid") }, {});
-	expect("hybrid", { "--backend", "SQLite" }, { in_arguments("SQLite") }, {});
-	expect("mysql", { "--backend", "redis" }, { in_arguments("redis"), in_file("mysql") }, {});
+	expect("fs", { "--backend", "hybrid" }, { in_arguments("hybrid") });
+	expect("hybrid", { "--backend", "SQLite" }, { in_arguments("SQLite") });
+	expect("mysql", { "--backend", "redis" }, { in_file("mysql"), in_arguments("redis") });
 
-	// The command line has the last word, so the file does no harm.
-	EXPECT_EQ(expect("FileSystem", { "--backend", "fs" }, {}, { "INFORMATION: Invalid backend (FileSystem), using filesystem" })->backend_type(),
-		BackendType::FileSystem);
-	EXPECT_EQ(expect(7, { "--backend", "sqlite" }, {}, { "INFORMATION: Invalid backend (7), using sqlite" })->backend_type(), BackendType::SQLite);
+	// A valid --backend does not make up for the file.
+	expect("FileSystem", { "--backend", "fs" }, { in_file("FileSystem") });
+	expect(7, { "--backend", "sqlite" }, { in_file("7") });
 
 	for (const std::string backend : { "sqlite", "filesystem", "fs", "hybrid" })
 	{
-		expect(backend, {}, {}, {});
+		expect(backend, {}, {});
 	}
 	for (const std::string backend : { "sqlite", "filesystem", "fs" })
 	{
-		expect("hybrid", { "--backend", backend }, {}, {});
+		expect("hybrid", { "--backend", backend }, {});
 	}
 	ConfigFileGuard guard(json::object());
 	EXPECT_EQ(guard.make_configurations()->startup_errors(), records());
@@ -305,6 +301,70 @@ TEST_F(ConfigurationsTest, UnknownPragmaStopsTheStart)
 	EXPECT_EQ(make("filesystem", "wall", "FULLL")->startup_errors(), records());
 	EXPECT_EQ(make("hybrid", "wall", "FULLL", { "--backend", "filesystem" })->startup_errors(), records());
 	EXPECT_EQ(make("filesystem", "WAL", "FULLL", { "--backend", "sqlite" })->startup_errors(), records{ synchronous_error });
+}
+
+// TC-CFG-21: the daemon would ignore or misread these arguments and run with other settings than the intended ones.
+TEST_F(ConfigurationsTest, WrongArgumentStopsTheStart)
+{
+	using records = std::vector<std::string>;
+	ConfigFileGuard guard(json({ { "nodeId", "of-the-file" }, { "paths", { { "dataRoot", "/of/the/file" } } }, { "lease", { { "visibilityTimeoutSec", 120 } } } }));
+
+	const std::string no_value = " requires a value that does not start with \"--\"";
+	const std::string no_timeout = "--visibility-timeout must be an integer from -2147483648 to 2147483647: ";
+	const std::string no_level = " must be an integer from 0 to 7: ";
+	const std::string no_backend = ", must be sqlite, filesystem or fs (hybrid can only be set in the configuration file)";
+	const std::vector<std::pair<records, std::string>> refused = {
+		{ { "--bogus", "x" }, "Unknown option: --bogus" },
+		{ { "--backend=filesystem" }, "Unknown option: --backend=filesystem" },
+		{ { "--help" }, "Unknown option: --help" },
+		{ { "--db-path" }, "--db-path" + no_value },
+		{ { "--log-root", "--backend", "sqlite" }, "--log-root" + no_value },
+		{ { "extra" }, "Unexpected argument: \"extra\"" },
+		{ { "" }, "Unexpected argument: \"\"" },
+		{ { "--visibility-timeout", "60s" }, no_timeout + "\"60s\"" },
+		{ { "--write-console-log" }, "--write-console-log" + no_value },
+		{ { "--write-console-log", "-1" }, "--write-console-log" + no_level + "\"-1\"" },
+		{ { "--write-console-log", "8" }, "--write-console-log" + no_level + "\"8\"" },
+		{ { "--write-console-log", "256" }, "--write-console-log" + no_level + "\"256\"" },
+		{ { "--write-file-log", "8" }, "--write-file-log" + no_level + "\"8\"" },
+		{ { "--backend", "hybrid" }, "invalid --backend (hybrid)" + no_backend },
+		{ { "--backend", "redis" }, "invalid --backend (redis)" + no_backend },
+	};
+	for (const auto& [wrong, error] : refused)
+	{
+		SCOPED_TRACE(error);
+		EXPECT_EQ(guard.make_configurations(wrong)->startup_errors(), records{ error });
+
+		// Not even the valid ones are applied: with this console level, nobody would see the error.
+		records arguments = { "--write-console-log", "0", "--node-id", "other", "--data-root", "/tmp/other", "--visibility-timeout", "60", "--write-file-log", "3" };
+		arguments.insert(arguments.end(), wrong.begin(), wrong.end());
+		const auto cfg = guard.make_configurations(arguments);
+		EXPECT_EQ(cfg->startup_errors(), records{ error });
+		EXPECT_EQ(cfg->write_console(), LogTypes::Information);
+		EXPECT_EQ(cfg->write_file(), LogTypes::None);
+		EXPECT_EQ(cfg->node_id(), "of-the-file");
+		EXPECT_EQ(cfg->data_root(), "/of/the/file");
+		EXPECT_EQ(cfg->lease_visibility_timeout_sec(), 120);
+	}
+
+	const auto cfg = guard.make_configurations({ "--backend", "fs", "--db-path", "/tmp/other.db", "--data-root", "/tmp/other", "--log-root", "/tmp/logs",
+		"--node-id", "other", "--visibility-timeout", "60", "--write-console-log", "0", "--write-file-log", "7" });
+	EXPECT_EQ(cfg->startup_errors(), records());
+	EXPECT_EQ(cfg->backend_type(), BackendType::FileSystem);
+	EXPECT_EQ(cfg->sqlite_db_path(), "/tmp/other.db");
+	EXPECT_EQ(cfg->data_root(), "/tmp/other");
+	EXPECT_EQ(cfg->log_root(), "/tmp/logs");
+	EXPECT_EQ(cfg->node_id(), "other");
+	EXPECT_EQ(cfg->lease_visibility_timeout_sec(), 60);
+	EXPECT_EQ(cfg->write_console(), LogTypes::None);
+	EXPECT_EQ(cfg->write_file(), LogTypes::Packet);
+
+	for (const std::string timeout : { "0", "-5" })
+	{
+		const auto replaced = guard.make_configurations({ "--visibility-timeout", timeout });
+		EXPECT_EQ(replaced->startup_errors(), records()) << timeout;
+		EXPECT_EQ(replaced->lease_visibility_timeout_sec(), 30) << timeout;
+	}
 }
 
 // =============================================================================

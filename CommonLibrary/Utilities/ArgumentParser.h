@@ -20,6 +20,9 @@ namespace Utilities
 		auto program_name(void) const -> std::string;
 		auto program_folder(void) const -> std::string;
 
+		// Everything after the program name, as validate() takes it.
+		auto given_arguments(void) const -> const std::vector<std::string>&;
+
 		auto to_string(const std::string& key) const -> std::optional<std::string>;
 		auto to_array(const std::string& key) const -> std::optional<std::vector<std::string>>;
 
@@ -47,6 +50,7 @@ namespace Utilities
 	private:
 		std::string program_name_;
 		std::string program_folder_;
+		std::vector<std::string> given_arguments_;
 		std::map<std::string, std::string> arguments_;
 	};
 }
